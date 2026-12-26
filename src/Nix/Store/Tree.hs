@@ -126,10 +126,11 @@ removeTemporary logger path = removeTree path `catch` (logTextAt logger LevelErr
 -- so a node a build account made and the service may not delete does not
 -- block the path for good.  The leftover directory is @leftover@ in the
 -- store's state directory, which the service alone can write.  What cannot
--- be moved either fails with the removal's error.  A tree one of whose
--- nodes another process holds open and does not let go of
--- ('Nix.Store.TreeWalk.isHeldOpenError') is not moved either, since moving
--- it waits on that process too: the removal's failure, which names the
+-- be moved either fails with the removal's error, or where another process
+-- that holds the tree's root open kept it from moving, with the move's, which
+-- says so.  A tree one of whose nodes another process holds open and does not
+-- let go of ('Nix.Store.TreeWalk.isHeldOpenError') is not moved either, since
+-- moving it waits on that process too: the removal's failure, which names the
 -- node, is the answer, and what the removal has not yet reached is left
 -- where it is.  On POSIX nothing is moved aside: it is 'removeTree'.
 clearTree :: Logger -> FilePath -> IO ()
@@ -157,7 +158,7 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
       | otherwise = do
           Dir.createDirectoryIfMissing True asideDirectory
           aside <- freeName (1 :: Int)
-          moveTree path aside `catch` \(_ :: IOException) -> throwIO failure
+          moveTree path aside `catch` \(refused :: IOException) -> throwIO (if isHeldOpenError refused then refused else failure)
           logWarning logger ("cannot remove '" <> T.pack path <> "'" <> origin <> " (" <> T.pack (removalFailureMessage failure) <> "); it is now '" <> T.pack aside <> "'")
           pure moved
     freeName number = do

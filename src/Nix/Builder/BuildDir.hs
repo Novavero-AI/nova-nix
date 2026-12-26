@@ -176,7 +176,7 @@ data BuildEnding
 -- through a descriptor a fixed-output builder handed out, which the user
 -- may neither empty nor change, and which removal would otherwise trip on
 -- at every build of the derivation, the name being the derivation's.
--- What cannot be moved either fails with the removal's error.
+-- What cannot be moved either fails as 'clearTreeTo' says.
 clearLeftover :: Logger -> FilePath -> IO ()
 clearLeftover logger path = clearTreeTo logger ", which an earlier build left" (takeDirectory path) path
 
