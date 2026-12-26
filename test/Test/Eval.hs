@@ -519,6 +519,7 @@ import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
+import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
 import qualified Nix.Realise as Realise
@@ -14472,6 +14473,7 @@ fakeStore writes holds stop = do
             soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal "a tree no test asked for")),
             soAddSource = \_ -> pure (Left (untracedRefusal "an object no test asked for")),
             soBuild = \requests -> maybe (Right ()) Left stop <$ record (FakeBuilt requests),
+            soPlanMissing = \_ -> pure (Left (BuildStop "a plan no test asked for" 1)),
             soEnsurePath = \path -> record (FakeEnsured path) >> held path <&> bool (Left (fakeEnsureRefusal path)) (Right ()),
             soCheck = \_ _ -> pure (Right ()),
             soAddOutLinkRoot = \link _ -> pure (Right link),
@@ -15516,7 +15518,7 @@ testTargetArgs = do
           (Right (VLambda {}), Right (VInt 7)) -> Pass
           other -> Fail (T.pack (show other)),
       runTest "an argument in angle brackets is a search path lookup, as upstream's lookupFileArg reads one" $
-        assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetSearchPath "nixpkgs") (Just "hello") (Cli.OutLinkAt "result"))) (parsed ["build", "<nixpkgs>", "-A", "hello"])
+        assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetSearchPath "nixpkgs") (Just "hello") (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "<nixpkgs>", "-A", "hello"])
           `andThen` assertEqual "eval" (Right (Cli.CmdEval (Cli.TargetSearchPath "nixpkgs/lib"))) (parsed ["eval", "<nixpkgs/lib>"])
           `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.TargetSearchPath "x") Nothing Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust", "<x>"])
           `andThen` assertEqual "two characters" (Right (Cli.CmdEval (Cli.TargetFile "<>"))) (parsed ["eval", "<>"])

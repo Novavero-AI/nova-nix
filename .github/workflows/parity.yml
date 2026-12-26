@@ -276,8 +276,9 @@ jobs:
         run: bash "$RUNNER_TEMP/nova-pkgs/tests/parity.sh" "$NOVA_NIX_BIN"
 
       # Derivations built by both, or refused by both: the systems a machine
-      # builds for besides its own.  It reads nothing of the nixpkgs tree, so
-      # it runs whatever the evaluator cases found.
+      # builds for besides its own, and what each says with --dry-run that a
+      # build would take.  It reads nothing of the nixpkgs tree, so it runs
+      # whatever the evaluator cases found.
       - name: Builds vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/parity/build-cases.sh

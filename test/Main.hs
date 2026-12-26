@@ -138,6 +138,7 @@ import Test.Ci (testCiGate, testWorkflowSpellings)
 import Test.Cli
   ( cliJsonPath,
     testBuildCoresCLI,
+    testBuildDryRunCLI,
     testBuildFileLimitCLI,
     testBuildTimeoutsCLI,
     testBuildUmaskCLI,
@@ -949,6 +950,7 @@ runSuite = do
           testE2E,
           testExecWrapperCLI,
           testCheckCLI,
+          testBuildDryRunCLI,
           testDevelopTemporaryDirectoryCLI,
           testDevelopCLI,
           testPrintDevEnvCleanupCLI,

@@ -116,6 +116,7 @@ import Nix.Cli.Args
     storeFlagOf,
   )
 import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
+import Nix.Cli.Missing (missingLines)
 import Nix.Cli.Reference
   ( SystemConfDirSource (..),
     helpLines,
@@ -455,7 +456,7 @@ import Nix.Push
   )
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), localPushSource)
-import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
+import Nix.Realise (BuildMode (..), MissingPaths (..), ordinaryFailureStatus, statusExitCode)
 import Nix.Refusal (refusalText)
 import Nix.SearchPath
   ( LookupPathSources (..),
@@ -727,7 +728,7 @@ runCommand = withUtf8Console $ \console -> do
       OutputAterm -> chosenStore >>= \store -> evalAterm config opts store openings dataDir target
       OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir target
     CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store openings dataDir target path addRoot
-    CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store openings dataDir target path outLink
+    CmdBuild target attrPath outLink changes -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store openings dataDir target path outLink changes
     CmdBundle target attrPath folder -> attributePath attrPath >>= \path -> bundleCommand config opts chosenStore openings dataDir target path folder
     CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand console config opts store openings dataDir target path developArgs
     CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir target path format layout
@@ -1564,12 +1565,14 @@ unrootedWarning = "you did not specify '--add-root'; the result might be removed
 -- derivation for a target that is one, and for a set or a list every
 -- derivation in it ('getDerivations'), each linked from the out-link, the
 -- later ones with @-2@, @-3@ and so on after it ('outLinkFor'), and each
--- printed as many times as it is found.  A store directory upstream Nix's
--- database also manages is refused before evaluation, which can write to
--- the store too ("Nix.Store.Upstream"), when the store is opened
--- directly.
-buildCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> OutLink -> IO ()
-buildCommand config opts store openings dataDir target attrPath outLink = do
+-- printed as many times as it is found.  With @--dry-run@ the build stops
+-- where it would start, and says what it would build and download
+-- ('reportMissing'), with @--check@ too, as @nix-build@ does.  A store
+-- directory upstream Nix's database also manages is refused before
+-- evaluation, which can write to the store too ("Nix.Store.Upstream"),
+-- when the store is opened directly.
+buildCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> OutLink -> Changes -> IO ()
+buildCommand config opts store openings dataDir target attrPath outLink changes = do
   refuseUpstreamManaged "build" store
   -- One handle serves the evaluation, which adds and builds what an
   -- import from derivation names, and the build after it, and opens with
@@ -1579,7 +1582,7 @@ buildCommand config opts store openings dataDir target attrPath outLink = do
   -- path prints after the store has closed and the link exists, as
   -- nix-build prints it, so a failed link prints nothing a script would
   -- take for success.
-  (outcome, outputPaths) <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
+  outcome <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
     buildable <- evalBuildable config opts storeDir ops dataDir target attrPath
     let -- Each package with how many derivations were found before its
         -- own: a link is named for that number.
@@ -1590,17 +1593,19 @@ buildCommand config opts store openings dataDir target attrPath outLink = do
         -- the outputs its packages select, as nix-build asks a check of
         -- them alone.
         checks = Map.elems (Map.fromListWith (\(_, added) (drvSP, outputs) -> (drvSP, outputs <> added)) [(earlier, (drvSP, outputName :| [])) | (earlier, (drvSP, outputName)) <- positioned])
-    outcome <- runExceptT $ do
-      case buildModeFor opts of
-        BuildNormal -> buildOutputs ops buildable
-        BuildCheck -> do
-          addObjectsOf ops buildable
-          traverse_ (ExceptT . fmap (first BuildStopped) . uncurry (soCheck ops)) checks
-      traverse_ (\(link, path) -> ExceptT (first LinkRefused <$> soAddOutLinkRoot ops link path)) links
-    pure (outcome, outputPaths)
+    runExceptT $ case changes of
+      DryRun -> [] <$ reportMissing ops buildable
+      MakeChanges -> do
+        case buildModeFor opts of
+          BuildNormal -> buildOutputs ops buildable
+          BuildCheck -> do
+            addObjectsOf ops buildable
+            traverse_ (ExceptT . fmap (first BuildStopped) . uncurry (soCheck ops)) checks
+        traverse_ (\(link, path) -> ExceptT (first LinkRefused <$> soAddOutLinkRoot ops link path)) links
+        pure outputPaths
   case outcome of
     Left stop -> reportStop stop
-    Right _ -> toStdout (traverse_ (TIO.putStrLn . T.pack . storePathToFilePath storeDir) outputPaths)
+    Right made -> toStdout (traverse_ (TIO.putStrLn . T.pack . storePathToFilePath storeDir) made)
   where
     storeDir = commandStoreDir store
 
@@ -1666,6 +1671,24 @@ buildOutputs :: StoreOps IO -> Buildable -> ExceptT BuildCommandStop IO ()
 buildOutputs ops buildable = do
   addObjectsOf ops buildable
   ExceptT (first BuildStopped <$> soBuild ops (Map.toAscList (Map.fromListWith Set.union [(drvSP, Set.singleton outputName) | (drvSP, outputName) <- buildableOutputs buildable])))
+
+-- | Say on stderr what a build would build and download, in the lines of
+-- @nix-build --dry-run@ ('missingLines').  What the evaluation made is added
+-- first, as a build adds it, since the store reads each derivation back.
+-- Each output found is asked about on its own, as @nix-build@ asks, so one
+-- a cache holds is listed as a download though another output of its
+-- derivation has to be built.
+reportMissing :: StoreOps IO -> Buildable -> ExceptT BuildCommandStop IO ()
+reportMissing ops buildable = do
+  addObjectsOf ops buildable
+  missing <- ExceptT (first BuildStopped <$> soPlanMissing ops [(drvSP, Set.singleton outputName) | (drvSP, outputName) <- buildableOutputs buildable])
+  references <- sequenceA (Map.fromSet (orStop . sqReferences (soQueries ops)) (mpBuild missing))
+  report <- orStop (pure (missingLines references missing))
+  logger <- lift cliLogger
+  lift (traverse_ (logMessage logger) report)
+  where
+    orStop :: IO (Either T.Text a) -> ExceptT BuildCommandStop IO a
+    orStop = ExceptT . fmap (first (BuildStopped . (`BuildStop` ordinaryFailureStatus)))
 
 -- | Add what an evaluation made to the store.
 --

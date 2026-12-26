@@ -211,6 +211,11 @@ where upstream runs it in a child process as it runs a program. So `timeout`
 and `max-silent-time` stop a builder that is a program, and not a builtin,
 which upstream stops as it stops a program.
 
+`build --dry-run` passes over a path in a cache that no trusted key signed,
+since the build would, and lists its derivation as one to build.
+`nix-build --dry-run` says the path will be fetched, and so does nova-nix
+through upstream's daemon, which makes the lists itself.
+
 ### Linux builds
 
 A builder cannot reach the kernel's keyrings. Upstream's system call filter

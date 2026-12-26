@@ -58,7 +58,10 @@
 --
 -- A build asks the daemon to build each derivation's named outputs, and a
 -- check to build a derivation again under the check mode for the outputs
--- it names, as upstream's client asks.  What the daemon says while it
+-- it names, as upstream's client asks.  What a build would take is asked
+-- as @QueryMissing@, which the daemon works out from its own store and
+-- caches, and which fails for a daemon too old to speak it
+-- ('Nix.Daemon.Client.queryMissing').  What the daemon says while it
 -- works reaches the command's logger as the calls the local store makes
 -- for the same work ('Nix.Daemon.Client.relayMessage'), and any activity
 -- a failed operation leaves open is stopped when it ends.  A build the
@@ -214,6 +217,7 @@ import Nix.Daemon.Client
     openSession,
     optimiseStore,
     queryAllValidPaths,
+    queryMissing,
     queryPathInfo,
     queryValidDerivers,
     queryValidPaths,
@@ -233,7 +237,7 @@ import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Http (catchSync, exceptionMessage)
 import Nix.Logger (Logger, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
-import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
+import Nix.Realise (ClosureOutcome (..), MissingPaths (..), ordinaryFailureStatus)
 import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
 import Nix.Store.Access (letServiceReadLink)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
@@ -727,6 +731,7 @@ daemonOps config session =
       soAddSourceTree = addSourceTree session,
       soAddSource = addFromSource session,
       soBuild = buildRequested session,
+      soPlanMissing = \requests -> bimap buildStop plannedMissing <$> operate session (queryMissing (requestTargets requests)),
       soEnsurePath = \path -> first buildStop <$> operate session (ensurePath path),
       soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
       soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting config session),
@@ -738,11 +743,26 @@ daemonOps config session =
 -- | Build the outputs each request names, none being asked of the daemon
 -- for a request that names none.
 buildRequested :: StoreSession -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
-buildRequested session requests = case targets of
+buildRequested session requests = case requestTargets requests of
   [] -> pure (Right ())
-  _ -> buildThrough session targets Proto.BuildNormal
-  where
-    targets = [DerivedBuilt drv spec | (drv, names) <- requests, Just spec <- [namedOutputs (Set.map OutputName names)]]
+  targets -> buildThrough session targets Proto.BuildNormal
+
+-- | What requests ask of a daemon: the outputs each names, and nothing for
+-- one that names none.
+requestTargets :: [(StorePath, Set Text)] -> [DerivedPath]
+requestTargets requests = [DerivedBuilt drv spec | (drv, names) <- requests, Just spec <- [namedOutputs (Set.map OutputName names)]]
+
+-- | A daemon's answer of what realising would take, as the planner gives
+-- its own.
+plannedMissing :: Proto.Missing -> MissingPaths
+plannedMissing missing =
+  MissingPaths
+    { mpBuild = Proto.missingWillBuild missing,
+      mpSubstitute = Proto.missingWillSubstitute missing,
+      mpUnknown = Proto.missingUnknown missing,
+      mpDownloadSize = Proto.missingDownloadSize missing,
+      mpNarSize = Proto.missingNarSize missing
+    }
 
 -- | Ask the daemon to build, in a mode: the stop a failure is.
 buildThrough :: StoreSession -> [DerivedPath] -> Proto.BuildMode -> IO (Either BuildStop ())
