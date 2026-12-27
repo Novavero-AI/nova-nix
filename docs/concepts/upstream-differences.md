@@ -120,7 +120,9 @@ take the place of upstream's:
 `push` writes the directory layout that `nix copy --to file://` writes, and
 `trust` is described in [Trust and rebuild checks](trust-and-rebuilds.md).
 `init` writes a project's `default.nix`, and `pc` sets up a Windows user's own
-programs and settings from one file. Upstream has neither. The
+programs and settings from one file. Upstream has neither. `bundle` makes a
+folder of Windows programs that runs without a store. It is not `nix bundle`,
+which by default packs a Linux program into one executable. The
 [command-line reference](https://novavero.ai/docs/nova-nix/cli) has every
 command and flag.
 
