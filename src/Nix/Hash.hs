@@ -38,7 +38,6 @@
 module Nix.Hash
   ( -- * Shared hashing utilities
     sha256Hex,
-    truncatedBase32,
     hashPlaceholder,
     byteToHex,
     hexToBytes,
@@ -117,15 +116,6 @@ sha256Hex bs =
   let digest = CH.hash bs :: CH.Digest CH.SHA256
       bytes = BA.unpack digest
    in T.pack (concatMap byteToHex bytes)
-
--- | Compress a SHA-256 digest to 20 bytes via XOR-folding and Nix base-32
--- encode.  Bytes beyond the target length are XOR'd back onto the prefix
--- ('compressHash'), preserving information from the full digest rather than
--- simply truncating.
-truncatedBase32 :: BS.ByteString -> Text
-truncatedBase32 bs =
-  let digest = CH.hash bs :: CH.Digest CH.SHA256
-   in Nix32.encode (compressHash 20 (BA.convert digest))
 
 -- | Nix's output placeholder for @builtins.placeholder@: @\/@ followed by the
 -- full SHA-256 of @"nix-output:" <> name@ in Nix base-32 (no truncation, no

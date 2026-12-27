@@ -268,7 +268,7 @@
 -- the store's root, the root, the store's directory, the state directory and
 -- the directory that holds the build directories.  Each is given an entry of
 -- the capability's own that applies to the directory itself
--- ('containerListingEntry') and grants no right that changes it.  The store's
+-- ('containerListing') and grants no right that changes it.  The store's
 -- directory and the directory of builds have it from 'accessSddl'.  The
 -- install gives it to the others in place ('changeContainerListing'): the
 -- directory is opened without following a link, its DACL is read, the entry
@@ -511,7 +511,6 @@ module Nix.Store.Access
     ConfigFileRead (..),
     walkableConfigPath,
     readConfigFileChecked,
-    configFileRefusal,
     configAboveRefusal,
     FolderOrigin (..),
     ConfigWayNode (..),
@@ -549,7 +548,6 @@ module Nix.Store.Access
 
     -- * The list access of a build's container
     containerListing,
-    containerListingEntry,
     ListingEdit (..),
     addContainerListing,
     removeContainerListing,
@@ -590,7 +588,6 @@ module Nix.Store.Access
     localSystemSid,
     administratorsSid,
     everyoneSid,
-    anonymousSid,
     serviceSid,
     novaNixServiceSid,
     capabilitySid,
@@ -4653,13 +4650,6 @@ entryNameForbidden = "<>:\"|?*"
 -- is no such service, and nothing is checked.
 readConfigFileChecked :: CheckedFor -> ConfigPlace -> Maybe FilePath -> FilePath -> IO ConfigFileRead
 
--- | Why the service refuses what 'readConfigFileChecked' found, where it
--- does.
-configFileRefusal :: ConfigFileRead -> Maybe String
-configFileRefusal found = case found of
-  ConfigFileRefused why -> Just why
-  _ -> Nothing
-
 -- | Why the service refuses the folders above the system configuration
 -- folder at the path, the drive's root included, where it does, as it says it
 -- of the @nix.conf@ in that folder: the first of them from the root in that
@@ -5226,13 +5216,9 @@ letServiceReadLink _ = pure (Right ())
 containerListing :: Word32
 containerListing = 0x1 .|. 0x80 .|. 0x100000
 
--- | The entry that gives the capability 'containerListing': an allow entry
--- that applies to the directory itself and is passed to nothing it holds,
--- as an entry of its own beside any other the capability has there.
-containerListingEntry :: AclEntry
-containerListingEntry = grantEntry containerListingGrant
-
--- | 'containerListingEntry' as a grant.
+-- | The grant that gives the capability 'containerListing': an entry that
+-- applies to the directory itself and is passed to nothing it holds, as an
+-- entry of its own beside any other the capability has there.
 containerListingGrant :: Grant
 containerListingGrant = Grant ItselfAlone containerListing storeCapability
 
@@ -5283,14 +5269,15 @@ data ListingEdit
   deriving (Eq, Show)
 
 -- | Give the containers list access on a directory whose security
--- descriptor is given in the self-relative form the kernel reads it in: the
--- entry 'containerListingEntry' describes is put after the entries the
--- list holds of its own and before the ones it inherited, as Windows orders
--- a list, none of which changes, where no entry of the list already lets
--- the containers list the directory.  A reason, to follow the directory's
--- path, where the bytes are no descriptor, or the directory has no list,
--- which a new entry would turn from a list that lets every account in into
--- one that lets only the accounts it names.
+-- descriptor is given in the self-relative form the kernel reads it in: an
+-- entry that gives their capability the rights 'containerListing' on the
+-- directory itself is put after the entries the list holds of its own and
+-- before the ones it inherited, as Windows orders a list, none of which
+-- changes, where no entry of the list already lets the containers list the
+-- directory.  A reason, to follow the directory's path, where the bytes are
+-- no descriptor, or the directory has no list, which a new entry would turn
+-- from a list that lets every account in into one that lets only the
+-- accounts it names.
 addContainerListing :: ByteString -> Either String ListingEdit
 addContainerListing = addGrant containerListingGrant
 
@@ -5305,10 +5292,10 @@ addGrant grant = editDacl $ \entries ->
        in Just (explicit <> [grantBytes grant] <> inherited)
 
 -- | Take the access 'addContainerListing' gives off a directory whose
--- security descriptor is given: every entry that is exactly
--- 'containerListingEntry', and no other, so that an entry for the
--- capability that something else made, and every entry of an account, stay
--- where they are.  A reason as 'addContainerListing' gives one.
+-- security descriptor is given: every entry that is exactly the one it
+-- puts there, and no other, so that an entry for the capability that
+-- something else made, and every entry of an account, stay where they are.
+-- A reason as 'addContainerListing' gives one.
 removeContainerListing :: ByteString -> Either String ListingEdit
 removeContainerListing = editDacl $ \entries ->
   if listing `elem` entries
@@ -5387,7 +5374,7 @@ containerListedInside layout state = [hlRoot layout | hlRoot layout /= hlStore l
 data ListingWay
   = -- | Given where no entry of the list lets the containers list.
     GivingListing
-  | -- | Taken off where the list holds 'containerListingEntry'.
+  | -- | Taken off where the list holds it.
     TakingListingOff
   deriving (Eq, Show)
 
@@ -5963,10 +5950,6 @@ creatorGroupSid = Sid "S-1-3-1"
 -- | Everyone, which every token holds.
 everyoneSid :: Sid
 everyoneSid = Sid "S-1-1-0"
-
--- | Anonymous Logon, the account of a session that gave no name.
-anonymousSid :: Sid
-anonymousSid = Sid "S-1-5-7"
 
 -- | Authenticated Users, which every token of an account that signed in
 -- holds, a service's among them.

@@ -50,7 +50,6 @@ module Nix.Trust
     ContentFacts (..),
 
     -- * The closure
-    fixedOutputPath,
     fixedOutputInputs,
     fetchedByBuiltin,
 
@@ -386,10 +385,6 @@ data ContentFacts = ContentFacts
 -- ---------------------------------------------------------------------------
 -- The closure
 -- ---------------------------------------------------------------------------
-
--- | The store path of a fixed-output derivation's output ('fixedOutput').
-fixedOutputPath :: Derivation -> Maybe StorePath
-fixedOutputPath = fmap doPath . fixedOutput
 
 -- | The derivations of the roots' closure, keyed by @.drv@ path, and
 -- among them the fixed-output ones, each with its fixed output.
