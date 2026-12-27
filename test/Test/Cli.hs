@@ -107,7 +107,7 @@ import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
-import Nix.Realise (MissingPaths (..))
+import Nix.Realise (BuildFault (..), MissingPaths (..), faultStatus)
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath, prepareLockDirectory)
 import Nix.Store.Access (ConfigPlace (..))
 import Nix.Store.DB (queryAllValidPaths)
@@ -5104,9 +5104,13 @@ testCliReference = do
                 `andThen` assertEqual "repeated" [] [spelling | (spelling, count) <- Map.toList (Map.fromListWith (+) [(spelling, 1 :: Int) | spelling <- spellings]), count > 1],
         -- A value of 1 or 0 moves each from its default, a Boolean that is
         -- on by default by 0, and sandbox, whose values are words, by
-        -- relaxed.
+        -- relaxed.  Each is set with flakes on, without which flake-registry
+        -- is ignored.
         runTest "every setting is one nix.conf resolves" $
-          let moves setting value = either (const False) (/= Config.defaultNixConfig) (Config.resolveConfig [Config.ConfigAssignment (TE.encodeUtf8 (Ref.settingName setting)) value])
+          let resolved assignments = Config.resolveConfig (Config.ConfigAssignment "experimental-features" "flakes" : assignments)
+              moves setting value = case resolved [Config.ConfigAssignment (TE.encodeUtf8 (Ref.settingName setting)) value] of
+                Left _ -> False
+                moved -> moved /= resolved []
            in allPass
                 [ if any (moves setting) ["1", "0", "relaxed"] then Pass else Fail (Ref.settingName setting <> ": none of 1, 0 and relaxed moves the configuration")
                 | setting <- toList (Ref.configSettings Ref.configuration)
@@ -5121,6 +5125,10 @@ testCliReference = do
                 ]
            in assertEqual "substituters" [] (unstated "substituters" ncSubstituters)
                 `andThen` assertEqual "trusted-public-keys" [] (unstated "trusted-public-keys" (map (T.takeWhile (/= ':')) . ncTrustedPublicKeys)),
+        runTest "the global form names the exit status of each way a builder fails that has one" $
+          let paragraphs = T.unwords (toList (Ref.commandDescription Ref.globalForm))
+              named fault = (" " <> T.pack (show (faultStatus fault)) <> " when") `T.isInfixOf` paragraphs
+           in assertEqual "named" [True, True, True] (map named [PermanentFault, TimedOutFault, HashMismatchFault]),
         runTest "help lists --no-allow-import-from-derivation" $
           if any ("--no-allow-import-from-derivation" `T.isInfixOf`) Ref.helpLines then Pass else Fail (T.unlines Ref.helpLines),
         runTest "marked text closes every code span, and help prints no marks" $

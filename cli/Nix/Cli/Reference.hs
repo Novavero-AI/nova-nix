@@ -72,6 +72,7 @@ import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Nix.Builder.Log (defaultLogLines)
 import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts (defaultFixedOutputSlotCount, defaultSlotCount, maxSlotCount, unSlotCount)
@@ -256,7 +257,7 @@ globalForm =
   CommandEntry
     { commandForms = Form "COMMAND [FLAG...]" "Run one command, with the flags it takes" :| [],
       commandDescription =
-        "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, upgrades itself, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
+        "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, upgrades itself, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 101 when a builder runs past `timeout` or `max-silent-time`, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
       commandExamples =
         Example "Print the release this binary was built from." ("--version" :| []) []
           :| [Example "Print the commands, flags and settings." ("--help" :| []) []]
@@ -1318,6 +1319,14 @@ defaultOnEachHost entries = "default " <> spelled PosixHost <> " on Linux and ma
 keyName :: Text -> Text
 keyName = T.takeWhile (/= ':')
 
+-- | The default of @flake-registry@ as the reference spells it: the file's
+-- name and its site, since the URL is longer than a help line has room for
+-- beside the descriptions' column.
+defaultFlakeRegistry :: Text
+defaultFlakeRegistry = codeSpan file <> " on " <> codeSpan (T.dropWhileEnd (== '/') site)
+  where
+    (site, file) = T.breakOnEnd "/" (TE.decodeUtf8Lenient (Config.ncFlakeRegistry Config.defaultNixConfig))
+
 -- | The settings, and where they are read.
 configuration :: Configuration
 configuration =
@@ -1356,6 +1365,7 @@ configuration =
                Setting "allow-import-from-derivation" "Let a builtin that reads a path build or substitute what the path's context names (default: true)" (Just NoAllowImportFromDerivationFlag),
                Setting "trace-import-from-derivation" "Warn, naming the first output, when a builtin that reads a path realises what its context names" Nothing,
                Setting "experimental-features" "Experimental features to turn on, by upstream's names (default: none); a name upstream does not know is dropped with a warning" (Just ExtraExperimentalFeaturesFlag),
+               Setting "flake-registry" ("The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's: a URL, which that lookup downloads, an absolute path, or empty for none (default: " <> defaultFlakeRegistry <> "); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late") Nothing,
                Setting "sandbox" "Whether a build runs in a sandbox: `true`, `relaxed` (a build that is fixed-output or sets `__noChroot` does not) or `false`; on Windows a process whose builds run as build accounts sandboxes a build in a less privileged AppContainer of its own, and builds one it does not sandbox as a build account in none, except that `relaxed` acts as `true` for a client the daemon does not trust, whose fixed-output build then runs in a container on the host's network and whose derivation that sets `__noChroot` is refused (default: `true` on Linux and in a Windows process whose token holds `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`, `false` elsewhere)" (Just SandboxFlag),
                Setting "sandbox-fallback" "Build unsandboxed, after a warning, where a Linux system cannot make the sandbox, where a Windows process without the privileges that start a build as another account has `sandbox = true`, or where one with them has no `build-users-group` to take an account from; on macOS such a build fails (default `true`)" Nothing,
                Setting "sandbox-paths" "Host paths a sandboxed build sees, each `TARGET=SOURCE` or a path naming itself, with `?` after one that may be missing (default: on Linux `/bin/sh` as a release archive's bundled shell; on macOS `/System/Library/Frameworks`, `/System/Library/PrivateFrameworks`, `/bin/sh`, `/bin/bash` and `/usr/lib`)" Nothing,
