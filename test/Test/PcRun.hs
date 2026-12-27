@@ -148,14 +148,18 @@ testPcRun = do
       runTest "programs are told of the areas that changed, and of no others" $
         let value place area = ValueSetting place (dwordValue 1) (About Nothing area)
             told settings = worldTold (afterRun bare (switchTo LeaveHandChanges (Plan settings)))
-         in assertEqual "a file" Set.empty (worldTold underPlan)
-              `andThen` assertEqual "a PATH entry" (Set.singleton "Environment") (told [EntrySetting (recordedEntry "C:\\a")])
-              `andThen` assertEqual "values" [Set.singleton "Area", Set.singleton "Area", Set.fromList ["Area", "Environment"]] [told [value place (Just "Area")] | place <- places]
-              `andThen` assertEqual "no area" [Set.empty, Set.empty, Set.singleton "Environment"] [told [value place Nothing] | place <- places],
+         in assertEqual "a file" [] (worldTold underPlan)
+              `andThen` assertEqual "a PATH entry" ["Environment"] (told [EntrySetting (recordedEntry "C:\\a")])
+              `andThen` assertEqual "values" [["Area"], ["Area"], ["Area", "Environment"]] [told [value place (Just "Area")] | place <- places]
+              `andThen` assertEqual "no area" [[], [], ["Environment"]] [told [value place Nothing] | place <- places],
+      runTest "programs are told of the user's variables after every other area, when they are set and when they are given back" $
+        let set = afterRun bare (switchTo LeaveHandChanges (Plan [ValueSetting place (dwordValue 1) (About Nothing (Just "ImmersiveColorSet")) | place <- places]))
+            told = ["ImmersiveColorSet", "Environment"]
+         in assertEqual "told" (told, told) (worldTold set, worldTold (afterRun set {worldTold = []} (removeAll LeaveHandChanges))),
       runTest "the mouse's numbers are put in force when they are set and when they are given back" $
         allFailures
-          [ assertEqual name (told, told) (worldTold set, worldTold (afterRun set {worldTold = Set.empty} (removeAll LeaveHandChanges)))
-          | (name, told) <- [("MouseThreshold1", Set.singleton "Mouse"), ("mousespeed", Set.singleton "Mouse"), ("SwapMouseButtons", Set.empty)],
+          [ assertEqual name (told, told) (worldTold set, worldTold (afterRun set {worldTold = []} (removeAll LeaveHandChanges)))
+          | (name, told) <- [("MouseThreshold1", ["Mouse"]), ("mousespeed", ["Mouse"]), ("SwapMouseButtons", [])],
             Just place <- [recordedPlace "HKCU\\Control Panel\\Mouse" name],
             let set = afterRun bare (switchTo LeaveHandChanges (Plan [ValueSetting place (textValue "0") noAbout]))
           ],
@@ -604,7 +608,7 @@ data World = World
     -- | The keys and folders that a program works in.
     worldInUse :: !(Set Container),
     -- | The areas that programs were told of.
-    worldTold :: !(Set Text),
+    worldTold :: ![Text],
     worldPlans :: !(Map GenerationNumber Json),
     -- | What the store holds.
     worldStore :: !(Set StorePath),
@@ -1175,7 +1179,7 @@ worldOf files folders registry =
       worldFlushed = registry,
       worldRecord = emptyState,
       worldInUse = Set.empty,
-      worldTold = Set.empty,
+      worldTold = [],
       worldPlans = Map.empty,
       worldStore = Set.fromList [StorePath (T.replicate 32 "b") "ninja"],
       worldKeeps = Map.empty,

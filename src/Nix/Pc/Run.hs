@@ -127,9 +127,9 @@ data Machine m = Machine
     removeIfEmpty :: !(Container -> ExceptT Text m ()),
     -- | Replace the record in one step, with the new one flushed first.
     writeState :: !(State -> ExceptT Text m ()),
-    -- | Tell running programs that these areas of the settings changed, and
-    -- put in force what no program does.
-    announce :: !(Set Text -> m ())
+    -- | Tell running programs that these areas of the settings changed, one
+    -- after the other, and put in force what no program does.
+    announce :: !([Text] -> m ())
   }
 
 -- | What a name keeps, beside the file at a path.
@@ -379,10 +379,14 @@ record machine = withExceptT ("nova-nix's record could not be written: " <>) . w
 flushed :: (Monad m) => Machine m -> ExceptT Text m ()
 flushed = withExceptT ("the registry could not be put on the disk: " <>) . flushRegistry
 
--- | Tell the programs that run what the steps set.
+-- | Tell the programs that run what the steps set, the user's variables last.
+-- Told of the variables while a new theme is in the registry and not yet
+-- announced, the taskbar gives its text the new colour, and then its
+-- background keeps the old one when the theme is announced.
 tell :: (Monad m) => Machine m -> [Step] -> m ()
-tell machine steps = announce machine (foldMap areas steps)
+tell machine steps = announce machine (toList others <> toList variables)
   where
+    (variables, others) = Set.partition (== environmentArea) (foldMap areas steps)
     areas step = case step of
       FileStep {} -> Set.empty
       ValueStep place _ _ about -> Set.fromList ([environmentArea | isJust (variableName place)] <> [mouseArea | movesMouse place] <> toList (aboutArea about))
