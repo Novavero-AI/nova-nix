@@ -201,6 +201,7 @@ import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
 import Nix.Fetch.Input (TarballUrl)
 import Nix.Fetch.WorkTree (WorkTreeFiles, WorkTreeNode)
+import Nix.Host (Host (..))
 import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
@@ -1512,13 +1513,15 @@ data InputStream
 -- variable's name without regard to case, as Windows does, so are the
 -- names compared, so no spelling of a name the run leaves out reaches
 -- the program.
-programEnvironment :: Bool -> [(String, String)] -> ProgramRun -> [(String, String)]
-programEnvironment caseless inherited run =
+programEnvironment :: Host -> [(String, String)] -> ProgramRun -> [(String, String)]
+programEnvironment host inherited run =
   [binding | binding@(name, _) <- inherited, key name `notElem` without] ++ given
   where
     given = [(T.unpack name, T.unpack value) | (name, value) <- runWith run]
     without = map (key . T.unpack) (runWithout run) ++ map (key . fst) given
-    key = if caseless then map toUpper else id
+    key = case host of
+      WindowsHost -> map toUpper
+      PosixHost -> id
 
 -- | Where a program a builtin runs writes its standard error, as a
 -- t'ProgramRun' says.

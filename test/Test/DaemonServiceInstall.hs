@@ -1049,6 +1049,14 @@ pureTests =
                     QC.counterexample "not idempotent" (toService entries QC.=== (toService entries >>= toService)),
                     QC.counterexample "another entry was lost" (fmap (\result -> all (`elem` result) others) (toService entries) QC.=== Just True)
                   ],
+    runTest "a handover keeps the first of two entries that are the same once the account is replaced, a SID's hexadecimal digits in either case" $
+      withAccounts $ \user users _ -> case traverse sidFromText ["S-1-0xABCDEF012345-1", "S-1-0xabcdef012345-1"] of
+        Just [upper, lower] ->
+          assertEqual
+            "entries"
+            (Just [AllowEntry 0x3 fullControl novaNixServiceSid, AllowEntry 0x3 readAndExecute users, AllowEntry 0 readAndExecute upper])
+            (handoverEntries (handoverFor ToService user) OutsideStorePaths [AllowEntry 0x3 fullControl user, AllowEntry 0x3 readAndExecute users, AllowEntry 0 readAndExecute upper, AllowEntry 0x3 fullControl novaNixServiceSid, AllowEntry 0 readAndExecute lower])
+        _ -> Fail "the SIDs the test names are not SIDs",
     runTest "the handover to the service gives each node of a path in the store the entry of the builds' containers' capability, once and as a registered path has it, a node of a store the service keeps already included, and no node outside the paths; the hand back takes it off every node" $
       withAccounts $ \user users _ ->
         let toService = handoverFor ToService user

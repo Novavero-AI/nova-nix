@@ -394,7 +394,6 @@ import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, pathSeparator, takeDirectory, (</>))
 import System.IO (hClose, hSetBinaryMode)
 import System.IO.Error (ioeGetErrorString, isResourceVanishedError, isUserError)
-import qualified System.Info
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
@@ -1647,7 +1646,7 @@ instance MonadEval EvalIO where
               Proc.std_err = case runErrors run of
                 CapturedErrors -> Proc.CreatePipe
                 InheritedErrors -> Proc.Inherit,
-              Proc.env = Just (programEnvironment (System.Info.os == "mingw32") inherited run)
+              Proc.env = Just (programEnvironment currentHost inherited run)
             }
     Process.withCreateProcess cp $ \inputEnd outputEnd errorsEnd process -> do
       traverse_ (`hSetBinaryMode` True) (catMaybes [inputEnd, outputEnd, errorsEnd])

@@ -610,7 +610,8 @@ import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
-import Data.List (elemIndex, find, intercalate, isPrefixOf, nub, stripPrefix)
+import Data.Containers.ListUtils (nubOrd)
+import Data.List (elemIndex, find, intercalate, isPrefixOf, stripPrefix)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
@@ -1432,7 +1433,7 @@ data AclEntry
     -- SACL, or one it does not define.  Its type, then its flags, which
     -- every entry's header holds whatever its layout.
     UnknownEntry !Word8 !Word8
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 -- | Whether an entry may name the account with this SID: an entry of any
 -- type that names it, an inherit-only entry and a deny entry among them, a
@@ -2130,7 +2131,7 @@ handoverUserRefusal user
 -- entry: a deny, audit, alarm, compound, object, callback or unknown entry is
 -- not carried over, since its type and conditions are not kept.
 handoverEntries :: Handover -> NodePlace -> [AclEntry] -> Maybe [AclEntry]
-handoverEntries handover place = fmap (withCapability . nub . map replaced . filter (not . dropped)) . traverse allowed
+handoverEntries handover place = fmap (withCapability . nubOrd . map replaced . filter (not . dropped)) . traverse allowed
   where
     allowed entry = case entry of
       AllowEntry flags rights sid -> Just (AllowEntry (flags .&. complement inheritedAce) rights sid)
@@ -5467,6 +5468,11 @@ newtype Sid = Sid Text
 -- and which case ConvertSidToStringSidW writes them in is undocumented.
 instance Eq Sid where
   Sid a == Sid b = T.toLower a == T.toLower b
+
+-- | The order of the texts without regard to case, so that two SIDs compare
+-- as equal where they are equal.
+instance Ord Sid where
+  compare (Sid a) (Sid b) = compare (T.toLower a) (T.toLower b)
 
 -- | A SID from its string form, @S-R-I-S...@: @S@, the revision, which is
 -- 1, the identifier authority and one to fifteen subauthorities, joined
