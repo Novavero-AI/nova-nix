@@ -165,6 +165,8 @@ was not there:
 nova-nix pc remove
 ```
 
+Run it before you uninstall nova-nix, which leaves what `pc` changed as it is.
+
 The packages of a generation are kept in the store for a rollback until then.
 Once everything is given back, `nova-nix store gc` deletes those that nothing
 else uses.

@@ -71,6 +71,9 @@ as `history` numbers them.
 
 ## Uninstall
 
+If you [set up this PC](../guides/windows-settings.md) with `nova-nix pc`, run
+`nova-nix pc remove` first. Without it, what `pc` changed stays as it is.
+
 Remove nova-nix from Settings, Apps, Installed apps (Apps & features on
 Windows 10). That keeps the store in `C:\nix`, so a later install finds
 everything you built or downloaded. To remove the store too:
