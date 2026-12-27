@@ -12,6 +12,7 @@ module Nix.Compression.Stream
 
     -- * Streaming
     withDecompressed,
+    withWholeDecompressed,
     decodingFailure,
 
     -- * Failures
@@ -21,12 +22,15 @@ module Nix.Compression.Stream
 where
 
 import qualified Codec.Compression.Zlib.Internal as Zlib
-import Control.Exception (Exception, Handler (..), catches, throwIO)
+import Control.Exception (Exception, Handler (..), catches, finally, throwIO)
+import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Word (Word64)
+import Nix.Compression.Decoder (Call (..), Decoder (..), Status (..), bzip2Decoder)
 import qualified NovaCache.Bzip2 as Bzip2
 import qualified NovaCache.Xz as Xz
 import qualified NovaCache.Zstd as Zstd
@@ -113,12 +117,19 @@ bzip2EndMagic = BS.pack [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]
 -- Streaming
 -- ---------------------------------------------------------------------------
 
--- | A gzip stream the decoder refused, thrown from the decompressed
--- source as the other decoders throw theirs.
-newtype GzipFailure = GzipFailure Zlib.DecompressError
+-- | Why a gzip stream is refused, thrown from the decompressed source as
+-- the other decoders throw theirs.
+newtype GzipFailure = GzipFailure String
   deriving (Show)
 
 instance Exception GzipFailure
+
+-- | A stream that decompresses to more than this many bytes, thrown the same
+-- way.
+newtype OutputOverBound = OutputOverBound Word64
+  deriving (Show)
+
+instance Exception OutputOverBound
 
 -- | A source's bytes decompressed as the compression says, as a source
 -- whose empty chunk ends it.  A corrupt stream is thrown from the pull,
@@ -128,15 +139,53 @@ instance Exception GzipFailure
 withDecompressed :: Compression -> IO ByteString -> (IO ByteString -> IO a) -> IO a
 withDecompressed compression source consume = case compression of
   Uncompressed -> consume source
-  Gzip -> withGzipSource source consume
+  Gzip -> withGzipSource (const (pure ())) source consume
   Xz -> Xz.withXzSource Xz.XzLimits {Xz.xzMaxOutputBytes = maxBound, Xz.xzMaxDecoderMemoryBytes = Xz.defaultXzDecoderMemoryBytes} source consume
   Zstd -> Zstd.withZstdSource Zstd.ZstdLimits {Zstd.zstdMaxOutputBytes = maxBound} source consume
   Bzip2 -> Bzip2.withBzip2Source Bzip2.Bzip2Limits {Bzip2.bzip2MaxOutputBytes = maxBound} source consume
 
+-- | 'withDecompressed' for a reader that reports what it has not read.  It
+-- also fails at bytes other than zeros after a gzip or a bzip2 stream, which
+-- 'withDecompressed' passes over as libarchive does, where the decoders of xz
+-- and zstd refuse them in either; and once the stream has decompressed to
+-- more than the count of bytes given.  What a format holds beside its data,
+-- such as the name in a gzip header or a zstd skippable frame, is passed over
+-- in both.  Once a read of the decompressed source has failed, it is not read
+-- again.
+withWholeDecompressed :: Word64 -> Compression -> IO ByteString -> (IO ByteString -> IO a) -> IO a
+withWholeDecompressed most compression source consume = case compression of
+  Uncompressed -> consume source
+  Gzip -> withGzipSource (onlyZeros (GzipFailure trailingBytes) source) source bounded
+  Xz -> withDecompressed Xz source bounded
+  Zstd -> withDecompressed Zstd source bounded
+  Bzip2 -> withBzip2Streams source bounded
+  where
+    bounded output = do
+      given <- newIORef 0
+      consume $ do
+        chunk <- output
+        total <- (+ fromIntegral (BS.length chunk)) <$> readIORef given
+        writeIORef given $! total
+        if total > most then throwIO (OutputOverBound most) else pure chunk
+
+-- | Why a stream with other bytes after it is refused.
+trailingBytes :: String
+trailingBytes = "other bytes follow the stream"
+
+-- | Refuse these bytes and what is left of a source, unless all are zeros,
+-- which pad a stream to a whole block.
+onlyZeros :: (Exception failure) => failure -> IO ByteString -> ByteString -> IO ()
+onlyZeros failure source = go
+  where
+    go bytes
+      | BS.any (/= 0) bytes = throwIO failure
+      | otherwise = source >>= \chunk -> unless (BS.null chunk) (go chunk)
+
 -- | A gzip stream decompressed as a source, every member in turn, as
--- libarchive's gzip filter reads one.
-withGzipSource :: IO ByteString -> (IO ByteString -> IO a) -> IO a
-withGzipSource source consume = do
+-- libarchive's gzip filter reads one.  The action is given what the last
+-- chunk holds after the stream, each time the end is read.
+withGzipSource :: (ByteString -> IO ()) -> IO ByteString -> (IO ByteString -> IO a) -> IO a
+withGzipSource afterStream source consume = do
   state <- newIORef (Zlib.decompressIO Zlib.gzipFormat Zlib.defaultDecompressParams)
   let pull =
         readIORef state >>= \case
@@ -147,16 +196,64 @@ withGzipSource source consume = do
           Zlib.DecompressOutputAvailable output next -> do
             next >>= writeIORef state
             pure output
-          Zlib.DecompressStreamEnd _ -> pure BS.empty
-          Zlib.DecompressStreamError err -> throwIO (GzipFailure err)
+          Zlib.DecompressStreamEnd rest -> BS.empty <$ afterStream rest
+          Zlib.DecompressStreamError err -> throwIO (GzipFailure (show err))
   consume pull
+
+-- | Where a reading of bzip2 streams is, with the bytes in hand: before a
+-- stream or the end, or inside a stream.
+data Bzip2Position = BetweenStreams !ByteString | InStream !(Decoder IO Int) !ByteString
+
+-- | The bzip2 streams of a source, one after another, decompressed as a
+-- source that refuses other bytes after the last.  nova-cache's decoder
+-- passes over those without a word, so this runs the decoder that says how
+-- much of its input it took.  Once nova-cache's can refuse them, that one
+-- serves here too.
+withBzip2Streams :: IO ByteString -> (IO ByteString -> IO a) -> IO a
+withBzip2Streams source consume = do
+  state <- newIORef (BetweenStreams BS.empty)
+  let pull =
+        readIORef state >>= bzip2Step source >>= \case
+          Nothing -> pure BS.empty
+          Just (output, after) -> do
+            writeIORef state $! after
+            if BS.null output then pull else pure output
+      release =
+        readIORef state >>= \case
+          InStream decoder _ -> decoderRelease decoder
+          BetweenStreams _ -> pure ()
+  consume pull `finally` release
+
+-- | One step of a reading of bzip2 streams: the output it gives, which may
+-- be none, and where the reading is after it, or 'Nothing' at the end.
+bzip2Step :: IO ByteString -> Bzip2Position -> IO (Maybe (ByteString, Bzip2Position))
+bzip2Step source position = case position of
+  BetweenStreams held
+    | startsBzip2 held -> bzip2Decoder >>= either refuseStatus (\decoder -> moved (InStream decoder held))
+    | BS.length held < smallestBzip2Bytes -> source >>= \chunk -> if BS.null chunk then ended held else moved (BetweenStreams (held <> chunk))
+    | otherwise -> ended held
+  InStream decoder held
+    | BS.null held -> source >>= \chunk -> if BS.null chunk then refuse "input ends inside a bzip2 stream" else moved (InStream decoder chunk)
+    | otherwise -> do
+        Call output consumed status <- decoderCall decoder held
+        Just . (,) output <$> positionAfter decoder (BS.drop consumed held) status
+  where
+    moved after = pure (Just (BS.empty, after))
+    ended held = Nothing <$ onlyZeros (Bzip2.Bzip2StreamError trailingBytes) source held
+    positionAfter decoder rest status = case status of
+      Going -> pure (InStream decoder rest)
+      Ended -> BetweenStreams rest <$ decoderRelease decoder
+      Failed code -> refuseStatus code
+    refuse = throwIO . Bzip2.Bzip2StreamError
+    refuseStatus code = refuse ("libbz2 status " <> show code)
 
 -- | Run a read of a decompressed source, a corrupt stream giving the
 -- reason the decoder gives for it.
 decodingFailure :: IO a -> IO (Either Text a)
 decodingFailure action =
   (Right <$> action)
-    `catches` [ Handler (\(GzipFailure err) -> pure (Left ("gzip stream error: " <> T.pack (show err)))),
+    `catches` [ Handler (\(GzipFailure reason) -> pure (Left ("gzip stream error: " <> T.pack reason))),
+                Handler (\(OutputOverBound bound) -> pure (Left ("compressed stream decompresses to more than " <> T.pack (show bound) <> " bytes"))),
                 Handler (pure . Left . xzReason),
                 Handler (pure . Left . zstdReason),
                 Handler (pure . Left . bzip2Reason)

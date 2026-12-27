@@ -10,7 +10,10 @@
 -- is read for the attributes libarchive refuses in one and applies to
 -- nothing, a GNU volume label is passed over, and a Solaris ACL header's
 -- body is skipped unparsed.  A sparse member is refused, since nothing
--- here rebuilds its holes.
+-- here rebuilds its holes.  A caller that reports what it may not have seen
+-- is told of a member whose headers are not written plainly, which another
+-- program may read differently ('TarDisputed'), and of what follows the end
+-- ('TarDone').
 --
 -- Names and link targets are bytes, as the archive carries them, and are
 -- copies, so an entry does not keep alive the chunk it was read from.
@@ -22,6 +25,7 @@ module Nix.Fetch.Tar
     FileStep (..),
     tarReader,
     bidsAsTar,
+    meantAsTar,
 
     -- * Shared with the zip reader
     cString,
@@ -30,11 +34,11 @@ module Nix.Fetch.Tar
 where
 
 import Control.Applicative ((<|>))
-import Data.Bits (complement, shiftL, testBit, xor, (.&.), (.|.))
+import Data.Bits (bit, complement, shiftL, testBit, xor, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Int (Int64, Int8)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64, Word8)
@@ -78,16 +82,26 @@ data TarFailure
   deriving (Eq, Show)
 
 -- | The reader between entries.  Hand 'TarAwait' the next chunk, the
--- empty chunk meaning the end of input.  After 'TarDone' the rest of the
--- input is not read, as libarchive reads nothing past the end-of-archive
--- mark.  The continuations of 'TarFile' and 'TarOther' are lazy, so an
--- entry is handed over before the next is worked out.
+-- empty chunk meaning the end of input.  The continuations of 'TarFile',
+-- 'TarOther' and 'TarDisputed' are lazy, so an entry is handed over before
+-- the next is worked out.
 data TarStep
   = TarAwait !(ByteString -> TarStep)
   | -- | A regular file of the given size, whose contents follow.
     TarFile !TarEntry !Word64 FileStep
   | TarOther !TarEntry !TarNode TarStep
-  | TarDone
+  | -- | The headers of the member of this name, which has been read as
+    -- libarchive reads it, are not written plainly, so another tar program may
+    -- read it differently and find other files in it or after it.  Plain
+    -- headers are such as tar programs write: only a file has bytes, none of
+    -- its names is a directory's, its size is the same wherever it is given,
+    -- and no field or record is malformed.  Headers that no member follows
+    -- are named by the last of them.
+    TarDisputed !ByteString TarStep
+  | -- | The end of the archive, with what the last chunk fed holds after the
+    -- first block of the end-of-archive mark.  The input after it is not read,
+    -- as libarchive reads nothing past the mark.
+    TarDone !ByteString
   | TarFail !TarFailure
 
 -- | The reader inside a regular file's contents, which pass through as
@@ -118,7 +132,7 @@ paddingOf size = negate size .&. fromIntegral (blockBytes - 1)
 -- | A header field, by its offset and width in the ustar layout.
 data Field = Field !Int !Int
 
-nameField, modeField, uidField, gidField, sizeField, mtimeField, checksumField, linkNameField, magicField, versionField, devMajorField, devMinorField, prefixField :: Field
+nameField, modeField, uidField, gidField, sizeField, mtimeField, checksumField, linkNameField, magicField, versionField, devMajorField, devMinorField, prefixField, unusedField :: Field
 nameField = Field 0 100
 modeField = Field 100 8
 uidField = Field 108 8
@@ -132,6 +146,11 @@ versionField = Field 263 2
 devMajorField = Field 329 8
 devMinorField = Field 337 8
 prefixField = Field 345 155
+unusedField = Field 500 12
+
+-- | The fields that hold a number, apart from the checksum.
+numberFields :: [Field]
+numberFields = [modeField, uidField, gidField, sizeField, mtimeField, devMajorField, devMinorField]
 
 -- | Where the type flag is.
 typeFlagOffset :: Int
@@ -192,9 +211,25 @@ headerPath block = case (variantOf block, BS.unsnoc prefix) of
     prefix = fieldString prefixField block
     name = fieldString nameField block
 
+-- | Whether a name ends in a slash, as a directory's does.
+endsInSlash :: ByteString -> Bool
+endsInSlash = maybe False ((== slash) . snd) . BS.unsnoc
+
+-- | Whether a header's own name is a directory's, and not a longer name cut
+-- off at a slash, as one that fills the field may be.
+namesDirectory :: ByteString -> Bool
+namesDirectory block = endsInSlash (headerPath block) && BS.length (fieldString nameField block) < width
+  where
+    Field _ width = nameField
+
 -- ---------------------------------------------------------------------------
 -- Numbers
 -- ---------------------------------------------------------------------------
+
+-- | Whether a byte is an octal digit, or one that fills up a number's field.
+isOctal, isPadding :: Word8 -> Bool
+isOctal c = c >= zero && c <= seven
+isPadding c = c == space || c == 0
 
 -- | A numeric field as libarchive reads it: base 256 when its first byte
 -- has the high bit set, as GNU tar writes a value octal cannot hold, and
@@ -246,24 +281,49 @@ base256 bytes = case BS.uncons bytes of
 -- Header checks
 -- ---------------------------------------------------------------------------
 
--- | Whether a block is the end-of-archive mark, all zeros.
-nullBlock :: ByteString -> Bool
-nullBlock = BS.all (== 0)
+-- | Whether bytes are all zeros, as the end-of-archive mark is and what
+-- follows a string in its field.
+allZeros :: ByteString -> Bool
+allZeros = BS.all (== 0)
 
 -- | libarchive's checksum test: the field holds octal, and equals the sum
 -- of the header's bytes with the field read as spaces, the bytes unsigned
 -- as POSIX says or signed as some old writers summed them.
 checksumValid :: ByteString -> Bool
-checksumValid block = BS.all octalOrPadding stored && (expected == unsignedSum || expected == signedSum)
+checksumValid block = BS.all octalOrPadding stored && baseN 8 stored `elem` [unsignedSum block, signedSum block]
   where
     stored = fieldBytes checksumField block
-    octalOrPadding c = c == space || c == 0 || (c >= zero && c <= seven)
-    expected = toInteger (baseN 8 stored)
+    octalOrPadding c = isPadding c || isOctal c
+
+-- | The sums of a header's bytes that 'checksumValid' compares with.
+unsignedSum, signedSum :: ByteString -> Int64
+unsignedSum = headerSum fromIntegral
+signedSum = headerSum (\b -> fromIntegral (fromIntegral b :: Int8))
+
+-- | The sum of what each byte of a header counts for, the checksum field
+-- read as spaces.
+headerSum :: (Word8 -> Int64) -> ByteString -> Int64
+headerSum counted block = BS.foldl' (\acc b -> acc + counted b) fieldAsSpaces outside
+  where
     Field offset width = checksumField
     outside = BS.take offset block <> BS.drop (offset + width) block
-    fieldAsSpaces = toInteger width * toInteger space
-    unsignedSum = fieldAsSpaces + BS.foldl' (\acc b -> acc + toInteger b) 0 outside
-    signedSum = fieldAsSpaces + BS.foldl' (\acc b -> acc + toInteger (fromIntegral b :: Int8)) 0 outside
+    fieldAsSpaces = fromIntegral width * fromIntegral space
+
+-- | Whether bytes start with a block meant as a tar header, though libarchive
+-- may not take it as an archive's first: one with the magic of POSIX's ustar
+-- format or of GNU's, or with the right checksum, however that is written.
+-- Tar programs read the field as base 256, from its first octal digit, or as
+-- all the digits before a NUL, whatever is between them.
+meantAsTar :: ByteString -> Bool
+meantAsTar bytes = hasMagic || (BS.length block == blockBytes && any (`elem` [unsignedSum block, signedSum block]) readings)
+  where
+    block = BS.take blockBytes bytes
+    hasMagic = case variantOf block of
+      VariantOld -> False
+      VariantGnu -> True
+      VariantUstar -> True
+    stored = fieldBytes checksumField block
+    readings = [tarNumber stored, baseN 8 (BS.dropWhile (not . isOctal) stored), baseN 8 (BS.filter isOctal (cString stored))]
 
 -- | Whether libarchive's tar bidder takes a header: a valid checksum, a
 -- type flag that is NUL or alphanumeric, and number fields that are base
@@ -272,13 +332,49 @@ bidsAsTar :: ByteString -> Bool
 bidsAsTar block =
   checksumValid block
     && (flag == 0 || isAlphaNumeric flag)
-    && all (validNumber . (`fieldBytes` block)) [modeField, uidField, gidField, mtimeField, sizeField, devMajorField, devMinorField]
+    && all (validNumber . (`fieldBytes` block)) numberFields
   where
     flag = typeFlag block
     isAlphaNumeric c = (c >= zero && c <= nine) || (c >= upperA && c <= upperZ) || (c >= lowerA && c <= lowerZ)
     validNumber bytes = case BS.uncons bytes of
       Just (marker, _) | marker == 0x80 || marker == 0xff || marker == 0 -> True
-      _ -> BS.all (\c -> c == space || c == 0) (BS.dropWhile (\c -> c >= zero && c <= seven) (BS.dropWhile (== space) bytes))
+      _ -> plainOctal bytes
+
+-- | Whether a field is octal digits with only spaces before them and only
+-- spaces and NULs after.
+plainOctal :: ByteString -> Bool
+plainOctal = BS.all isPadding . BS.dropWhile isOctal . BS.dropWhile (== space)
+
+-- | Whether a field holds plain octal, or base 256 that a double holds
+-- exactly, as some programs keep a number.  From other bytes one program takes
+-- the octal digits they start with, and another takes 8 and 9 too, reads on
+-- past a leading NUL or refuses the header.
+plainNumber :: ByteString -> Bool
+plainNumber bytes = case BS.uncons bytes of
+  Just (marker, _) | marker == 0x80 || marker == 0xff -> number >= negate doubleLimit && number <= doubleLimit
+  _ -> plainOctal bytes
+  where
+    number = tarNumber bytes
+    doubleLimit = bit 53
+
+-- | Whether a header is written plainly, as tar programs write one: with
+-- POSIX's magic, GNU's or none, plain numbers, the unsigned checksum, a name,
+-- and a link target if it is a link's and only then.  A program that refuses
+-- a header libarchive takes, and looks for the next in the block after it,
+-- finds headers in what is a file's contents to libarchive.  The checksum
+-- ends inside its field, since a program may read on into the type flag.
+plainHeader :: ByteString -> Bool
+plainHeader block =
+  (hasUstarMagic block || hasGnuMagic block || allZeros (fieldBytes magicField block <> fieldBytes versionField block))
+    && allZeros (fieldBytes unusedField block)
+    && plainOctal checksum
+    && maybe False (isPadding . snd) (BS.unsnoc checksum)
+    && baseN 8 checksum == unsignedSum block
+    && all (plainNumber . (`fieldBytes` block)) numberFields
+    && not (BS.null (fieldString nameField block))
+    && BS.null (fieldString linkNameField block) == (typeFlag block `notElem` [hardLinkFlag, symlinkFlag])
+  where
+    checksum = fieldBytes checksumField block
 
 -- | Whether the bidder scores a header past 50, the threshold above which
 -- it takes a ustar header as the start of a tar archive and a hard link
@@ -305,6 +401,13 @@ data Pending = Pending
     pendingSize :: !(Maybe Int64),
     pendingSparse :: !Bool,
     pendingWarning :: !(Maybe Text),
+    -- | Whether the headers seen are written plainly, apart from what
+    -- 'pendingWarning' says of them.
+    pendingPlain :: !Bool,
+    -- | Whether one gave a name that ends in a slash.
+    pendingSlash :: !Bool,
+    -- | The name of the last of them.
+    pendingHeader :: !ByteString,
     -- | The type flags of the headers seen.
     pendingSeen :: ![Word8],
     -- | Whether a header was seen after which the end of input is a
@@ -314,7 +417,24 @@ data Pending = Pending
   }
 
 noPending :: Pending
-noPending = Pending Nothing Nothing Nothing False Nothing [] False
+noPending = Pending Nothing Nothing Nothing False Nothing True False BS.empty [] False
+
+-- | Whether the headers before an entry's own leave no doubt about it.
+undisputed :: Pending -> Bool
+undisputed pending = pendingPlain pending && isNothing (pendingWarning pending)
+
+-- | The headers' state with one more condition for them to be plain.
+plainIf :: Bool -> Pending -> Pending
+plainIf condition pending = pending {pendingPlain = pendingPlain pending && condition}
+
+-- | The headers' state once one of them gives a name or a link target.  A
+-- program may take an empty one for a missing one, and read on past a NUL.
+givenString :: ByteString -> Pending -> Pending
+givenString given = plainIf (not (BS.null given) && BS.notElem 0 given)
+
+-- | The headers' state once one of them gives the entry's name.
+givenPath :: ByteString -> Pending -> Pending
+givenPath given pending = givenString given pending {pendingSlash = pendingSlash pending || endsInSlash given}
 
 -- | Fail while reading an entry's headers, naming the entry as far as
 -- they have.
@@ -328,50 +448,63 @@ headers position format pending leftover = collect blockBytes leftover header sh
   where
     short partial
       | BS.null partial && pendingStarted pending = failHeader "Damaged tar archive (end-of-archive within a sequence of headers)"
-      | BS.null partial = TarDone
+      | BS.null partial = end BS.empty
       | FirstHeader <- position = TarFail TarUnrecognized
       | otherwise = failHeader "Truncated tar archive detected while reading next header"
     header block rest
-      | nullBlock block = TarDone
+      | allZeros block = end rest
       | FirstHeader <- position, not (bidsAsTar block) = TarFail TarUnrecognized
       | not (checksumValid block) = failHeader "Damaged tar archive (bad header checksum)"
       | otherwise = special block rest
+    end rest
+      | undisputed pending = TarDone rest
+      | otherwise = TarDisputed (BS.copy (pendingHeader pending)) (TarDone rest)
     failHeader = failFor pending
     later = headers LaterHeader
     seen flag = flag `elem` pendingSeen pending
-    marked flag =
-      pending
-        { pendingSeen = flag : pendingSeen pending,
-          pendingStarted = pendingStarted pending || (flag /= volumeFlag && flag /= globalFlag)
-        }
-    warned flag message
-      | seen flag = (marked flag) {pendingWarning = Just message}
-      | otherwise = marked flag
+    -- A program may give this header the size or the name that one before it
+    -- gave the entry, and may take it for a directory, with no body, by its
+    -- name.
+    marked block =
+      plainIf
+        (plainHeader block && isNothing (pendingSize pending) && not (pendingSlash pending || namesDirectory block))
+        pending
+          { pendingSeen = flag : pendingSeen pending,
+            pendingStarted = pendingStarted pending || (flag /= volumeFlag && flag /= globalFlag),
+            pendingHeader = headerPath block
+          }
+      where
+        flag = typeFlag block
+    warned block message
+      | seen (typeFlag block) = (marked block) {pendingWarning = Just message}
+      | otherwise = marked block
     metadataShort = failHeader "Truncated archive detected while reading metadata"
     special block rest = case typeFlag block of
       flag
         | flag == aclFlag, seen flag -> failHeader "Redundant 'A' header"
-        | flag == aclFlag -> specialBody block rest (marked flag) (const id) (later FormatPax)
+        | flag == aclFlag -> specialBody block rest (marked block) {pendingPlain = False} (const id) (later FormatPax)
         | flag == globalFlag, seen flag -> failHeader "Redundant 'g' header"
-        | flag == globalFlag -> paxHeader PaxGlobal block rest (marked flag)
+        | flag == globalFlag -> paxHeader PaxGlobal block rest (marked block)
         | flag == longLinkFlag ->
-            specialBody block rest (warned flag "Damaged archive: Redundant 'K' headers may cause linknames to be incorrect") (\body updated -> updated {pendingLink = Just (cString body)}) (later FormatGnu)
+            specialBody block rest (warned block "Damaged archive: Redundant 'K' headers may cause linknames to be incorrect") (\target updated -> givenString target updated {pendingLink = Just (cString target)}) (later FormatGnu)
         | flag == longNameFlag ->
-            specialBody block rest (warned flag "Damaged archive: Redundant 'L' headers may cause filenames to be incorrect") (\body updated -> updated {pendingPath = Just (cString body)}) (later FormatGnu)
+            specialBody block rest (warned block "Damaged archive: Redundant 'L' headers may cause filenames to be incorrect") (\name updated -> givenPath name updated {pendingPath = Just (cString name)}) (later FormatGnu)
         | flag == volumeFlag, bodySize block < 0 || bodySize block > pathnameLimit -> failHeader "Damaged tar archive (invalid GNU volume header)"
         | flag == volumeFlag ->
             -- The label's block is consumed with its body, so a short input
-            -- is reported against both.
-            skipping (fromIntegral blockBytes + padded (bodySize block)) (fromIntegral blockBytes) rest (later FormatGnu (warned flag "Redundant 'V' header")) failHeader
+            -- is reported against both.  To a program that takes a label for
+            -- a member, a body is that member's, and so are the headers
+            -- before it.
+            skipping (fromIntegral blockBytes + padded (bodySize block)) (fromIntegral blockBytes) rest (later FormatGnu (plainIf (bodySize block == 0 && null (pendingSeen pending)) (warned block "Redundant 'V' header"))) failHeader
         | flag == sunPaxFlag || flag == paxFlag,
           seen sunPaxFlag || seen paxFlag ->
             failHeader (if flag == paxFlag then "Redundant 'x' header" else "Redundant 'X'/'x' header")
-        | flag == sunPaxFlag || flag == paxFlag -> paxHeader PaxExtended block rest (marked flag)
+        | flag == sunPaxFlag || flag == paxFlag -> paxHeader PaxExtended block rest (marked block)
         | otherwise -> entryHeader format pending block rest
     -- The body of a long name, a long link or an ACL, held whole, with
-    -- the headers' state once the flag is marked and how the body
-    -- changes it.  The body's padding is consumed with it, so a short
-    -- input is reported against both.
+    -- the headers' state once the header is marked and how the body, but
+    -- for the NULs at its end, changes it.  The body's padding is consumed
+    -- with it, so a short input is reported against both.
     specialBody block rest marking update next
       | size < 0 || size > entryLimit = failHeader ("Special header has invalid size: " <> T.pack (show size))
       | size > pathnameLimit =
@@ -380,7 +513,7 @@ headers position format pending leftover = collect blockBytes leftover header sh
           collect
             (fromIntegral size)
             rest
-            (\body afterBody -> let updated = update body marking in skipping (size + paddingOf size) size afterBody (next updated) (failFor updated))
+            (\body afterBody -> pastPadding size (paddingOf size) (update (BS.dropWhileEnd (== 0) body) marking) afterBody next)
             (const metadataShort)
       where
         size = bodySize block
@@ -392,6 +525,18 @@ headers position format pending leftover = collect blockBytes leftover header sh
       | otherwise = paxBody scope (later FormatPax) marking size rest
       where
         size = bodySize block
+
+-- | Read the padding after a special header's body, @held@ bytes of which
+-- are asked for together with the padding, and go on with the headers' state.
+-- A program may read a name or a record on into the padding, so only zeros
+-- are plain there.
+pastPadding :: Int64 -> Int64 -> Pending -> ByteString -> (Pending -> ByteString -> TarStep) -> TarStep
+pastPadding held padding pending bytes next =
+  collect
+    (fromIntegral padding)
+    bytes
+    (\filling -> next (plainIf (allZeros filling) pending))
+    (\partial -> failFor pending (truncatedInput (held + padding) (held + fromIntegral (BS.length partial))))
 
 -- | The size a special header's body declares.
 bodySize :: ByteString -> Int64
@@ -480,9 +625,7 @@ paxBody scope finish marking size = records marking (PaxNames Nothing Nothing) s
   where
     padding = paddingOf size
     records pending names remaining bytes
-      | remaining == 0 =
-          let applied = applyNames names pending
-           in skipping padding 0 bytes (finish applied) (failFor applied)
+      | remaining == 0 = pastPadding 0 padding (applyNames names pending) bytes finish
       | otherwise =
           peeking
             (fromIntegral (windowOf remaining))
@@ -495,22 +638,18 @@ paxBody scope finish marking size = records marking (PaxNames Nothing Nothing) s
         | PaxGlobal <- scope,
           refusedGlobally (recordKey found) ->
             failFor pending ("Unsupported pax global extended header attribute '" <> bytesToTextLossy (recordKey found) <> "'")
-        | otherwise -> value pending names (remaining - fromIntegral (recordPrologue found)) found (BS.drop (recordPrologue found) ahead)
+        | otherwise -> value (plainIf (plainRecord ahead (recordKey found)) pending) names (remaining - fromIntegral (recordPrologue found)) found (BS.drop (recordPrologue found) ahead)
     -- A record's value, from the bytes after its equals sign.
     value pending names remaining found bytes = case scope of
       PaxGlobal -> ignored pending
       PaxExtended -> case paxKeyOf (recordKey found) of
-        PathKey -> keepName (\v -> names {paxPath = nonEmpty v})
-        LinkKey -> keepName (\v -> names {paxLink = nonEmpty v})
+        PathKey -> keepName givenPath (\v -> names {paxPath = nonEmpty v})
+        LinkKey -> keepName givenString (\v -> names {paxLink = nonEmpty v})
         SizeKey
           -- A size too long to be a number fails without a message.
           | len > paxNumberLimit -> failFor pending ""
           | otherwise ->
-              collect
-                (fromIntegral len)
-                bytes
-                (sized . baseN 10)
-                (const metadataShort)
+              collect (fromIntegral len) bytes sized (const metadataShort)
         SparseKey -> ignored pending {pendingSparse = True}
         OtherKey -> ignored pending
       where
@@ -518,18 +657,25 @@ paxBody scope finish marking size = records marking (PaxNames Nothing Nothing) s
         left = remaining - len
         nonEmpty v = if BS.null v then Nothing else Just v
         metadataShort = failFor pending "Truncated archive detected while reading metadata"
-        ignored kept =
-          skipping len 0 bytes (terminated kept names left) (const (failFor pending "Truncated tar archive detected while completing pax attribute"))
+        -- A value of no use here is only looked at for a newline, which a
+        -- program that reads a body by its lines takes for a record's end,
+        -- and one too long to hold is not taken for plain.
+        ignored kept
+          | len > pathnameLimit = skipping len 0 bytes (terminated kept {pendingPlain = False} names left) (const attributeShort)
+          | otherwise = collect (fromIntegral len) bytes (\v -> terminated (plainIf (onOneLine v) kept) names left) (const attributeShort)
+        attributeShort = failFor pending "Truncated tar archive detected while completing pax attribute"
         -- A name too long to keep is passed over with a warning, and one
         -- of no bytes is not a name.
-        keepName store
+        keepName given store
           | len > pathnameLimit =
               skipping len 0 bytes (terminated pending {pendingWarning = Just ""} names left) (failFor pending)
           | otherwise =
-              collect (fromIntegral len) bytes (\v after -> terminated pending (store v) left after) (const metadataShort)
-        sized number after
-          | number < 0 || number == maxBound = failFor pending "Tar size attribute overflow"
-          | otherwise = terminated pending {pendingSize = Just number} names left after
+              collect (fromIntegral len) bytes (\v -> terminated (plainIf (onOneLine v) (given v pending)) (store v) left) (const metadataShort)
+        sized v
+          | number < 0 || number == maxBound = const (failFor pending "Tar size attribute overflow")
+          | otherwise = terminated (plainIf (isDecimal v && isNothing (pendingSize pending)) pending {pendingSize = Just number}) names left
+          where
+            number = baseN 10 v
     -- A record ends in a newline, checked once its value is applied.
     terminated pending names remaining bytes =
       peeking 1 bytes check (failFor pending "Truncated tar archive detected while completing pax attribute")
@@ -576,6 +722,20 @@ paxRecord window remaining = do
   if valueBytes == 0
     then Left "Malformed pax attributes"
     else Right (PaxRecord (BS.take keyLength keyArea) prologue (fromIntegral valueBytes - 1))
+
+-- | Whether a record's length and key are written plainly: programs differ on
+-- a length with zeros before it, and on where a key starts and ends that has
+-- a blank or a NUL in it.
+plainRecord :: ByteString -> ByteString -> Bool
+plainRecord bytes key = BS.take 1 bytes /= "0" && BS.all (> space) key
+
+-- | Whether a value holds no newline.
+onOneLine :: ByteString -> Bool
+onOneLine = BS.notElem lineFeed
+
+-- | Whether a value is decimal digits alone.
+isDecimal :: ByteString -> Bool
+isDecimal digits = not (BS.null digits) && BS.all (\c -> c >= zero && c <= nine) digits
 
 -- | The length a record opens with, and the bytes it and the space after
 -- it take.
@@ -658,7 +818,8 @@ entryHeader format pending block rest
     link = BS.copy $ case pendingLink pending of
       Just named | not (BS.null named) -> named
       _ -> fieldString linkNameField block
-    size = fromMaybe (fieldNumber sizeField block) (pendingSize pending)
+    headerSize = fieldNumber sizeField block
+    size = fromMaybe headerSize (pendingSize pending)
     -- A link a GNU long-link header or a pax linkpath gave is set as a hard
     -- link on any entry that is not a symlink, a regular file or a
     -- directory among them.
@@ -667,8 +828,7 @@ entryHeader format pending block rest
       _ -> Nothing
     -- libarchive reads a regular entry whose name ends in a slash as a
     -- directory, with no body, when its headers gave no warning.
-    endsInSlash = maybe False ((== slash) . snd) (BS.unsnoc path)
-    asDirectory = regular && endsInSlash && isNothing (pendingWarning pending)
+    asDirectory = regular && endsInSlash path && isNothing (pendingWarning pending)
     -- Whether the type flag is one libarchive reads as a regular file.
     regular = flag `notElem` [hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag]
     -- What the entry is, when it is not a regular file.
@@ -688,7 +848,20 @@ entryHeader format pending block rest
           tarExecutable = testBit (fieldNumber modeField block) ownerExecuteBit,
           tarWarning = pendingWarning pending
         }
-    next = headers LaterHeader headerFormat noPending
+    next after
+      | plain = following after
+      | otherwise = TarDisputed path (following after)
+    -- Whether the entry's headers are written plainly, those before its own
+    -- among them.  Only a file has bytes, and one with bytes is a directory by
+    -- none of its names: a program may go by another than libarchive does, or
+    -- take a header of the old type for a directory by its own name alone.
+    plain = undisputed pending && plainHeader block && size == headerSize && plainBody
+    plainBody
+      | size == 0 = flag `elem` (oldFileFlag : [fileFlag .. fifoFlag])
+      | isJust node || pendingSlash pending || namesDirectory block = False
+      | flag == oldFileFlag = not (endsInSlash (headerPath block))
+      | otherwise = flag == fileFlag
+    following = headers LaterHeader headerFormat noPending
     -- What follows an entry that is not a regular file.  A hard link keeps
     -- its size by the rules below; the body a regular entry or a dump
     -- directory has is passed over when the entry is a hard link only
@@ -813,7 +986,9 @@ lowerA = 0x61
 lowerZ = 0x7a
 
 -- | The type flags the reader acts on.
-hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag, sparseFlag, aclFlag, globalFlag, longLinkFlag, longNameFlag, volumeFlag, sunPaxFlag, paxFlag :: Word8
+oldFileFlag, fileFlag, hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag, sparseFlag, aclFlag, globalFlag, longLinkFlag, longNameFlag, volumeFlag, sunPaxFlag, paxFlag :: Word8
+oldFileFlag = 0
+fileFlag = 0x30
 hardLinkFlag = 0x31
 symlinkFlag = 0x32
 charDeviceFlag = 0x33

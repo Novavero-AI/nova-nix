@@ -1,70 +1,66 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Reading what a fetched output's bytes hold, for "Nix.Trust".
 --
 -- A fetched output is one file or a tree of them.  Each file is read for
--- prebuilt code by its header ('prebuiltKind'): an executable image, an
--- object file, or an ar archive, whose members are not read.  A file that
--- is a tar archive, plain or compressed with gzip, bzip2, xz or zstd, is
--- opened instead, and each regular file in it is read the same way; an
--- archive inside it is not opened, nor reported as not read.  A file of
--- the output in another archive format the scan knows is reported as not
--- read, never as holding no prebuilt code.
--- The bytes say which a file is, never its name: a source archive and a
--- prebuilt package share their suffixes.  A symbolic link is not
--- followed: a target inside the tree is read where it is, and one outside
--- it is not part of the output.
+-- prebuilt code by its header ('codeRead'): an executable image, an object
+-- file, or an ar archive, whose members are not read.  A file that is a tar
+-- archive is opened too, and each file in it is read the same way; an
+-- archive or a compressed file inside it is not opened, nor reported as not
+-- read.  A file that is compressed with gzip, bzip2, xz or zstd is
+-- decompressed first, as often as it is compressed.  The bytes say which a
+-- file is, never its name: a source archive and a prebuilt package share
+-- their suffixes.  A symbolic link is not followed: a target inside the
+-- tree is read where it is, and one outside it is not part of the output.
 --
--- A file that cannot be read is reported as not read, with why, and the
--- scan goes on with the rest.  A fetched file is read whole; what it
--- decompresses to is read as it streams, and of each member only as far
--- as its header needs, except that xz and bzip2 decode a stream whole,
--- within 'decompressedBudget'.  A file of prebuilt code is read whole,
--- for the SHA-256 that names it as a fixed-output input of the same bytes
--- ("Nix.Trust").
+-- Archives and compressed files are read as @fetchTarball@ reads them
+-- ("Nix.Fetch.Tar", "Nix.Compression.Stream").  What is not read is
+-- reported, with why, and never counts as free of prebuilt code: a file that
+-- cannot be opened or decompressed to its end, one in another archive format
+-- the scan knows, an archive that the reader stops in, as it does at a
+-- sparse file, and bytes other than zeros after the end of an archive or of
+-- a compressed file.  The scan sees what @fetchTarball@ sees, so a member whose
+-- headers are not written plainly is reported too: another tar program may
+-- read it differently.  What an archive or a compressed file holds beside its
+-- files, such as headers and padding, is neither looked at nor reported
+-- otherwise, and a file in a format the scan does not know is read as it is.
+--
+-- A file is read a chunk at a time and never held whole, whatever it is and
+-- decompresses to.
 module Nix.Trust.Scan
   ( scanFetched,
   )
 where
 
-import qualified Codec.Archive.Tar as Tar
-import qualified Codec.Archive.Tar.Entry as TarEntry
-import qualified Codec.Compression.GZip as GZip
-import qualified Codec.Compression.Zstd.Lazy as Zstd
-import Control.Exception (ErrorCall, Handler (..), IOException, catches, displayException, evaluate, try)
-import Data.Bifunctor (bimap)
+import Control.Exception (IOException, displayException, try)
+import Control.Monad (unless)
+import Control.Monad.State.Strict (StateT, gets, modify', runStateT)
+import Control.Monad.Trans (lift)
+import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Lazy as BL
 import Data.List (find, sort)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import Nix.Builder.Unpack (UnpackLimits (..), defaultUnpackLimits)
-import Nix.Compression.Stream (Compression (..), bzip2Reason, compressionOf, xzReason)
-import Nix.Hash (sha256LazyHex)
-import Nix.Trust (CodePlace (..), ContentFacts (..), FoundCode (..), UnreadFile (..), prebuiltKind)
-import qualified NovaCache.Bzip2 as Bzip2
-import qualified NovaCache.Xz as Xz
+import Nix.Compression.Stream (Compression (..), compressionOf, decodingFailure, withWholeDecompressed)
+import Nix.Fetch.Archive (compressionLimit, fileChunkBytes, leadBytes, peek)
+import Nix.Fetch.Tar (FileStep (..), TarEntry (..), TarFailure (..), TarStep (..), meantAsTar, tarReader)
+import Nix.Fetch.Url (bytesToTextLossy)
+import Nix.Trust (CodePlace (..), CodeReading, ContentFacts (..), FoundCode (..), UnreadFile (..), codeRead, readChunk, startReading)
 import System.Directory (doesDirectoryExist, listDirectory, pathIsSymbolicLink)
 import System.FilePath ((</>))
+import System.IO (IOMode (ReadMode), withBinaryFile)
 
 -- ---------------------------------------------------------------------------
 -- Formats
 -- ---------------------------------------------------------------------------
 
--- | How a failure names a stream.
-codecName :: Compression -> Text
-codecName codec = case codec of
-  Gzip -> "gzip"
-  Zstd -> "zstd"
-  Xz -> "xz"
-  Bzip2 -> "bzip2"
-  Uncompressed -> "file"
-
 -- | Archive and compression formats the scan recognises and does not
 -- open, each as the report names a file of it and by the bytes such a
 -- file starts with.
-unopenedFormats :: [(Text, BS.ByteString)]
+unopenedFormats :: [(Text, ByteString)]
 unopenedFormats =
   [ ("a zip archive", "PK\x03\x04"),
     ("a zip archive", "PK\x05\x06"),
@@ -72,25 +68,20 @@ unopenedFormats =
     ("a 7z archive", BS.pack [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]),
     ("a rar archive", BS.pack [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07]),
     ("a cabinet archive", "MSCF"),
+    ("a xar archive", "xar!\0"),
+    ("a cpio archive", "070701"),
+    ("a cpio archive", "070702"),
+    ("a cpio archive", "070707"),
     ("an rpm package", BS.pack [0xED, 0xAB, 0xEE, 0xDB]),
     ("an lzip stream", "LZIP"),
     ("an lz4 stream", BS.pack [0x04, 0x22, 0x4D, 0x18]),
+    ("an lzop stream", BS.pack [0x89, 0x4C, 0x5A, 0x4F, 0x00, 0x0D, 0x0A, 0x1A, 0x0A]),
     ("a compress stream", BS.pack [0x1F, 0x9D]),
     ("an OLE compound file, such as an MSI installer", BS.pack [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
   ]
 
--- | Where a POSIX or GNU tar header holds its magic.
-tarMagicOffset :: Int
-tarMagicOffset = 257
-
--- | The magic of POSIX's ustar format, which GNU tar's own begins with
--- too.
-tarMagic :: BL.ByteString
-tarMagic = "ustar"
-
--- | How much an xz or bzip2 stream may decompress to: the budget
--- @builtin:unpack@ extracts within.  Those decoders return the whole
--- output at once, where gzip and zstd stream theirs.
+-- | How much each compression of a file may decompress to: the budget
+-- @builtin:unpack@ extracts within.
 decompressedBudget :: Word64
 decompressedBudget = fromIntegral (ulMaxBytes defaultUnpackLimits)
 
@@ -127,7 +118,7 @@ scanEntry root components = do
       case listed of
         Left (failure :: IOException) -> pure [unread failure]
         Right names -> concat <$> traverse (\name -> scanEntry root (components ++ [name])) (sort names)
-    Right (False, False) -> scanFile here inTree
+    Right (False, False) -> either (\(failure :: IOException) -> [unread failure]) id <$> try (scanFile here inTree)
   where
     here = foldl' (</>) root components
     inTree = case components of
@@ -136,85 +127,103 @@ scanEntry root components = do
     unread failure = Unread (UnreadFile inTree (T.pack (displayException failure)))
 
 -- | The findings in one file, named by its path in a fetched tree, or
--- 'Nothing' for a fetched file.  The gzip and zstd decoders decode as the
--- walk reads, and report a corrupt stream by throwing:
--- 'GZip.DecompressError' from gzip, and 'ErrorCall' from zstd, whose
--- lazy decoder raises every decoding error with @error@, as nothing else
--- on this path does.  The walk's result is forced inside the handlers,
--- so no decoding happens after them.
+-- 'Nothing' for a fetched file.
 scanFile :: FilePath -> Maybe Text -> IO [Finding]
-scanFile path inTree = do
-  attempt <- try (BS.readFile path)
-  case attempt of
-    Left (failure :: IOException) -> pure [unreadBecause (T.pack (displayException failure))]
-    Right bytes -> do
-      let codec = compressionOf bytes
-          streamError detail = Left (codecName codec <> " stream error: " <> T.pack detail)
-      decoded <- decode codec bytes
-      walked <- case decoded of
-        Left reason -> pure (Left reason)
-        Right contents ->
-          (Right <$> evaluate (codeIn inTree contents))
-            `catches` [ Handler (\(e :: GZip.DecompressError) -> pure (streamError (show e))),
-                        Handler (\(e :: ErrorCall) -> pure (streamError (show e)))
-                      ]
-      pure $ case walked of
-        Left reason -> [unreadBecause reason]
-        Right (Walked code stopped) -> map Found code ++ [unreadBecause reason | Just reason <- [stopped]]
+scanFile path inTree = withBinaryFile path ReadMode (\handle -> decompressed compressionLimit (BS.hGetSome handle fileChunkBytes))
   where
-    unreadBecause reason = Unread (UnreadFile inTree reason)
+    -- The compressions the bytes announce are removed one inside another, as
+    -- many as fetchTarball removes.
+    decompressed :: Int -> IO ByteString -> IO [Finding]
+    decompressed remaining source =
+      decodingFailure (peek leadBytes source) >>= \case
+        Left reason -> pure [unread reason]
+        Right (lead, replayed) -> case compressionOf lead of
+          Uncompressed -> scanContents inTree lead replayed
+          compression
+            | remaining > 0 -> withWholeDecompressed decompressedBudget compression replayed (decompressed (remaining - 1))
+            | otherwise -> pure [unread ("a file compressed more than " <> T.pack (show compressionLimit) <> " times over, which the scan does not open")]
+    unread = Unread . UnreadFile inTree
 
--- | A file's bytes as the scan reads them: decompressed as their codec
--- says, otherwise as they are.  Nothing is decoded here for gzip and
--- zstd, which decode as their output is read.
-decode :: Compression -> BS.ByteString -> IO (Either Text BL.ByteString)
-decode codec bytes = case codec of
-  Gzip -> pure (Right (GZip.decompress whole))
-  Zstd -> pure (Right (Zstd.decompress whole))
-  Xz -> pure (bimap xzReason BL.fromStrict (Xz.decompress xzLimits bytes))
-  Bzip2 -> bimap bzip2Reason BL.fromStrict <$> Bzip2.decompress bzip2Limits bytes
-  Uncompressed -> pure (Right whole)
+-- | How far a file's contents are read: not to the end yet, to the end, or
+-- to where they could not be decompressed.
+data Progress = Reading | Ended | Stopped !Text
+
+-- | A file's contents as they are read: how far, and what they are as one
+-- file.
+data Contents = Contents
+  { contentsProgress :: !Progress,
+    contentsCode :: !CodeReading
+  }
+
+-- | The next chunk of a file's contents, the empty chunk at the end, or
+-- 'Nothing' where they could not be decompressed.  Either is given again
+-- without another read.
+nextChunk :: IO ByteString -> StateT Contents IO (Maybe ByteString)
+nextChunk source =
+  gets contentsProgress >>= \case
+    Ended -> pure (Just BS.empty)
+    Stopped _ -> pure Nothing
+    Reading ->
+      lift (decodingFailure source) >>= \case
+        Left reason -> Nothing <$ modify' (\contents -> contents {contentsProgress = Stopped reason})
+        Right chunk
+          | BS.null chunk -> Just chunk <$ modify' (\contents -> contents {contentsProgress = Ended})
+          | otherwise -> Just chunk <$ modify' (\contents -> contents {contentsCode = readChunk (contentsCode contents) chunk})
+
+-- | The findings in a file's contents, given the bytes they start with and a
+-- source of all of them: what they are as one file, what the members of a tar
+-- archive are, and last why they were not read to the end.  An executable
+-- whose bytes also start a tar archive is both.
+scanContents :: Maybe Text -> ByteString -> IO ByteString -> IO [Finding]
+scanContents inTree lead source = do
+  (inside, contents) <- runStateT (findings <* toEnd) (Contents Reading startReading)
+  pure $ case contentsProgress contents of
+    Stopped reason -> inside ++ [unread reason]
+    _ -> [Found (FoundCode kind (maybe FetchedFile TreeFile inTree) digest) | Just (kind, digest) <- [codeRead (contentsCode contents)]] ++ inside
   where
-    whole = BL.fromStrict bytes
-    xzLimits = Xz.XzLimits {Xz.xzMaxOutputBytes = decompressedBudget, Xz.xzMaxDecoderMemoryBytes = Xz.defaultXzDecoderMemoryBytes}
-    bzip2Limits = Bzip2.Bzip2Limits {Bzip2.bzip2MaxOutputBytes = decompressedBudget}
+    pull = nextChunk source
+    findings
+      | meantAsTar lead = tarFindings inTree pull
+      | Just (format, _) <- find ((`BS.isPrefixOf` lead) . snd) unopenedFormats = pure [unread (format <> ", which the scan does not open")]
+      | otherwise = pure []
+    toEnd = pull >>= maybe (pure ()) (\chunk -> unless (BS.null chunk) toEnd)
+    unread = Unread . UnreadFile inTree
 
--- | What reading a file's decoded bytes found: the prebuilt code, and why
--- the reading stopped short, if it did.  Its constructor is built only
--- once the walk ends, so forcing it runs the whole walk.
-data Walked = Walked ![FoundCode] !(Maybe Text)
-
--- | The prebuilt code in a file's decoded bytes: in each regular member
--- of a tar archive, or in the bytes themselves.  Bytes in an archive
--- format the scan does not open are not read, with that as the reason.
-codeIn :: Maybe Text -> BL.ByteString -> Walked
-codeIn inTree contents
-  | BL.take (BL.length tarMagic) (BL.drop (fromIntegral tarMagicOffset) contents) == tarMagic =
-      membersIn inTree (Tar.decodeLongNames (Tar.read contents))
-  | Just (format, _) <- find ((`BL.isPrefixOf` contents) . BL.fromStrict . snd) unopenedFormats =
-      Walked [] (Just (format <> ", which the scan does not open"))
-  | otherwise = case prebuiltKind contents of
-      Just kind -> Walked [FoundCode kind (maybe FetchedFile TreeFile inTree) (sha256LazyHex contents)] Nothing
-      Nothing -> Walked [] Nothing
-
--- | The prebuilt code among a tar archive's regular members, in archive
--- order, and why the archive stops reading, if it does before its end.
--- Each member is read only as far as its header needs, or whole when it
--- is prebuilt code, and what it is is forced before the next member is
--- read, so the walk holds no member's bytes past its own.
-membersIn ::
-  Maybe Text ->
-  Tar.GenEntries BL.ByteString FilePath FilePath (Either Tar.FormatError Tar.DecodeLongNamesError) ->
-  Walked
-membersIn inTree = go []
+-- | The findings among a tar archive's members, in archive order, and last
+-- why the archive is not read to its end, if the reader stops in it.  The
+-- pull gives the archive's next chunk, the empty chunk at its end, or
+-- 'Nothing' where it cannot be read on, which is the caller's to report.
+-- What a member is is forced before the next is read.
+tarFindings :: (Monad m) => Maybe Text -> m (Maybe ByteString) -> m [Finding]
+tarFindings inTree pull = members [] tarReader
   where
-    go !found entries = case entries of
-      Tar.Done -> Walked (reverse found) Nothing
-      Tar.Fail failure -> Walked (reverse found) (Just ("tar archive stops reading: " <> T.pack (either show show failure)))
-      Tar.Next entry rest -> case memberCode entry of
-        Nothing -> go found rest
-        Just !code -> go (code : found) rest
-    memberCode entry = case TarEntry.entryContent entry of
-      Tar.NormalFile content _ -> (\kind -> FoundCode kind (placed (T.pack (TarEntry.entryTarPath entry))) (sha256LazyHex content)) <$> prebuiltKind content
-      _ -> Nothing
+    -- Findings are held newest first.
+    members !found step = case step of
+      TarAwait continue -> chunkOr found (members found . continue)
+      TarFile entry _ contents -> file found (bytesToTextLossy (tarPath entry)) startReading contents
+      TarOther _ _ next -> members found next
+      TarDisputed name next -> members (unread ("the headers of its member " <> bytesToTextLossy name <> " are not written plainly, so other tar programs may read it differently") `onto` found) next
+      TarDone rest -> afterEnd found rest
+      TarFail failure -> stopped found failure
+    file !found name !reading step = case step of
+      FileAwait continue -> chunkOr found (file found name reading . continue)
+      FileChunk chunk rest -> file found name (readChunk reading chunk) rest
+      FileEnd next -> members (maybe found (\(kind, digest) -> Found (FoundCode kind (placed name) digest) `onto` found) (codeRead reading)) next
+      FileFail failure -> stopped found failure
+    afterEnd !found rest
+      | BS.any (/= 0) rest = done (unread "other bytes follow the end of the tar archive" `onto` found)
+      | otherwise = chunkOr found (\chunk -> if BS.null chunk then done found else afterEnd found chunk)
+    chunkOr found continue = pull >>= maybe (done found) continue
+    stopped found failure = done (unread ("tar archive stops reading" <> stopReason failure) `onto` found)
+    done = pure . reverse
+    onto finding found = finding `seq` (finding : found)
+    unread = Unread . UnreadFile inTree
     placed member = maybe (ArchiveMember member) (`TreeArchiveMember` member) inTree
+
+-- | Where a tar archive stops reading, if that is in a member with a name,
+-- and why.
+stopReason :: TarFailure -> Text
+stopReason failure = case failure of
+  TarUnrecognized -> ": its first header is damaged"
+  TarHeaderFailure name reason -> maybe "" ((" at " <>) . bytesToTextLossy) name <> ": " <> reason
+  TarDataFailure reason -> ": " <> reason

@@ -21,7 +21,7 @@
 -- builtin's inputs holds the builder itself is not in the graph.  A
 -- builtin runs nothing from the closure, so neither case needs the bytes.
 -- The other fact is in the bytes: an input whose files hold prebuilt code
--- ('prebuiltKind'), an executable image, an object file or a static
+-- ('codeRead'), an executable image, an object file or a static
 -- library, holds what no step of the closure built from source.  The
 -- content facts are an argument, keyed by output path, so classification
 -- runs over a pure graph and pure facts; "Nix.Trust.Scan" gathers them
@@ -40,8 +40,13 @@
 module Nix.Trust
   ( -- * Prebuilt code
     CodeKind (..),
-    prebuiltKind,
     codeKindName,
+
+    -- * Reading a file for it
+    CodeReading,
+    startReading,
+    readChunk,
+    codeRead,
 
     -- * Content facts
     CodePlace (..),
@@ -67,6 +72,8 @@ module Nix.Trust
   )
 where
 
+import Control.Applicative ((<|>))
+import Control.Monad (guard)
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -75,7 +82,6 @@ import Data.Int (Int64)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -85,6 +91,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word8)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..), transitiveDeps)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fixedOutput)
+import Nix.Hash (IncrementalHash, bytesToHexText, hashFinalizeBytes, hashUpdateChunk, sha256Init)
 import Nix.Json (Json (..))
 import Nix.Store.Path (StorePath (spName), defaultStoreDir, defaultStoreDirText, parseStorePathBaseName, storePathToText)
 
@@ -128,30 +135,81 @@ codeKindName kind = case kind of
   CoffObject -> "COFF object"
   ArArchive -> "ar archive"
 
--- | The prebuilt code these bytes are, read from their header, or
--- 'Nothing'.  A script, whatever its @#!@ line names, is not prebuilt
--- code, and neither is an @MZ@ header without a PE signature where its
--- @e_lfanew@ points, nor a COFF header whose tables do not fit in the
--- bytes.  Lazy bytes are read only as far as the header needs: the first
--- few bytes, for an @MZ@ header the bytes up to the signature its
--- @e_lfanew@ names, and for a COFF header the bytes up to the end of its
--- tables.
-prebuiltKind :: BL.ByteString -> Maybe CodeKind
-prebuiltKind bytes
-  | elfMagic `BL.isPrefixOf` bytes = Just (elfKind bytes)
-  | any (`BL.isPrefixOf` bytes) machOMagics = Just MachO
+-- | A file being read for prebuilt code, a chunk at a time.  It holds no
+-- more of the file than its header.
+data CodeReading
+  = -- | The bytes so far, fewer than 'headerBytes'.
+    InHeader !ByteString
+  | -- | A file whose header is of a kind: the bytes still to come before
+    -- what the kind has to have there, that, and the SHA-256 so far.
+    Suspected !CodeKind !Int64 !ByteString !IncrementalHash
+  | -- | A file that is not prebuilt code.
+    NotCode
+
+-- | A file nothing of which is read yet.
+startReading :: CodeReading
+startReading = InHeader BS.empty
+
+-- | Read a file's next bytes.
+readChunk :: CodeReading -> ByteString -> CodeReading
+readChunk reading bytes = case reading of
+  InHeader held
+    | BS.length held + BS.length bytes < headerBytes -> InHeader (held <> bytes)
+    | otherwise -> pastHeader (held <> bytes)
+  Suspected kind before expected hash
+    | BS.take compared expected == BS.take compared there -> Suspected kind (before - skipped) (BS.drop compared expected) (hashUpdateChunk hash bytes)
+    | otherwise -> NotCode
+    where
+      skipped = min before (fromIntegral (BS.length bytes))
+      there = BS.drop (fromIntegral skipped) bytes
+      compared = min (BS.length expected) (BS.length there)
+  NotCode -> NotCode
+
+-- | The reading of a file whose first bytes these are, its whole header or
+-- all it has.
+pastHeader :: ByteString -> CodeReading
+pastHeader bytes = case headerKind (BL.fromStrict bytes) of
+  Just (kind, before, expected) -> readChunk (Suspected kind before expected sha256Init) bytes
+  Nothing -> NotCode
+
+-- | The prebuilt code a file is once all of it is read, with its SHA-256 in
+-- lowercase base-16, or 'Nothing'.  A script, whatever its @#!@ line names,
+-- is not prebuilt code, and neither is an @MZ@ header without a PE
+-- signature where its @e_lfanew@ points, nor a COFF header whose tables do
+-- not fit in the file.
+codeRead :: CodeReading -> Maybe (CodeKind, Text)
+codeRead reading = case reading of
+  InHeader held -> finished (pastHeader held)
+  _ -> finished reading
+  where
+    finished (Suspected kind 0 expected hash) | BS.null expected = Just (kind, bytesToHexText (hashFinalizeBytes hash))
+    finished _ = Nothing
+
+-- | The bytes a header is told by: those up to the end of an @MZ@ header's
+-- @e_lfanew@, the last field looked at.
+headerBytes :: Int
+headerBytes = fromIntegral (peOffsetField + peOffsetBytes)
+
+-- | The kind of prebuilt code a file is by its first 'headerBytes', provided
+-- that it has these bytes at this offset: a signature the header points at,
+-- or none at the end of the tables that the header says it has.
+headerKind :: BL.ByteString -> Maybe (CodeKind, Int64, ByteString)
+headerKind bytes
+  | elfMagic `BL.isPrefixOf` bytes = whatever (elfKind bytes)
+  | any (`BL.isPrefixOf` bytes) machOMagics = whatever MachO
   | any (`BL.isPrefixOf` bytes) universalMagics,
     Just count <- fieldAt 4 BigEndian universalCountOffset bytes,
     count > 0,
     count < javaClassFirstMajor =
-      Just MachOUniversal
-  | arMagic `BL.isPrefixOf` bytes = Just ArArchive
+      whatever MachOUniversal
+  | arMagic `BL.isPrefixOf` bytes = whatever ArArchive
   | dosMagic `BL.isPrefixOf` bytes,
-    Just offset <- fieldAt 4 LittleEndian peOffsetField bytes,
-    peSignature `BL.isPrefixOf` BL.drop (fromIntegral offset) bytes =
-      Just PeImage
-  | isCoffObject bytes || isBigObj bytes = Just CoffObject
+    Just offset <- fieldAt peOffsetBytes LittleEndian peOffsetField bytes =
+      Just (PeImage, fromIntegral offset, peSignature)
+  | Just end <- coffObjectEnd bytes <|> bigObjEnd bytes = Just (CoffObject, end, BS.empty)
   | otherwise = Nothing
+  where
+    whatever kind = Just (kind, 0, BS.empty)
 
 -- | The order of a multi-byte field's bytes.
 data ByteOrder = BigEndian | LittleEndian
@@ -166,10 +224,6 @@ fieldAt width order offset bytes
     mostSignificantFirst = case order of
       BigEndian -> id
       LittleEndian -> BL.reverse
-
--- | Whether the bytes run to at least this length, read only that far.
-reaches :: BL.ByteString -> Int64 -> Bool
-reaches bytes size = BL.length (BL.take size bytes) == size
 
 -- | ELF's identification bytes.
 elfMagic :: BL.ByteString
@@ -246,13 +300,14 @@ dosMagic :: BL.ByteString
 dosMagic = "MZ"
 
 -- | Where the DOS header holds @e_lfanew@, the offset of the PE
--- signature.
-peOffsetField :: Int64
+-- signature, and how many bytes it takes there.
+peOffsetField, peOffsetBytes :: Int64
 peOffsetField = 0x3C
+peOffsetBytes = 4
 
 -- | The signature a Portable Executable's NT headers start with.
-peSignature :: BL.ByteString
-peSignature = BL.pack [0x50, 0x45, 0x00, 0x00]
+peSignature :: ByteString
+peSignature = BS.pack [0x50, 0x45, 0x00, 0x00]
 
 -- | The machines a COFF object is written for here: i386, x86-64, ARM64
 -- and ARM Thumb-2, as the machine field spells them.
@@ -268,22 +323,18 @@ coffSymbolSize = 18
 bigObjHeaderSize = 56
 bigObjSymbolSize = 20
 
--- | Whether bytes start a COFF object in the plain form: a machine field
--- this scan knows, at least one section, no optional header, which only
--- an image has, and a section table and symbol table that end within
--- the bytes.  Without a symbol table its pointer is zero.
-isCoffObject :: BL.ByteString -> Bool
-isCoffObject bytes = fromMaybe False $ do
+-- | Where the tables of a COFF object in the plain form end, for bytes that
+-- start one: a machine field this scan knows, at least one section, and no
+-- optional header, which only an image has.
+coffObjectEnd :: BL.ByteString -> Maybe Int64
+coffObjectEnd bytes = do
   machine <- fieldAt 2 LittleEndian 0 bytes
   sections <- fieldAt 2 LittleEndian 2 bytes
   symbolTable <- fieldAt 4 LittleEndian 8 bytes
   symbols <- fieldAt 4 LittleEndian 12 bytes
   optionalHeader <- fieldAt 2 LittleEndian 16 bytes
-  pure
-    ( machine `elem` coffMachines
-        && optionalHeader == 0
-        && tablesFit bytes coffHeaderSize sections coffSymbolSize symbolTable symbols
-    )
+  guard (machine `elem` coffMachines && optionalHeader == 0)
+  tablesEnd coffHeaderSize sections coffSymbolSize symbolTable symbols
 
 -- | The first two words of a bigobj header, which no plain header has:
 -- an unknown machine, then all bits set.
@@ -302,36 +353,34 @@ bigObjClassId = BL.pack [0xC7, 0xA1, 0xBA, 0xD1, 0xEE, 0xBA, 0xA9, 0x4B, 0xAF, 0
 bigObjClassIdOffset :: Int64
 bigObjClassIdOffset = 12
 
--- | Whether bytes start a COFF object in the bigobj form: its signature,
--- a version from the first bigobj one on, a machine this scan knows, its
--- class identifier, at least one section, and a section table and
--- symbol table that end within the bytes.
-isBigObj :: BL.ByteString -> Bool
-isBigObj bytes = fromMaybe False $ do
+-- | Where the tables of a COFF object in the bigobj form end, for bytes
+-- that start one: its signature, a version from the first bigobj one on, a
+-- machine this scan knows, its class identifier, and at least one section.
+bigObjEnd :: BL.ByteString -> Maybe Int64
+bigObjEnd bytes = do
   version <- fieldAt 2 LittleEndian 4 bytes
   machine <- fieldAt 2 LittleEndian 6 bytes
   sections <- fieldAt 4 LittleEndian 44 bytes
   symbolTable <- fieldAt 4 LittleEndian 48 bytes
   symbols <- fieldAt 4 LittleEndian 52 bytes
-  pure
+  guard
     ( bigObjSignature `BL.isPrefixOf` bytes
         && version >= bigObjVersion
         && machine `elem` coffMachines
         && bigObjClassId `BL.isPrefixOf` BL.drop bigObjClassIdOffset bytes
-        && tablesFit bytes bigObjHeaderSize sections bigObjSymbolSize symbolTable symbols
     )
+  tablesEnd bigObjHeaderSize sections bigObjSymbolSize symbolTable symbols
 
--- | Whether a COFF object's section table, at least one section long
--- after its header, and its symbol table end within the bytes.
-tablesFit :: BL.ByteString -> Int64 -> Word32 -> Int64 -> Word32 -> Word32 -> Bool
-tablesFit bytes headerSize sections symbolSize symbolTable symbols =
-  sections > 0
-    && reaches bytes (headerSize + coffSectionSize * fromIntegral sections)
-    && symbolsFit
+-- | Where a COFF object's section table, at least one section long after its
+-- header, and its symbol table both end, unless it counts symbols and names
+-- no table of them.
+tablesEnd :: Int64 -> Word32 -> Int64 -> Word32 -> Word32 -> Maybe Int64
+tablesEnd headerSize sections symbolSize symbolTable symbols
+  | sections == 0 = Nothing
+  | symbolTable == 0 = if symbols == 0 then Just sectionsEnd else Nothing
+  | otherwise = Just (max sectionsEnd (fromIntegral symbolTable + symbolSize * fromIntegral symbols))
   where
-    symbolsFit
-      | symbolTable == 0 = symbols == 0
-      | otherwise = reaches bytes (fromIntegral symbolTable + symbolSize * fromIntegral symbols)
+    sectionsEnd = headerSize + coffSectionSize * fromIntegral sections
 
 -- ---------------------------------------------------------------------------
 -- Content facts
@@ -363,7 +412,8 @@ data FoundCode = FoundCode
 
 -- | A file a scan did not read in full, and why: one that could not be
 -- opened, a compressed stream that does not decode, a tar archive that
--- stops reading, or an archive in a format the scan does not open.
+-- stops reading, or a member of which has headers that are not written
+-- plainly, or an archive in a format the scan does not open.
 data UnreadFile = UnreadFile
   { -- | Its path in a fetched tree, or 'Nothing' for a fetched file.
     ufFile :: !(Maybe Text),
@@ -374,7 +424,7 @@ data UnreadFile = UnreadFile
 -- | What a scan of a fetched output found in its bytes: the files of
 -- prebuilt code, and the files it did not read in full.  Both empty
 -- means every file the scan reached was read and none is prebuilt code; a
--- member of a tar archive is read by its header alone, so an archive or
+-- member of a tar archive is told by its header alone, so an archive or
 -- compressed stream inside one is neither opened nor reported as not read.
 data ContentFacts = ContentFacts
   { cfCode :: ![FoundCode],

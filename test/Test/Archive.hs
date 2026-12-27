@@ -14,6 +14,18 @@ module Test.Archive
     file,
     hardLink,
     narEntryOf,
+
+    -- * Hand-written archives
+    Magic (..),
+    headerBlock,
+    withChecksum,
+    member,
+    longLink,
+    paxBytes,
+    endMark,
+
+    -- * Properties
+    property,
   )
 where
 
