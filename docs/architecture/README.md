@@ -105,7 +105,8 @@ has upstream's tables, but it lives inside the store directory, in
 no rows for the paths upstream Nix registers and would take them for
 debris, so it will not add or remove paths in a store that upstream's
 database also manages. A command opens the store itself where its process can
-write it, and otherwise goes through a daemon when one is there.
+write it, and otherwise goes through a daemon when one is there. On Windows it
+starts nova-nix's service where the service is stopped.
 
 ## Realisation
 

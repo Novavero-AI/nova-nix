@@ -601,7 +601,8 @@ reached through a daemon, or a fake in tests.
 Which one a command gets follows upstream's `store` setting: `--store`, else
 the `store` setting, else `NIX_REMOTE`, else `auto`. `auto` opens the store
 directly when the process can write its state directory, and otherwise goes
-through the daemon when something is at the daemon's address.
+through the daemon when something is at the daemon's address. On Windows it
+starts nova-nix's service where the service is stopped.
 
 Collection, deletion and listing the roots go through the daemon too, which
 collects as upstream's daemon does.
