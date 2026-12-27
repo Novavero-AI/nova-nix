@@ -12583,8 +12583,8 @@ testFetchGitClones = do
         runTest "a program's environment leaves out the variables the run names, by any spelling where names are caseless" $
           let run = ProgramRun "git" [] ["GIT_DIR", "GIT_INDEX_FILE"] [("GIT_NO_LAZY_FETCH", "1")] (WrittenInput "") CapturedErrors
               inherited = [("git_dir", "/x"), ("Path", "p"), ("GIT_INDEX_FILE", "i"), ("git_no_lazy_fetch", "0")]
-           in assertEqual "caseless" [("Path", "p"), ("GIT_NO_LAZY_FETCH", "1")] (programEnvironment True inherited run)
-                `andThen` assertEqual "cased" [("git_dir", "/x"), ("Path", "p"), ("git_no_lazy_fetch", "0"), ("GIT_NO_LAZY_FETCH", "1")] (programEnvironment False inherited run),
+           in assertEqual "caseless" [("Path", "p"), ("GIT_NO_LAZY_FETCH", "1")] (programEnvironment WindowsHost inherited run)
+                `andThen` assertEqual "cased" [("git_dir", "/x"), ("Path", "p"), ("git_no_lazy_fetch", "0"), ("GIT_NO_LAZY_FETCH", "1")] (programEnvironment PosixHost inherited run),
         -- The line git ls-remote --symref writes of HEAD is read as
         -- upstream reads it, white space ASCII's alone, its target as
         -- bytes.
