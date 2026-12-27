@@ -44,6 +44,7 @@ module Nix.Hash
     base64ToBytes,
     rawHashWithAlgo,
     IncrementalHash,
+    sha256Init,
     hashInitWithAlgo,
     hashUpdateChunk,
     hashFinalizeBytes,
@@ -80,7 +81,6 @@ module Nix.Hash
     outputPathName,
     compressHash,
     sha256Digest,
-    sha256LazyHex,
     bytesToHexText,
 
     -- * Re-exports from nova-cache
@@ -95,7 +95,6 @@ import Data.Bifunctor (first)
 import Data.Bits (shiftL, shiftR, xor, (.|.))
 import qualified Data.ByteArray as BA
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Lazy as BL
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, ord)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -163,11 +162,6 @@ storePathHashBytes = 20
 sha256Digest :: BS.ByteString -> BS.ByteString
 sha256Digest bs = BA.convert (CH.hash bs :: CH.Digest CH.SHA256)
 
--- | The SHA-256 of lazy bytes in lowercase base-16, hashed a chunk at a
--- time, so no more of them is held than a chunk.
-sha256LazyHex :: BL.ByteString -> Text
-sha256LazyHex bytes = bytesToHexText (BA.convert (CH.hashlazy bytes :: CH.Digest CH.SHA256))
-
 -- | Lowercase base-16 of raw bytes (two hex characters per byte).
 bytesToHexText :: BS.ByteString -> Text
 bytesToHexText = T.pack . concatMap byteToHex . BS.unpack
@@ -232,11 +226,15 @@ rawHashWithAlgo algo bytes = case algo of
 -- without materializing the whole input.
 data IncrementalHash = forall a. (CH.HashAlgorithm a) => IncrementalHash !(CH.Context a)
 
+-- | Start an incremental SHA-256 digest.
+sha256Init :: IncrementalHash
+sha256Init = IncrementalHash (CH.hashInit :: CH.Context CH.SHA256)
+
 -- | Start an incremental digest.  'Nothing' for an unknown algorithm
 -- name (same names 'rawHashWithAlgo' accepts).
 hashInitWithAlgo :: Text -> Maybe IncrementalHash
 hashInitWithAlgo algo = case algo of
-  "sha256" -> Just (IncrementalHash (CH.hashInit :: CH.Context CH.SHA256))
+  "sha256" -> Just sha256Init
   "sha512" -> Just (IncrementalHash (CH.hashInit :: CH.Context CH.SHA512))
   "sha1" -> Just (IncrementalHash (CH.hashInit :: CH.Context CH.SHA1))
   "md5" -> Just (IncrementalHash (CH.hashInit :: CH.Context CH.MD5))

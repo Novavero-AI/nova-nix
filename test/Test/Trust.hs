@@ -1,9 +1,12 @@
+{-# LANGUAGE TupleSections #-}
+
 -- | Tests of trust: the classification of a closure and the scan of what
 -- it fetches.
 module Test.Trust
   ( testTrust,
     testTrustFetch,
     testTrustScanIO,
+    testTrustTarIO,
   )
 where
 
@@ -12,14 +15,15 @@ import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
 import qualified Codec.Compression.Zstd.Lazy as ZstdL
 import Control.Exception (bracket_)
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Control.Monad.State.Strict (State, modify', runState)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isDigit)
-import Data.List (sort)
+import Data.IORef (atomicModifyIORef', newIORef)
+import Data.List (isPrefixOf, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import qualified Data.Set as Set
@@ -29,6 +33,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word16, Word32, Word8)
 import Nix.Builder (BuildStop (..))
 import qualified Nix.Cli.Args as Cli
+import Nix.Compression.Stream (Compression (..), decodingFailure, withWholeDecompressed)
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import Nix.Hash (sha256Digest)
@@ -40,10 +45,13 @@ import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Trust as Trust
 import qualified Nix.Trust.Fetch as Fetch
 import Nix.Trust.Scan (scanFetched)
+import Numeric (showOct)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, (</>))
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, forceRemoveIfExists, runTest, runTestM, symlinksAvailable, tarDir, tarFile, trustPe)
+import Test.Archive (Magic (..))
+import qualified Test.Archive as Archive
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, bytesText, forceRemoveIfExists, runTest, runTestM, symlinksAvailable, tarDir, tarFile, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -165,7 +173,27 @@ trustBzip2Archive =
 
 -- | What the header scanner makes of strict bytes.
 headerOf :: BS.ByteString -> Maybe Trust.CodeKind
-headerOf = Trust.prebuiltKind . BL.fromStrict
+headerOf bytes = fst <$> Trust.codeRead (Trust.readChunk Trust.startReading bytes)
+
+-- | Bytes for a file: text, or one kind of prebuilt code, with more after it
+-- or cut short.
+genFileBytes :: QC.Gen BS.ByteString
+genFileBytes = do
+  start <- QC.elements ["", "text\n", trustPe, farPe, trustElf 1 3, trustCoff 0x8664, trustBigObj, trustAr]
+  more <- QC.chooseInt (0, 1200)
+  kept <- QC.frequency [(3, pure maxBound), (1, QC.chooseInt (0, BS.length start))]
+  pure (BS.take kept (start <> BS.replicate more 0x20))
+  where
+    farPe = "MZ" <> BS.replicate 0x3A 0 <> trustLe32 0x140 <> BS.replicate 0x100 0 <> "PE\0\0"
+
+-- | Bytes cut into chunks, none of them empty.
+genChunksOf :: BS.ByteString -> QC.Gen [BS.ByteString]
+genChunksOf bytes
+  | BS.null bytes = pure []
+  | otherwise = do
+      size <- QC.chooseInt (1, min 100 (BS.length bytes))
+      let (chunk, rest) = BS.splitAt size bytes
+      (chunk :) <$> genChunksOf rest
 
 -- | Each fixed-output input of a report by output name, with its class.
 trustClasses :: Trust.TrustReport -> [(Text, Trust.InputClass)]
@@ -875,3 +903,371 @@ testTrustScanIO = do
                 if canLink then assertEqual "linked" noCode linkedFacts else Pass
             ]
         _ -> sequence [runTest "trust scan results" (Fail "one result per fixture expected")]
+
+-- ---------------------------------------------------------------------------
+-- Tests: trust over tar archives and compressed files
+-- ---------------------------------------------------------------------------
+
+-- | The size of the blocks a tar archive is made of.
+tarBlock :: Int
+tarBlock = 512
+
+-- | A tar archive of these files, without its end marker.
+tarOf :: Magic -> [(BS.ByteString, BS.ByteString)] -> BS.ByteString
+tarOf magic files = BS.concat [Archive.member magic '0' name "" bytes | (name, bytes) <- files]
+
+-- | Where each of these files ends in 'tarOf', its padding included.
+tarEnds :: [(BS.ByteString, BS.ByteString)] -> [Int]
+tarEnds files = drop 1 (scanl (+) 0 [BS.length (tarOf MagicUstar [named]) | named <- files])
+
+-- | The prebuilt code among these files, as a scan of their archive names
+-- it.
+tarCode :: [(BS.ByteString, BS.ByteString)] -> [Trust.FoundCode]
+tarCode files = [codeOf kind (Trust.ArchiveMember (TE.decodeUtf8 name)) bytes | (name, bytes) <- files, Just kind <- [headerOf bytes]]
+
+-- | Up to four files for an archive.
+genTarFiles :: QC.Gen [(BS.ByteString, BS.ByteString)]
+genTarFiles = do
+  count <- QC.chooseInt (1, 4)
+  traverse (\index -> (,) ("pkg/file" <> BS8.pack (show index)) <$> genFileBytes) [1 .. count]
+
+-- | A header with other bytes in the field that starts at an offset, which is
+-- before the checksum's.
+withField :: Int -> BS.ByteString -> BS.ByteString -> BS.ByteString
+withField offset field header = Archive.withChecksum (BS.take 148 changed <> BS.replicate 8 0x20 <> BS.drop 156 changed)
+  where
+    changed = BS.take offset header <> field <> BS.drop (offset + BS.length field) header
+
+-- | A header with other bytes in its size field.
+withSizeField :: BS.ByteString -> BS.ByteString -> BS.ByteString
+withSizeField = withField 124
+
+-- | The octal digits of a header's checksum, and the number that octal digits
+-- are.
+checksumDigits :: BS.ByteString -> BS.ByteString
+checksumDigits = BS.take 6 . BS.drop 148
+
+octalValue :: BS.ByteString -> Int
+octalValue = BS.foldl' (\value digit -> value * 8 + fromIntegral digit - 0x30) 0
+
+-- | A source of these bytes in one chunk.
+chunksOnce :: BS.ByteString -> IO (IO BS.ByteString)
+chunksOnce bytes = do
+  held <- newIORef bytes
+  pure (atomicModifyIORef' held (BS.empty,))
+
+-- | 'Nix.Trust.Scan.scanFetched' over tar archives and compressed files, each
+-- of which holds a Portable Executable that is either found or reported to be
+-- where the scan does not see it.
+testTrustTarIO :: IO [Bool]
+testTrustTarIO = do
+  putStrLn "trust/tar"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-trust-tar"
+      fetched = root </> "fetched"
+      scanOf bytes = BS.writeFile fetched bytes >> scanFetched fetched
+      scansTo name bytes expected = runTestM name (assertEqual "facts" expected <$> scanOf bytes)
+      -- The code found, and one reason for not reading all, by its start.
+      notWhole name bytes code start = runTestM name $ do
+        facts <- scanOf bytes
+        pure $ case Trust.cfUnread facts of
+          [Trust.UnreadFile Nothing reason] | start `T.isPrefixOf` reason -> assertEqual "code" code (Trust.cfCode facts)
+          _ -> Fail (T.pack (show facts))
+      -- Each file not read to its end, for a reason that starts so.
+      allNotWhole files = do
+        facts <- traverse (scanOf . snd) files
+        pure $
+          if and (zipWith (\(start, _) scanned -> [start] == [T.take (T.length start) (Trust.ufReason unread) | unread <- Trust.cfUnread scanned]) files facts)
+            then Pass
+            else Fail (T.pack (show facts))
+      plain = tarOf MagicUstar
+      member = Archive.member MagicUstar
+      ending = Archive.endMark
+      note = ("pkg/notes", "text\n")
+      tool = ("pkg/tool.exe", trustPe)
+      stray = ("pkg/stray", trustPe)
+      found = tarCode [tool]
+      archive = plain [note, tool] <> ending
+      paxHeader records = member 'x' "pkg/PaxHeaders/next" "" (Archive.paxBytes records)
+      longName = Archive.member MagicGnu 'L' "././@LongLink" "" (BS.replicate 120 0x6E <> "\0")
+      gzipped = BL.toStrict . GZip.compress . BL.fromStrict
+      zstdOf = BL.toStrict . ZstdL.compress testZstdCompressionLevel . BL.fromStrict
+      disputed name = Trust.UnreadFile Nothing ("the headers of its member " <> name <> " are not written plainly, so other tar programs may read it differently")
+      -- An executable as a member of its own, which a scan reports only when
+      -- it reads the member's header as one.
+      evil = plain [stray]
+      afterEnd = Trust.UnreadFile Nothing "other bytes follow the end of the tar archive"
+      stops = "tar archive stops reading: "
+      elf = trustElf 1 3
+      elfHeader = Archive.withChecksum (elf <> BS.replicate (148 - BS.length elf) 0 <> BS.replicate 8 0x20 <> BS.replicate (tarBlock - 156) 0)
+      peHeader = Archive.member MagicUstar '0' trustPe "" trustAr <> ending
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+    (forceRemoveIfExists root)
+    $ sequence
+      [ runTestM "what a file is does not depend on the chunks it is read in" $
+          Archive.property $
+            QC.forAll genFileBytes $ \bytes ->
+              QC.forAll (genChunksOf bytes) $ \chunks ->
+                Trust.codeRead (foldl' Trust.readChunk Trust.startReading chunks) QC.=== fmap (,Hash.sha256Hex bytes) (headerOf bytes),
+        -- Members and their sizes.
+        scansTo
+          "a link, a directory and a name that ends in a slash have no bytes, whatever size their headers state"
+          (BS.concat [Archive.headerBlock MagicUstar flag name (2 * tarBlock) link <> plain [(target, trustPe)] | (flag, name, link, target) <- [('1', "pkg/hard", "pkg/a", "pkg/a"), ('2', "pkg/soft", "pkg/b", "pkg/b"), ('5', "pkg/sub", "", "pkg/c"), ('0', "pkg/slash/", "", "pkg/d")]] <> ending)
+          (Trust.ContentFacts (tarCode [("pkg/" <> name, trustPe) | name <- ["a", "b", "c", "d"]]) (map disputed ["pkg/hard", "pkg/soft", "pkg/sub", "pkg/slash/"])),
+        runTestM "headers that have a program skip a block where this reader finds none to skip are reported" $ do
+          -- The block is the header of a file that holds the executable.
+          let hidden = Archive.headerBlock MagicUstar '0' "pkg/junk" (BS.length evil) "" <> evil
+              sized magic flag name = Archive.headerBlock magic flag name tarBlock (if flag `elem` ("12" :: String) then "pkg/notes" else "")
+              empty = Archive.headerBlock MagicUstar '0' "pkg/m" 0 ""
+              sizeRecord = Archive.paxBytes [("size", "512")]
+              longKey = Archive.paxBytes [(BS.replicate 600 0x6B, "v")]
+              paxOf = member 'x' "PaxHeaders/m" ""
+              hiding =
+                [ -- A size that libarchive takes no body for.
+                  sized MagicUstar '5' "pkg/m",
+                  sized MagicUstar '2' "pkg/m",
+                  sized MagicNone '1' "pkg/m",
+                  sized MagicUstar '1' "pkg/m",
+                  sized MagicGnu '1' "pkg/m",
+                  -- A size field that is not a plain number.
+                  withSizeField "00000000900\0" (sized MagicUstar '0' "pkg/m"),
+                  withSizeField "\0\&0000001000" (sized MagicUstar '0' "pkg/m"),
+                  withSizeField "00000001900\0" (sized MagicUstar '5' "pkg/m"),
+                  -- A size in a pax body that libarchive gives up on before it.
+                  paxOf (longKey <> sizeRecord) <> empty,
+                  paxOf ("4 =\n" <> sizeRecord) <> empty,
+                  member 'g' "pax_global_header" "" (longKey <> sizeRecord) <> empty,
+                  paxOf (longKey <> Archive.paxBytes [("GNU.sparse.major", "1"), ("GNU.sparse.minor", "0"), ("GNU.sparse.realsize", "512")]) <> empty,
+                  -- A size that a pax body gives in another way.
+                  paxHeader [("size", "0")] <> sized MagicUstar '0' "pkg/m",
+                  paxHeader [("size", "+512")] <> empty,
+                  paxHeader [("size", "512"), ("size", "0")] <> empty,
+                  paxHeader [(" size", "512")] <> empty,
+                  paxHeader [("comment", "c\n12 size=512")] <> empty,
+                  withFilling "13 comment=c\n" sizeRecord <> empty,
+                  paxOf "012 a=bcdef\n" <> empty,
+                  -- A type of its own, which a program may take for a name.
+                  member 'N' "pkg/m" "" ""
+                ]
+              withFilling body filling = Archive.headerBlock MagicUstar 'x' "PaxHeaders/m" (BS.length body) "" <> BS.take tarBlock (body <> filling <> BS.replicate tarBlock 0)
+          facts <- traverse (\hider -> scanOf (plain [note] <> hider <> hidden <> ending)) hiding
+          pure (allFailures [assertEqual (T.pack (show index)) (Trust.ContentFacts [] [disputed "pkg/m"]) scanned | (index, scanned) <- zip [0 :: Int ..] facts]),
+        runTestM "headers that have a program take a file's contents for members are reported" $ do
+          let filled = named MagicUstar '0'
+              named magic flag name = Archive.headerBlock magic flag name (BS.length evil) ""
+              long name = Archive.member MagicGnu 'L' "././@LongLink" "" (name <> "\0")
+              label = Archive.member MagicGnu 'V' "label" "" ""
+              sizeOf = BS8.pack (show (BS.length evil))
+              cut = BS.replicate 99 0x6E <> "/"
+              checksummed field header = BS.take 148 header <> BS.take 8 (field <> BS.replicate 8 0) <> BS.drop 156 header
+              hiding =
+                [ -- A name that is a directory's.
+                  ("pkg/d/", long "pkg/d/" <> long "pkg/d/" <> named MagicGnu '\0' "pkg/d/"),
+                  ("pkg/d/", label <> label <> named MagicGnu '\0' "pkg/d/"),
+                  ("pkg/d/", member 'x' "PaxHeaders/m" "" "x\n" <> named MagicUstar '\0' "pkg/d/"),
+                  ("pkg/m", paxHeader [("path", "pkg/d/")] <> long "pkg/m" <> filled "pkg/f"),
+                  ("pkg/m", long "pkg/m" <> filled "pkg/d/"),
+                  ("pkg/m", paxHeader [("path", "pkg/m")] <> filled "pkg/d/"),
+                  ("pkg/m", long "pkg/m" <> named MagicGnu '\0' cut),
+                  -- A name or a link target that is missing, or not one name.
+                  ("", filled ""),
+                  ("pkg/m", Archive.headerBlock MagicUstar '0' "pkg/m" (BS.length evil) "pkg/notes"),
+                  ("pkg/m", paxHeader [("path", "")] <> filled "pkg/m"),
+                  ("pkg/m", paxHeader [("path", "pkg/m\0/")] <> filled "pkg/f"),
+                  ("pkg/m", long "pkg/m\0/" <> filled "pkg/f"),
+                  -- A header that a program may refuse.
+                  ("pkg/m", withField 108 "zz" (filled "pkg/m")),
+                  ("pkg/m", withField 136 (BS.cons 0x80 (BS.replicate 11 0x10)) (filled "pkg/m")),
+                  ("pkg/m", withField 257 "us-ar\0\0\0" (filled "pkg/m")),
+                  ("pkg/m", withField 500 "tar\0" (filled "pkg/m")),
+                  ("pkg/m", let header = filled "pkg/m" in checksummed ("00" <> checksumDigits header) header),
+                  ("pkg/m", let header = filled "pkg/m" in checksummed (BS.drop 1 (checksumDigits header) <> " 7 ") header),
+                  -- A byte above 0x7F counts 256 less in a signed sum.
+                  ("pkg/\xFFFD", let header = filled "pkg/\xFF" in checksummed (BS8.pack (showOct (octalValue (checksumDigits header) - 256) "\0")) header),
+                  -- What a program gives another header than libarchive does.
+                  ("pkg/m", paxHeader [("size", sizeOf)] <> member 'g' "pax_global_header" "" (Archive.paxBytes [("comment", "c")]) <> filled "pkg/m"),
+                  ("pkg/m", long "pkg/m" <> label <> named MagicGnu '0' cut),
+                  ("pkg/7", named MagicUstar '7' "pkg/7")
+                ]
+          facts <- traverse (\(_, hider) -> scanOf (plain [note] <> hider <> evil <> ending)) hiding
+          pure (allFailures [assertEqual name (Trust.ContentFacts [] [disputed name]) scanned | ((name, _), scanned) <- zip hiding facts]),
+        scansTo
+          "headers that no member follows are reported"
+          (plain [tool] <> member 'g' "pax_global_header" "" (Archive.paxBytes [(BS.replicate 600 0x6B, "v")]) <> ending)
+          (Trust.ContentFacts found [disputed "pax_global_header"]),
+        runTestM "a header before a member's own that a program may take for a directory is reported" $ do
+          let comment = Archive.paxBytes [("comment", "c")]
+          own <- scanOf (member 'x' "PaxHeaders/" "" comment <> plain [tool] <> ending)
+          given <- scanOf (Archive.member MagicGnu 'L' "././@LongLink" "" "pkg/d/\0" <> member 'x' "PaxHeaders/d" "" comment <> plain [("pkg/d/", "")] <> ending)
+          pure $
+            assertEqual "its own name" (Trust.ContentFacts found [disputed "pkg/tool.exe"]) own
+              `andThen` assertEqual "a name before it" (Trust.ContentFacts [] [disputed "pkg/d/"]) given,
+        runTestM "headers as tar programs write them are not reported, a name cut off at a slash and a size in base 256 among them" $ do
+          let cut = BS.replicate 99 0x6E <> "/"
+              cutOff = cut <> "tool.exe"
+              size = BS.length trustPe
+              contents = BS.drop tarBlock (plain [tool])
+              written =
+                [ Archive.member MagicGnu 'V' "label" "" "" <> Archive.member MagicGnu 'L' "././@LongLink" "" (cutOff <> "\0") <> Archive.headerBlock MagicGnu '0' cut size "" <> contents,
+                  Archive.longLink cutOff <> Archive.member MagicGnu 'L' "././@LongLink" "" (cutOff <> "2\0") <> Archive.headerBlock MagicGnu '2' cut 0 cut,
+                  member 'g' "pax_global_header" "" (Archive.paxBytes [("comment", "c")]) <> member 'x' cut "" (Archive.paxBytes [("path", cutOff), ("size", BS8.pack (show size))]) <> Archive.headerBlock MagicUstar '0' cut size "" <> contents,
+                  plain [("pkg/sub/", "")] <> withSizeField (BS.pack [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fromIntegral size]) (Archive.headerBlock MagicGnu '0' "pkg/tool.exe" size "") <> contents
+                ]
+          facts <- traverse (scanOf . (<> ending)) written
+          pure (assertEqual "facts" [codeOnly (tarCode [(name, trustPe) | name <- names]) | names <- [[cutOff], [], [cutOff], ["pkg/tool.exe"]]] facts),
+        scansTo
+          "the bytes a pax hard link carries are not read"
+          (plain [note] <> paxHeader [("mtime", "1700000000.5")] <> member '1' "pkg/hard" "pkg/notes" trustPe <> plain [tool] <> ending)
+          (Trust.ContentFacts found [disputed "pkg/hard"]),
+        scansTo
+          "the size a pax header gives is the member's, and is reported when the member's header gives another"
+          (paxHeader [("size", BS8.pack (show (BS.length trustPe)))] <> Archive.headerBlock MagicUstar '0' "pkg/tool.exe" 0 "" <> BS.drop tarBlock (plain [tool]) <> ending)
+          (Trust.ContentFacts found [disputed "pkg/tool.exe"]),
+        scansTo
+          "a size ends at the first digit that is not octal, and is reported"
+          (plain [note] <> withSizeField "00000001900\0" (Archive.headerBlock MagicUstar '0' "pkg/byte" 0 "") <> BS.replicate tarBlock 0x20 <> plain [tool] <> ending)
+          (Trust.ContentFacts found [disputed "pkg/byte"]),
+        notWhole
+          "a negative size stops the archive"
+          (plain [tool] <> withSizeField (BS.replicate 12 0xFF) (Archive.headerBlock MagicGnu '0' "pkg/stray" 0 "") <> plain [stray] <> ending)
+          found
+          "tar archive stops reading at pkg/stray: Tar entry has negative file size",
+        notWhole
+          "a size that no archive holds stops it"
+          (plain [tool] <> withSizeField (BS.pack [0x80, 0, 0, 0, 0x7F] <> BS.replicate 7 0xFF) (Archive.headerBlock MagicGnu '0' "pkg/stray" 0 "") <> plain [stray] <> ending)
+          found
+          "tar archive stops reading at pkg/stray: Tar entry size overflow",
+        scansTo
+          "a member of a type that is no link, directory or device is a file, and is reported, since other programs may have no body for it"
+          (BS.concat [member flag ("pkg/" <> BS8.singleton flag) "" trustPe | flag <- "7INMZ"] <> ending)
+          (Trust.ContentFacts (tarCode [("pkg/" <> BS8.singleton flag, trustPe) | flag <- "7INMZ"]) [disputed ("pkg/" <> T.singleton flag) | flag <- "7INMZ"]),
+        scansTo
+          "the bytes of a member that is no file are reported"
+          (Archive.member MagicGnu 'V' "label" "" trustPe <> plain [note] <> member 'A' "pkg/acl" "" trustPe <> plain [("pkg/more", "text\n")] <> Archive.member MagicGnu 'D' "pkg/dump/" "" trustPe <> Archive.longLink "pkg/notes" <> Archive.member MagicGnu '0' "pkg/made-a-link" "" trustPe <> plain [tool] <> ending)
+          (Trust.ContentFacts found (map disputed ["pkg/notes", "pkg/more", "pkg/dump/", "pkg/made-a-link"])),
+        notWhole
+          "a sparse file stops the archive, and what is before it is found"
+          (plain [tool] <> Archive.member MagicGnu 'S' "pkg/disk.img" "" trustPe <> plain [stray] <> ending)
+          found
+          "tar archive stops reading at pkg/disk.img: sparse",
+        notWhole
+          "a member that a pax header says is sparse stops the archive, whatever its type"
+          (plain [tool] <> paxHeader [("GNU.sparse.major", "1"), ("path", "pkg/disk.img")] <> member '5' "pkg/sub" "" "" <> plain [stray] <> ending)
+          found
+          "tar archive stops reading at pkg/disk.img: sparse",
+        -- The end of an archive.
+        scansTo "an archive with no end marker is read to its end" (plain [note, tool]) (codeOnly found),
+        scansTo "an archive with half its end marker is read to its end" (plain [note, tool] <> BS.take tarBlock ending) (codeOnly found),
+        scansTo "zeros after the end marker are passed over" (archive <> BS.replicate 9000 0) (codeOnly found),
+        scansTo "an archive after an archive is not read" (archive <> plain [stray] <> ending) (Trust.ContentFacts found [afterEnd]),
+        scansTo "an archive after half an end marker is not read" (plain [tool] <> BS.take tarBlock ending <> plain [stray] <> ending) (Trust.ContentFacts found [afterEnd]),
+        scansTo "bytes far after the end marker are not read" (archive <> BS.replicate 200000 0 <> "more") (Trust.ContentFacts found [afterEnd]),
+        notWhole "an archive that ends after a long name is not whole" (plain [tool] <> longName) found ("tar archive stops reading at " <> T.replicate 120 "n" <> ": Damaged tar archive (end-of-archive"),
+        notWhole "an archive that ends after a pax header is not whole" (plain [tool] <> paxHeader [("path", "pkg/next")]) found "tar archive stops reading at pkg/next: Damaged tar archive (end-of-archive",
+        notWhole "a damaged header stops the archive" (plain [tool] <> "X" <> BS.drop 1 (plain [stray]) <> ending) found (stops <> "Damaged tar archive (bad header checksum)"),
+        scansTo
+          "an archive whose first header is damaged is not read, by its magic"
+          ("X" <> BS.drop 1 archive)
+          (Trust.ContentFacts [] [Trust.UnreadFile Nothing (stops <> "its first header is damaged")]),
+        scansTo
+          "a v7 archive whose first header has a number that is not octal is not read, by its checksum"
+          (withField 100 "0000799\0" (Archive.headerBlock MagicNone '0' "pkg/notes" 0 "") <> plain [tool] <> ending)
+          (Trust.ContentFacts [] [Trust.UnreadFile Nothing (stops <> "its first header is damaged")]),
+        runTestM "a v7 archive whose first header states its checksum in another way is not read, by its checksum" $ do
+          let header = Archive.headerBlock MagicNone '0' "pkg/notes" 0 ""
+              digits = checksumDigits header
+              (high, low) = octalValue digits `divMod` 256
+              spellings =
+                [ BS.pack [0x80, 0, 0, 0, 0, 0, fromIntegral high, fromIntegral low],
+                  digits <> "\0z",
+                  digits <> " z",
+                  "\n" <> BS.drop 1 digits <> " 7",
+                  "\t" <> digits <> "\0",
+                  "\n" <> digits <> "\0",
+                  "0o" <> digits
+                ]
+          facts <- traverse (\field -> scanOf (BS.take 148 header <> field <> BS.drop 156 header <> plain [tool] <> ending)) spellings
+          pure (assertEqual "facts" [Trust.ContentFacts [] [Trust.UnreadFile Nothing (stops <> "its first header is damaged")] | _ <- spellings] facts),
+        -- What a file is taken for.
+        runTestM "a file in each format the scan knows by its magic alone is not read" $ do
+          let known = [("a xar archive", "xar!\0\x1C"), ("a cpio archive", "070701"), ("a cpio archive", "070702"), ("a cpio archive", "070707"), ("an lzop stream", BS.pack [0x89, 0x4C, 0x5A, 0x4F, 0x00, 0x0D, 0x0A, 0x1A, 0x0A])]
+          facts <- traverse (scanOf . (<> trustPe) . snd) known
+          pure (assertEqual "facts" [Trust.ContentFacts [] [Trust.UnreadFile Nothing (format <> ", which the scan does not open")] | (format, _) <- known] facts),
+        scansTo "a file of a header's length with no checksum is no archive" (BS.replicate tarBlock 0x20) noCode,
+        scansTo "a file shorter than a header is no archive, though its bytes sum to its checksum" (BS.take 300 (Archive.headerBlock MagicNone '0' "pkg/notes" 0 "")) noCode,
+        scansTo "an executable that passes for a header is an executable" elfHeader (oneCodeOf Trust.ElfImage Trust.FetchedFile elfHeader),
+        scansTo
+          "an executable that is a tar archive too is both"
+          peHeader
+          (codeOnly [codeOf Trust.PeImage Trust.FetchedFile peHeader, codeOf Trust.ArArchive (Trust.ArchiveMember "MZ") trustAr]),
+        scansTo
+          "a member longer than what is read at once is read, and so is the one after it"
+          (plain [("pkg/large", trustPe <> BS.replicate 200000 0x20), tool] <> ending)
+          (codeOnly (tarCode [("pkg/large", trustPe <> BS.replicate 200000 0x20), tool])),
+        -- Compressed files.
+        scansTo
+          "a file compressed more than once is decompressed as often"
+          (zstdOf (gzipped (gzipped trustXzArchive)))
+          (codeOnly found),
+        scansTo "a file compressed 24 times over is read" (iterateTimes 24 gzipped archive) (codeOnly found),
+        scansTo
+          "a file compressed 25 times over is not"
+          (iterateTimes 25 gzipped archive)
+          (Trust.ContentFacts [] [Trust.UnreadFile Nothing "a file compressed more than 24 times over, which the scan does not open"]),
+        scansTo
+          "zeros after a gzip or a bzip2 stream are passed over"
+          (gzipped (trustBzip2Archive <> BS.replicate 1000 0) <> BS.replicate 1000 0)
+          (codeOnly found),
+        scansTo "gzip streams one after another are one" (gzipped (BS.take 700 archive) <> gzipped (BS.drop 700 archive)) (codeOnly found),
+        scansTo "bzip2 streams one after another are one, here an archive after an archive" (trustBzip2Archive <> trustBzip2Archive) (Trust.ContentFacts found [afterEnd]),
+        notWhole "bytes after a gzip stream are not read, and what is in it is found" (gzipped archive <> archive) found "gzip stream error: other bytes",
+        notWhole "bytes after a bzip2 stream are not read, and what is in it is found" (trustBzip2Archive <> archive) found "bzip2 stream error: other bytes",
+        notWhole "a bzip2 stream that is cut short is not whole" (BS.dropEnd 1 trustBzip2Archive) found "bzip2 stream error: ",
+        runTestM "a compressed file that is cut short, or that goes on after its xz or zstd stream, is not whole" $
+          allNotWhole
+            [ ("gzip stream error: ", BS.dropEnd 1 (gzipped trustPe)),
+              ("zstd stream error: ", BS.dropEnd 1 (zstdOf trustPe)),
+              ("zstd stream error: ", BS.dropEnd 1 (zstdOf archive)),
+              ("zstd stream error: ", zstdOf archive <> archive),
+              ("xz stream error: ", BS.dropEnd 1 trustXzArchive),
+              ("xz stream error: ", trustXzArchive <> archive)
+            ],
+        runTestM "a stream that decompresses to its bound is whole, and one that decompresses to more is not" $ do
+          let streams = [(Gzip, gzipped archive, archive), (Bzip2, trustBzip2Archive, plain [tool] <> ending), (Xz, trustXzArchive, plain [tool] <> ending), (Zstd, zstdOf archive, archive)]
+              bounded less = traverse (\(compression, bytes, whole) -> decompressedWithin (fromIntegral (BS.length whole - less)) compression bytes) streams
+          exact <- bounded 0
+          over <- bounded 1
+          pure $
+            assertEqual "exact" (Right () <$ streams) exact
+              `andThen` assertEqual "over" [Left ("compressed stream decompresses to more than " <> T.pack (show (BS.length whole - 1)) <> " bytes") | (_, _, whole) <- streams] over,
+        -- Any archive.
+        runTestM "an archive has the same findings with each magic and with none" $
+          Archive.property $
+            QC.forAll genTarFiles $ \files -> QC.ioProperty $ do
+              facts <- traverse (\magic -> scanOf (tarOf magic files <> ending)) [MagicNone, MagicUstar, MagicGnu]
+              pure (facts QC.=== replicate 3 (codeOnly (tarCode files))),
+        runTestM "an archive cut anywhere is read to its end only where no member lacks a byte" $
+          Archive.property $
+            QC.forAll genTarFiles $ \files ->
+              let whole = plain files <> ending
+                  ends = tarEnds files
+                  isWhole cut = cut `elem` ends || cut >= BS.length whole - tarBlock
+               in QC.forAll (QC.oneof [QC.elements ends, QC.chooseInt (tarBlock, BS.length whole)]) $ \cut ->
+                    QC.ioProperty $ do
+                      facts <- scanOf (BS.take cut whole)
+                      let complete = tarCode (take (length (takeWhile (<= cut) ends)) files)
+                      pure $
+                        if isWhole cut
+                          then facts QC.=== codeOnly complete
+                          else QC.counterexample (show facts) (length (Trust.cfUnread facts) == 1 && complete `isPrefixOf` Trust.cfCode facts)
+      ]
+  where
+    -- A stream decompressed to its end, or why it is not, given the most
+    -- bytes it may give.
+    decompressedWithin most compression bytes = do
+      source <- chunksOnce bytes
+      decodingFailure (withWholeDecompressed most compression source drained)
+    drained source = source >>= \chunk -> unless (BS.null chunk) (drained source)
+    iterateTimes :: Int -> (a -> a) -> a -> a
+    iterateTimes count step start = foldl' (\value _ -> step value) start [1 .. count]

@@ -70,10 +70,26 @@ any other input with the same hash.
 The scan finds prebuilt code by its header: a PE image, an ELF or Mach-O file, a
 COFF object, or an ar archive, whose members it does not read. It looks in each
 fetched file, each file of a fetched tree, and each file of a tar archive,
-plain or compressed with gzip, bzip2, xz or zstd. An archive inside a tar
-archive is neither opened nor reported as not read. A fetched file, or a file
-of a fetched tree, in an archive format the scan does not open, such as zip, is
-reported as not read, never as free of prebuilt code.
+plain or compressed with gzip, bzip2, xz or zstd. It reads a tar archive as
+`fetchTarball` does. An archive or a compressed file inside a tar archive is
+neither opened nor reported as not read.
+
+The scan reports these as not read, never as free of prebuilt code:
+
+- a file in an archive format it knows and does not open, such as zip
+- a compressed file that is damaged, is cut short, has bytes other than zeros
+  after it, or decompresses to more than 4 GiB
+- a tar archive from where it is damaged, ends inside a member, or holds a
+  sparse file: the members after that are not read
+- bytes other than zeros after the end of a tar archive, such as a second
+  archive
+- a member of a tar archive whose headers are not written plainly, such as a
+  hard link that carries bytes, a directory that states a size, or a file whose
+  pax header gives another size than its own header: other tar programs may read
+  it differently from `fetchTarball`
+
+A file in a format the scan does not know is read as a plain file. A tar archive
+that ends between two members, without an end marker, counts as read.
 
 ```sh
 nova-nix trust --expr 'derivation { name = "greeting"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo hello > $out" ]; }'

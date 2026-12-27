@@ -62,6 +62,12 @@ module Nix.Fetch.Archive
     unpackArchive,
     unpackArchiveFile,
     unpackDirectory,
+
+    -- * Shared with the trust scan
+    fileChunkBytes,
+    leadBytes,
+    peek,
+    compressionLimit,
   )
 where
 
@@ -470,6 +476,11 @@ fileChunkBytes = 65536
 tarHeaderBytes :: Int
 tarHeaderBytes = 512
 
+-- | The bytes of a stream looked at to tell what it is: enough for what
+-- compression it has, and for whether it is a tar archive.
+leadBytes :: Int
+leadBytes = max compressionMagicBytes tarHeaderBytes
+
 -- | Unpack the archive in a file.  A zip that no compression wraps, and
 -- that is not the start of a tar archive, which libarchive prefers where
 -- both bid, is read through the seeking reader, which a compressed stream
@@ -542,9 +553,6 @@ unpackStream reading unpacking scratch = unwrap layers
             let blob = Blob count size
             fmap (blob,) <$> withBinaryFile (blobFile scratch blob) WriteMode (fileSink allowed entry >=> \sink -> drainFile pull sink contents)
        in readArchive unpacking pull store
-    -- Enough to tell what compression an archive has, and whether it is a
-    -- tar archive.
-    leadBytes = max compressionMagicBytes tarHeaderBytes
 
 -- | The most compressions libarchive removes from an archive, one inside
 -- another: it refuses the input once it has put 25 decompressing filters
@@ -614,9 +622,10 @@ readArchive unpacking pull store = drive [] (startSink unpacking) 0 tarReader
     -- Warnings are held newest first.
     drive !warnings !sink !count step = case step of
       TarAwait continue -> pull >>= either (stopped warnings . unreadable) (drive warnings sink count . continue)
-      TarDone -> pure (reverse warnings, finish sink)
+      TarDone _ -> pure (reverse warnings, finish sink)
       TarFail failure -> stopped warnings (unrecognized failure)
       TarOther entry node next -> placing warnings sink count entry (otherNode node) next
+      TarDisputed _ next -> drive warnings sink count next
       TarFile entry size contents ->
         store count (sinkRemainingBytes sink) entry size contents
           >>= either (stopped warnings) (\(blob, next) -> placing warnings sink (count + 1) entry (ArchiveFile (tarExecutable entry) blob) next)

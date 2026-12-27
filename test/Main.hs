@@ -512,7 +512,7 @@ import Test.SystemTrust (testSystemTrust)
 import Test.Timeout (testTransferTimeouts, testTransferTimeoutsIO)
 import Test.TreeRemoval (testTreeRemovalIO, treeRaceChild, treeRaceChildFlag)
 import Test.TreeWalk (testTreeWalkPure)
-import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
+import Test.Trust (testTrust, testTrustFetch, testTrustScanIO, testTrustTarIO)
 import Test.Upgrade (testUpgrade, testUpgradeIO)
 import Test.WindowsSandbox
   ( testWindowsSandboxIO,
@@ -822,6 +822,7 @@ runSuite = do
           testTrust,
           testTrustFetch,
           testTrustScanIO,
+          testTrustTarIO,
           testRealise,
           testAhead,
           testRealiseContext,
