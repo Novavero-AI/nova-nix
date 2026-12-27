@@ -706,10 +706,9 @@ static void die_with_helper(void)
 
 /* clone(2) as fork makes a child, with no stack of its own: without
  * CLONE_VM the child runs on its copy of this process's stack.  Upstream
- * clones onto a stack it maps (startProcess in processes.cc), a switch the
- * address sanitizer cannot follow (google/sanitizers issue 189), so its
- * reports from such a child may be false; on its copy of a stack the
- * sanitizer knows, the child's are true.  The raw system call, as
+ * clones onto a stack it maps, a switch the address sanitizer cannot
+ * follow, so its reports from such a child may be false; on its copy of a
+ * stack the sanitizer knows, the child's are true.  The raw system call, as
  * bubblewrap makes it, since glibc's clone takes a stack; the arguments
  * after the stack are read only for flags this file does not pass.  The
  * child gets 0, and runs single-threaded, as this process does. */

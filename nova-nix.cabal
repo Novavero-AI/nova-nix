@@ -510,9 +510,10 @@ library
     -Wincomplete-record-updates
     -Wincomplete-uni-patterns
     -- GHC 9.14 deprecates the pattern namespace specifier in import and
-    -- export lists in favour of data, but hlint (through 3.10) cannot
-    -- parse the replacement.  The old spelling stays, warning muted,
-    -- until hlint learns it (then: pattern -> data, drop these flags).
+    -- export lists in favour of data, which hlint (through 3.11) cannot
+    -- parse, since its parser is GHC 9.12's.  The old spelling stays,
+    -- warning muted, until hlint learns the new one (then: pattern ->
+    -- data, drop these flags).
     -Wno-pattern-namespace-specifier
     -- The evaluator in Nix.Eval is written over any MonadEval.  These two
     -- let the SPECIALIZE pragmas in Nix.Eval.IO compile all of it for
