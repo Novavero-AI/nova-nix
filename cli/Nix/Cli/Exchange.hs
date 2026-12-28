@@ -44,6 +44,8 @@ module Nix.Cli.Exchange
 
     -- * The install
     InstallFolders (..),
+    oneUserFolder,
+    everyUserFolder,
     Install (..),
     installOf,
     runningInstall,
@@ -124,11 +126,12 @@ import Nix.Daemon.ServiceInstall (ServiceState (..), disableService, installedSt
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchiveFile)
 import Nix.Fetch.Tree (Blob, Tree (..), blobFile)
 import Nix.Host (Host (..), currentHost)
+import Nix.Profile.Generation (localAppDataFolder)
 import Nix.Store.EntryName (entryNamePath)
 import Nix.Store.Path (defaultStoreDir)
 import Nix.Store.Tree (flushFile)
 import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, doesFileExist, doesPathExist, getHomeDirectory, listDirectory, removePathForcibly, renamePath)
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath (equalFilePath, takeDirectory, takeFileName, (</>))
@@ -138,9 +141,11 @@ import System.Process (CreateProcess (create_group), proc)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 #if defined(mingw32_HOST_OS)
+import Foreign.Ptr (nullPtr)
 import Nix.Daemon.ServiceInstall (actAsAdministrators)
 import Nix.Pc.Registry (textValue, valueText)
 import Nix.Pc.Win32 (Hive (..), readValueIn, writeValueIn)
+import System.Win32.Shell (cSIDL_PROGRAM_FILES, sHGFP_TYPE_CURRENT, sHGetFolderPath)
 #else
 import System.Posix.Files (fileOwner, getFileStatus, setFileMode)
 import System.Posix.User (getEffectiveUserID)
@@ -242,6 +247,19 @@ data InstallFolders = InstallFolders
   }
   deriving (Eq, Show)
 
+-- | Where the installer puts nova-nix on Windows for one user, below the
+-- Local AppData folder, and for every user, below Program Files, which to a
+-- 64-bit process is the 64-bit one.  Windows is asked for both and no
+-- variable names them, since a user can set a variable and an install for
+-- every user is changed with full rights.
+oneUserFolder, everyUserFolder :: IO (Either Text FilePath)
+oneUserFolder = localAppDataFolder >>= traverse (fmap (</> "Programs" </> "nova-nix") . decodeFS)
+#if defined(mingw32_HOST_OS)
+everyUserFolder = tried (Right . (</> "nova-nix") <$> sHGetFolderPath nullPtr cSIDL_PROGRAM_FILES nullPtr sHGFP_TYPE_CURRENT)
+#else
+everyUserFolder = pure (Left "this host has no Program Files folder")
+#endif
+
 -- | How the nova-nix that runs was installed.
 data Install
   = -- | By the installer for one user, in this folder.
@@ -267,11 +285,11 @@ runningInstall :: IO Install
 runningInstall = installOf <$> folders <*> (getExecutablePath >>= canonicalizePath)
   where
     folders = case currentHost of
-      WindowsHost -> InstallFolders <$> below "LOCALAPPDATA" ("Programs" </> "nova-nix") <*> below "ProgramW6432" "nova-nix"
+      WindowsHost -> InstallFolders <$> known oneUserFolder <*> known everyUserFolder
       PosixHost -> do
         home <- getHomeDirectory
         InstallFolders <$> canonical (Just (home </> ".nova-nix")) <*> canonical (Just "/nix/var/nova-nix")
-    below variable folder = lookupEnv variable >>= canonical . fmap (</> folder)
+    known folder = folder >>= canonical . either (const Nothing) Just
     canonical = traverse canonicalizePath
 
 -- | The folder of an install that @nova-nix self upgrade@ works on, or why it

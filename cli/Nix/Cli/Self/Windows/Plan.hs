@@ -5,6 +5,7 @@
 -- a machine ("Nix.Cli.Self.Windows" does), so every case is a value.
 module Nix.Cli.Self.Windows.Plan
   ( -- * What is asked
+    Audience (..),
     StoreFate (..),
 
     -- * What was found
@@ -19,6 +20,7 @@ module Nix.Cli.Self.Windows.Plan
     Step (..),
     Plan,
     planSteps,
+    planChanges,
     planNotes,
     planPreviewNotes,
     Refusal (..),
@@ -52,6 +54,7 @@ module Nix.Cli.Self.Windows.Plan
 where
 
 import Data.Char (isAsciiLower, isAsciiUpper)
+import Data.Either (fromRight)
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty, toList)
 import qualified Data.List.NonEmpty as NE
@@ -60,7 +63,9 @@ import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Cli.Exchange (binFolder)
-import Nix.Cli.Self.Plan (EveryUser (..), refusedWith, scriptUninstall)
+import Nix.Cli.Self.Plan (refusedWith, scriptUninstall)
+import Nix.Daemon.BuildAccounts (Described (..))
+import Nix.Daemon.Service (serviceName)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.PathList (Variables, hasEntry, recordedEntry, removeEntry)
 import qualified System.FilePath.Windows as Windows
@@ -68,6 +73,14 @@ import qualified System.FilePath.Windows as Windows
 -- ---------------------------------------------------------------------------
 -- What is asked
 -- ---------------------------------------------------------------------------
+
+-- | Whose install is removed.
+data Audience
+  = -- | The one of the user who runs the command.
+    OneUser
+  | -- | The one for every user of the machine, which has a service.
+    EveryUser
+  deriving (Eq, Show)
 
 -- | What becomes of the store and of what nova-nix keeps for the user.
 data StoreFate = KeepStore | RemoveStore
@@ -77,7 +90,7 @@ data StoreFate = KeepStore | RemoveStore
 -- What was found
 -- ---------------------------------------------------------------------------
 
--- | What is where the install for one user goes.
+-- | What is where an install goes.
 data Place
   = NoFolder
   | -- | A folder with nothing in it.
@@ -90,7 +103,8 @@ data Place
   deriving (Eq, Show)
 
 -- | What there is of the store.  Whose it is, is looked at only where it is
--- to be removed.
+-- to be removed and no service is to be taken down, which may own it until
+-- then.
 data StoreFound
   = -- | There is no root folder of a store.
     NoStoreRoot
@@ -131,10 +145,15 @@ data PathFound
 
 -- | What a look at the machine found.
 data Found = Found
-  { -- | The folder of the install for one user.
+  { -- | The folder of the install.
     foundRoot :: !FilePath,
     foundOwn :: !Place,
-    foundEveryUser :: !EveryUser,
+    -- | Whether there is an install for the other 'Audience'.
+    foundOtherInstall :: !Bool,
+    -- | What taking the service down would change, which is nothing for an
+    -- install for one user, or why the service is not this command's to take
+    -- down.
+    foundService :: !(Either Text Described),
     -- | The store directory.
     foundStoreDir :: !FilePath,
     foundStore :: !StoreFound,
@@ -156,13 +175,15 @@ data Step
   = -- | What @nova-nix pc@ set, as @pc remove@ gives it back, but that a
     -- hand change that stays is no failure.
     GiveSettingsBack
+  | -- | The service, its build accounts and the handing back of its store.
+    TakeDownService
   | -- | The store directory, and its root folder once that holds nothing.
     RemoveStoreTree !FilePath
   | -- | The profiles, fetches and downloads kept for the user, and the record
     -- of @nova-nix pc@ where nothing of the user's depends on it.
     RemoveUserState
-  | -- | Take these entries out of the user's Path.
-    EditPath !(NonEmpty Text)
+  | -- | Take these entries out of the Path of the user, or of the machine.
+    EditPath !Audience !(NonEmpty Text)
   | -- | Everything in the install's folder but what removes nova-nix.
     RemoveFiles !FilePath
   | -- | The entry in Installed apps.
@@ -176,9 +197,11 @@ data Step
 data Plan = Plan
   { plannedSteps :: ![Step],
     plannedNotes :: ![Text],
-    -- | What to know of the settings before they are given back.
-    plannedByHand :: ![Text],
-    -- | Whether this user had an install, as against a store or files alone.
+    -- | What to know before the answer and not after the run.
+    plannedBefore :: ![Text],
+    -- | A line for each change that taking the service down makes.
+    plannedChanges :: ![Text],
+    -- | Whether there was an install, as against a store or files alone.
     plannedInstall :: !Bool
   }
   deriving (Eq, Show)
@@ -192,15 +215,28 @@ planSteps = plannedSteps
 planNotes :: Plan -> [Text]
 planNotes = plannedNotes
 
--- | What to read before the answer: what will stay of the settings, and the
--- notes.
+-- | The changes a step is made of, one line each, which a dry run lists below
+-- the step and the question leaves out, a line for each build account being
+-- too many to read before an answer.  They are what a look found, and can
+-- differ at the next one while the steps stay the same.
+planChanges :: Plan -> Step -> [Text]
+planChanges plan = \case
+  TakeDownService -> plannedChanges plan
+  _ -> []
+
+-- | What to read before the answer: what will stay, what is judged later, and
+-- the notes.
 planPreviewNotes :: Plan -> [Text]
-planPreviewNotes plan = plannedByHand plan <> planNotes plan
+planPreviewNotes plan = plannedBefore plan <> planNotes plan
 
 -- | A reason an uninstall changes nothing.
 data Refusal
   = -- | The install is for every user.
     InstalledForEveryUser
+  | -- | The only install is for one user.
+    NoInstallForEveryUser
+  | -- | The service cannot be taken down, and why.
+    ServiceStays !Text
   | -- | The install's place holds something else.
     NotAnInstall !FilePath
   | -- | The settings that are to be given back first cannot be, and why.
@@ -210,19 +246,20 @@ data Refusal
     StoreUntrusted !Text
   | -- | The program that runs is in the store it was asked to remove, and
     -- the installed program where there is one.
-    RunsFromStore !(Maybe FilePath)
+    RunsFromStore !Audience !(Maybe FilePath)
   deriving (Eq, Show)
 
 -- | The plan of an uninstall, or every reason there is to refuse it.
-uninstallPlan :: StoreFate -> Found -> Either (NonEmpty Refusal) Plan
-uninstallPlan fate found = maybe (Right (Plan steps notes byHand hasOwnInstall)) Left (nonEmpty refusals)
+uninstallPlan :: Audience -> StoreFate -> Found -> Either (NonEmpty Refusal) Plan
+uninstallPlan audience fate found = maybe (Right (Plan steps notes before serviceChanges hasOwnInstall)) Left (nonEmpty refusals)
   where
     root = foundRoot found
     listedHere = maybe False (sameFolderPath root) (foundListed found)
     pathEntries = case foundPath found of
       PathEntries entries -> entries
       PathNoText -> []
-    hasOwnInstall = foundOwn found `elem` [HoldsInstall, EmptyFolder] || listedHere || any (samePathEntry (binPathEntry root)) pathEntries
+    Described serviceChanges serviceNotes = fromRight (Described [] []) (foundService found)
+    hasOwnInstall = foundOwn found `elem` [HoldsInstall, EmptyFolder] || listedHere || any (samePathEntry (binPathEntry root)) pathEntries || not (null serviceChanges)
     removesStore = fate == RemoveStore
     -- What stays by hand of the settings that are held, where some are.
     settingsKept = case foundSettings found of
@@ -231,19 +268,28 @@ uninstallPlan fate found = maybe (Right (Plan steps notes byHand hasOwnInstall))
     byHand = case settingsKept of
       Just named@(_ : _) -> keptByHandLines named <> ["To have back what was there before, run nova-nix pc remove --force first."]
       _ -> []
+    before =
+      byHand
+        <> serviceNotes
+        <> ["The install for one user stays, and its store is this one, which is removed too." | audience == EveryUser, removesStore, foundOtherInstall found, foundStore found /= NoStoreRoot]
+        <> ["Whether the store is this account's to remove is judged once the service has handed it back, before any of it is removed." | removesStore, not (null serviceChanges), foundStore found /= NoStoreRoot]
     steps =
       catMaybes
         [ GiveSettingsBack <$ settingsKept,
+          only (not (null serviceChanges)) TakeDownService,
           only (removesStore && foundStore found /= NoStoreRoot) (RemoveStoreTree (foundStoreDir found)),
           only removesStore RemoveUserState,
-          EditPath <$> nonEmpty pathEntries,
+          EditPath audience <$> nonEmpty pathEntries,
           only (foundOwn found == HoldsInstall) (RemoveFiles root),
           only listedHere UnlistApp,
           only (foundOwn found `elem` [HoldsInstall, EmptyFolder]) (RemoveProgram root)
         ]
     refusals =
       catMaybes
-        [ only (foundEveryUser found == HasEveryUser && (removesStore || not hasOwnInstall)) InstalledForEveryUser,
+        [ case audience of
+            OneUser -> only (foundOtherInstall found && (removesStore || not hasOwnInstall)) InstalledForEveryUser
+            EveryUser -> only (foundOtherInstall found && not hasOwnInstall) NoInstallForEveryUser,
+          either (Just . ServiceStays) (const Nothing) (foundService found),
           -- A drive's root is never removed, whatever it holds.
           only (foundOwn found == HoldsSomethingElse || foundOwn found /= NoFolder && isDriveRoot root) (NotAnInstall root),
           case foundSettings found of
@@ -254,22 +300,25 @@ uninstallPlan fate found = maybe (Right (Plan steps notes byHand hasOwnInstall))
             StoreNotOurs why | removesStore -> Just (StoreUntrusted why)
             _ -> Nothing,
           case foundProgram found of
-            FromStore installed | removesStore -> Just (RunsFromStore installed)
+            FromStore installed | removesStore -> Just (RunsFromStore audience installed)
             _ -> Nothing
         ]
     notes =
       catMaybes
-        [ only (not removesStore && foundStore found == StoreThere) (keptStore (foundEveryUser found)),
+        [ only (not removesStore && foundStore found == StoreThere) keptStore,
           only (foundPath found == PathNoText && not (null steps)) leftPath,
           case foundListed found of
             Just listed | not listedHere -> Just ("The entry in Installed apps for the install in " <> T.pack listed <> " stays.")
             _ -> Nothing
         ]
-    keptStore = \case
-      NoEveryUser -> "The store in " <> storeText <> " is kept; nova-nix self uninstall --remove-store removes it, or " <> scriptUninstall <> " -RemoveStore once nova-nix is gone."
-      HasEveryUser -> "The store in " <> storeText <> " is kept; it is the install's for every user."
+    keptStore
+      | audience == OneUser, foundOtherInstall found = "The store in " <> storeText <> " is kept; it is the install's for every user."
+      -- Taking the service down hands its store back.
+      | audience == EveryUser, not (null serviceChanges) = "The store in " <> storeText <> " is kept, and is this account's from now on; " <> scriptUninstall <> " -RemoveStore removes it once nova-nix is gone."
+      | otherwise = "The store in " <> storeText <> " is kept; nova-nix self uninstall" <> (if audience == EveryUser then " --daemon" else "") <> " --remove-store removes it, or " <> scriptUninstall <> " -RemoveStore once nova-nix is gone."
     leftPath =
-      "Your Path is not a text that can be edited, and it is left as it is; where it has "
+      (case audience of OneUser -> "Your"; EveryUser -> "The machine's")
+        <> " Path is not a text that can be edited, and it is left as it is; where it has "
         <> profilePathEntry
         <> " or "
         <> binPathEntry root
@@ -285,9 +334,13 @@ uninstallPlan fate found = maybe (Right (Plan steps notes byHand hasOwnInstall))
 describeStep :: Step -> Text
 describeStep = \case
   GiveSettingsBack -> "give back the settings nova-nix pc holds, but for what you changed by hand since"
+  TakeDownService -> "take down the service " <> serviceName <> ", with its build accounts and their groups, and hand its store back to you"
   RemoveStoreTree store -> "remove the store in " <> T.pack store <> ", and " <> T.pack (Windows.takeDirectory store) <> " where nothing else is in it"
   RemoveUserState -> "remove the profiles, fetches and downloads nova-nix keeps for you, and the record of nova-nix pc where nothing of yours depends on it"
-  EditPath entries -> "take " <> T.intercalate " and " (toList entries) <> " out of your Path"
+  EditPath audience entries ->
+    "take " <> T.intercalate " and " (toList entries) <> " out of " <> case audience of
+      OneUser -> "your Path"
+      EveryUser -> "the machine's Path"
   RemoveFiles root -> "remove nova-nix's files in " <> T.pack root
   UnlistApp -> "remove nova-nix from Installed apps"
   RemoveProgram root -> "remove the program and the folder " <> T.pack root
@@ -296,16 +349,20 @@ describeStep = \case
 refusalText :: Refusal -> Text
 refusalText = \case
   InstalledForEveryUser ->
-    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with "
-      <> scriptUninstall
-      <> " -Daemon, from an elevated PowerShell"
+    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon, from a terminal started as an administrator"
+  NoInstallForEveryUser ->
+    "there is no install of nova-nix for every user of this machine; nova-nix self uninstall removes the one for you"
+  ServiceStays why -> why
   NotAnInstall root -> T.pack root <> " does not hold a nova-nix install; leaving it in place"
   SettingsNotGivenBack why -> "nova-nix pc holds settings of yours, which are to be given back first: " <> why
   SettingsUnknown why -> "whether nova-nix pc holds settings of yours cannot be told: " <> why
-  StoreUntrusted why -> why
-  RunsFromStore installed ->
-    "this nova-nix runs from the store that is to be removed; run "
-      <> maybe (scriptUninstall <> " -RemoveStore") (\program -> T.pack program <> " self uninstall --remove-store") installed
+  StoreUntrusted why -> why <> "; leave out --remove-store to keep the store"
+  RunsFromStore audience installed ->
+    let flags = case audience of
+          OneUser -> " self uninstall --remove-store"
+          EveryUser -> " self uninstall --daemon --remove-store"
+     in "this nova-nix runs from the store that is to be removed; run "
+          <> maybe ("bin\\nova-nix.exe" <> flags <> " from an unpacked release") (\program -> T.pack program <> flags) installed
 
 -- | What a refused uninstall says, every reason on a line of its own.
 refusedLines :: NonEmpty Refusal -> Text

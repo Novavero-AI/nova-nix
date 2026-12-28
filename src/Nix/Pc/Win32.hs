@@ -26,6 +26,8 @@ module Nix.Pc.Win32
     readValueIn,
     peekValueIn,
     writeValueIn,
+    removeValueIn,
+    removeKeyTreeIn,
 
     -- * The user's session
     tellSettingsChanged,
@@ -104,10 +106,14 @@ keyThereIn hive path = isJust <$> withKeyIn hive kEY_QUERY_VALUE path (const (pu
 
 -- | Remove a key with every key and value below it, if it is there.
 removeKeyTree :: String -> IO ()
-removeKeyTree path = do
-  there <- keyThere path
+removeKeyTree = removeKeyTreeIn UserHive
+
+-- | 'removeKeyTree' of a key below any root.
+removeKeyTreeIn :: Hive -> String -> IO ()
+removeKeyTreeIn hive path = do
+  there <- keyThereIn hive path
   when there $
-    withCWString path (failUnlessSuccess "RegDeleteTreeW" . c_RegDeleteTreeW currentUser)
+    withCWString path (failUnlessSuccess "RegDeleteTreeW" . c_RegDeleteTreeW (hiveHandle hive))
 
 -- | Make a key in one that is there.
 makeKey :: String -> IO ()
@@ -186,7 +192,11 @@ writeValueIn hive path name (RegistryValue kind bytes) =
 
 -- | Remove the value of a name from a key.
 removeValue :: String -> String -> IO ()
-removeValue path name = inKey UserHive path $ \key -> withCWString name (failUnlessSuccess "RegDeleteValueW" . c_RegDeleteValueW key)
+removeValue = removeValueIn UserHive
+
+-- | 'removeValue' from a key below any root.
+removeValueIn :: Hive -> String -> String -> IO ()
+removeValueIn hive path name = inKey hive path $ \key -> withCWString name (failUnlessSuccess "RegDeleteValueW" . c_RegDeleteValueW key)
 
 inKey :: Hive -> String -> (HANDLE -> IO ()) -> IO ()
 inKey hive path action = withKeyIn hive kEY_SET_VALUE path action >>= maybe (failWith "RegOpenKeyExW" errorFileNotFound) pure
