@@ -34,7 +34,7 @@ import Nix.Daemon.ServiceInstall (carryOutInstall, carryOutUninstall, checkServi
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
 import Nix.Profile.Generation (Changes (..))
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), Handover, HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodePlace (..), NodeShown (..), RootListing (..), RootPlace (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), ValidNode (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, inStorePath, installedStoreDirectory, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, mountedVolumeRoot, namesVolumeRoot, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootHandoverResult, rootHandoverSddl, rootListingGap, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeCapability, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unlistableDirectory, unlistableRefusal, unopenedRefusal, validPathSddl, volumeOwnEntry, walkableConfigPath, wayMessage, wayPath)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), EndedBuilds (..), FolderOrigin (..), Handover (hoEnded), HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodePlace (..), NodeShown (..), RootListing (..), RootPlace (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), ValidNode (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, inBuildsDirectory, inStorePath, installedStoreDirectory, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, mountedVolumeRoot, namesVolumeRoot, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootHandoverResult, rootHandoverSddl, rootListingGap, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeCapability, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unlistableDirectory, unlistableRefusal, unopenedRefusal, validPathSddl, volumeOwnEntry, walkableConfigPath, wayMessage, wayPath)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
 import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
@@ -169,7 +169,7 @@ pureTests =
       withNoHandover $ \none ->
         let target = "C:\\nix\\store"
             removing = ["taking every right from the service's account", "taking every right from the group nixbld", "removing the group nixbld"]
-            named = Uninstall [RevokeServiceRights] [RevokeAllRights OrdinaryPool administratorsSid] (GroupsDeleted (StoreHandBack target [] [] [(OrdinaryPool, administratorsSid)] none))
+            named = Uninstall [RevokeServiceRights] [RevokeAllRights OrdinaryPool administratorsSid] (GroupsDeleted (StoreHandBack target [] [] [(OrdinaryPool, administratorsSid)] [] none))
             kept = Uninstall [] [RevokeAllRights OrdinaryPool administratorsSid] (GroupsKept [(OrdinaryPool, administratorsSid)])
             bare = Uninstall [] [] (GroupsKept [])
             service = Just "the service's command line"
@@ -287,7 +287,7 @@ pureTests =
       withAccounts $ \user users group ->
         let made = leftByHandover user users
             serviceSees groups access = securityDistrust (StoreAccounts novaNixServiceSid groups) access (made access)
-            userSees access = securityDistrust (StoreAccounts user []) access . fromMaybe (made access) <$> handoverResult (handoverFor (FromService []) user) OutsideStorePaths (made access)
+            userSees access = securityDistrust (StoreAccounts user []) access . fromMaybe (made access) <$> handoverResult (handoverFor (FromService endedNothing) user) OutsideStorePaths (made access)
             handedAgain access = handoverResult (handoverFor ToService user) OutsideStorePaths (made access)
             checks access =
               assertEqual ("the service's check of " <> T.pack (show access)) Nothing (serviceSees [] access)
@@ -327,7 +327,7 @@ pureTests =
               `andThen` assertEqual
                 "a hand back keeps the entry, and replaces the service as any node's"
                 (Right (Just (DirSecurity (Just user) (Just (trusted 0x3 <> [listing])))))
-                (handoverResult (handoverFor (FromService []) user) OutsideStorePaths (DirSecurity (Just novaNixServiceSid) (Just (servicesRoot <> [listing]))))
+                (handoverResult (handoverFor (FromService endedNothing) user) OutsideStorePaths (DirSecurity (Just novaNixServiceSid) (Just (servicesRoot <> [listing]))))
               `andThen` assertEqual "the root the handover leaves passes the service's check" (Right Nothing) (afterHandover user RootAccess (DirSecurity (Just user) (Just (trusted 0x3))))
               `andThen` assertEqual "and a root the service holds, without or with the entry" [Nothing, Nothing] [securityDistrust (StoreAccounts novaNixServiceSid []) RootAccess (DirSecurity (Just administratorsSid) (Just entries)) | entries <- [servicesRoot, servicesRoot <> [listing]]],
     runTest "a directory above the root that no group every build account holds can list is found, and the refusal names it, the root and what to do" $
@@ -959,7 +959,7 @@ pureTests =
                 (handoverSddl toService OutsideStorePaths (DirSecurity (Just user) Nothing)),
     runTest "handing a store back replaces the service with the user, and the service's nodes become the user's" $
       withAccounts $ \user _ _ ->
-        let fromService = handoverFor (FromService []) user
+        let fromService = handoverFor (FromService endedNothing) user
             userText = sidText user
          in assertEqual
               "a directory the service owns"
@@ -975,7 +975,7 @@ pureTests =
                 (handoverSddl fromService OutsideStorePaths (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl novaNixServiceSid]))),
     runTest "handing a store back with the build groups dropped takes their allow entries off each node, whoever owns it, and leaves a node that names neither the service nor a group as it is" $
       withGroupSids $ \user builders fixedOutput ->
-        let dropping = handoverFor (FromService [DroppedGroup "nixbld" builders, DroppedGroup "nixfod" fixedOutput]) user
+        let dropping = handoverFor (FromService endedNothing {endedGroups = [DroppedGroup "nixbld" builders, DroppedGroup "nixfod" fixedOutput]}) user
             userText = sidText user
             administrators = sidText administratorsSid
             service = DirSecurity (Just novaNixServiceSid) (Just [AllowEntry 0x3 fullControl novaNixServiceSid, AllowEntry 0x3 readAndExecute builders, AllowEntry 0x3 readAndExecute fixedOutput])
@@ -990,7 +990,7 @@ pureTests =
               `andThen` assertEqual
                 "the same node where no group is dropped is left as it is"
                 (Right Nothing)
-                (handoverSddl (handoverFor (FromService []) user) OutsideStorePaths (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute builders])))
+                (handoverSddl (handoverFor (FromService endedNothing) user) OutsideStorePaths (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute builders])))
               `andThen` assertEqual
                 "a node that names neither is left as it is"
                 (Right Nothing)
@@ -1009,7 +1009,7 @@ pureTests =
                 (handoverSddl dropping OutsideStorePaths (DirSecurity (Just novaNixServiceSid) (Just [AllowEntry 0 fullControl novaNixServiceSid, OtherEntry 0 novaNixServiceSid]))),
     runTest "handing a store back refuses a node whose entry that is no plain allow entry may name a group that is dropped, says the group it names and how the entry is removed for its kind, says where an inherited entry is removed, and does not refuse a node whose entry names another account" $
       withGroupSids $ \user builders fixedOutput ->
-        let dropping = handoverFor (FromService [DroppedGroup "nixbld" builders, DroppedGroup "nixfod" fixedOutput]) user
+        let dropping = handoverFor (FromService endedNothing {endedGroups = [DroppedGroup "nixbld" builders, DroppedGroup "nixfod" fixedOutput]}) user
             reasonFor node = fromLeft "" (handoverSddl dropping OutsideStorePaths (DirSecurity (Just administratorsSid) (Just (AllowEntry 0 fullControl administratorsSid : node))))
             general = ["which the uninstall deletes", "remove", "run the uninstall again"]
             refused node = all (`isInfixOf` reasonFor node) general
@@ -1060,7 +1060,7 @@ pureTests =
     runTest "the handover to the service gives each node of a path in the store the entry of the builds' containers' capability, once and as a registered path has it, a node of a store the service keeps already included, and no node outside the paths; the hand back takes it off every node" $
       withAccounts $ \user users _ ->
         let toService = handoverFor ToService user
-            back = handoverFor (FromService []) user
+            back = handoverFor (FromService endedNothing) user
             service = novaNixServiceSid
             userMade flags = [AllowEntry flags fullControl user, AllowEntry flags readAndExecute users]
             serviceMade flags = [AllowEntry flags fullControl service, AllowEntry flags readAndExecute users]
@@ -1095,7 +1095,7 @@ pureTests =
       withAccountList $ \user accounts ->
         property $
           QC.forAll ((,) <$> entriesOf accounts <*> QC.elements [ValidDirectory, ValidLeaf]) $ \(entries, node) ->
-            (handoverEntries (handoverFor ToService user) (InStorePath node) entries >>= handoverEntries (handoverFor (FromService []) user) (InStorePath node)) QC.=== Just entries,
+            (handoverEntries (handoverFor ToService user) (InStorePath node) entries >>= handoverEntries (handoverFor (FromService endedNothing) user) (InStorePath node)) QC.=== Just entries,
     runTest "a store's directory with the owner and list an install gives it, with or without the entry of the builds' containers' capability, is one an uninstall hands back, and one with any other is not" $
       withAccounts $ \_ users group ->
         let given = storeDirectorySecurity [group]
@@ -1113,12 +1113,12 @@ pureTests =
       withAccountList $ \user accounts ->
         property $
           QC.forAll (entriesOf accounts) $ \entries ->
-            (handoverEntries (handoverFor ToService user) OutsideStorePaths entries >>= handoverEntries (handoverFor (FromService []) user) OutsideStorePaths) QC.=== Just entries,
+            (handoverEntries (handoverFor ToService user) OutsideStorePaths entries >>= handoverEntries (handoverFor (FromService endedNothing) user) OutsideStorePaths) QC.=== Just entries,
     runTestM "a store handed to the service and back with the build groups dropped is as it was without the entries of the groups, and handing it back again changes nothing" $
       withGroupAccountList $ \user groups accounts ->
         property $
           QC.forAll (entriesOf (accounts <> groups)) $ \entries ->
-            let dropping = handoverEntries (handoverFor (FromService (zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups)) user) OutsideStorePaths
+            let dropping = handoverEntries (handoverFor (FromService endedNothing {endedGroups = zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups}) user) OutsideStorePaths
                 allowsGroup entry = case entry of
                   AllowEntry _ _ sid -> sid `elem` groups
                   _ -> False
@@ -1132,7 +1132,7 @@ pureTests =
         property $
           QC.checkCoverage $
             QC.forAllShow (securityOf (novaNixServiceSid : accounts <> groups) [localSystemSid, administratorsSid]) show $ \security ->
-              let handover = handoverFor (FromService (zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups)) user
+              let handover = handoverFor (FromService endedNothing {endedGroups = zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups}) user
                   mayNameGroup entry = any (`entryMayName` entry) groups
                   namingGroup node = any mayNameGroup (fromMaybe [] (dsDacl node))
                   outcome = handoverResult handover OutsideStorePaths security
@@ -1145,7 +1145,72 @@ pureTests =
                           QC.conjoin
                             [ QC.counterexample "an entry that may name a group is left" (not (namingGroup result)),
                               QC.counterexample "handing the result back again changes it" (handoverResult handover OutsideStorePaths result QC.=== Right Nothing)
-                            ]
+                            ],
+    runTest "a hand back gives the user alone, with no label, what is below the build directories, whoever owns it and whatever its list holds, and nothing of that directory itself, of another or of a handover to the service" $
+      withBuildSids $ \user _ logon container ownerRights everyone ->
+        let back = handoverFor (FromService builtInBuilds) user
+            buildList =
+              [ AllowEntry 0x3 fullControl novaNixServiceSid,
+                AllowEntry 0x3 fullControl logon,
+                AllowEntry 0x3 fullControl container,
+                AllowEntry 0x3 readControl ownerRights
+              ]
+            state = "C:\\nix\\store\\.nova-nix"
+            below = inBuildsDirectory state "builds"
+            written node owner dacl = handoverSddl back (LeftByBuild node) (DirSecurity (Just owner) dacl)
+            directoryForm = Right (Just ("O:" <> sidText user <> "D:P(A;OICI;0x1f01ff;;;" <> sidText user <> ")S:"))
+            fileForm = Right (Just ("O:" <> sidText user <> "D:P(A;;0x1f01ff;;;" <> sidText user <> ")S:"))
+         in assertEqual "a build directory, with the list an install's slot gives it" directoryForm (written ValidDirectory novaNixServiceSid (Just buildList))
+              `andThen` assertEqual "a file" fileForm (written ValidLeaf novaNixServiceSid (Just buildList))
+              `andThen` assertEqual "a list with a deny entry" directoryForm (written ValidDirectory novaNixServiceSid (Just (OtherEntry 0 user : buildList)))
+              `andThen` assertEqual "no list" fileForm (written ValidLeaf logon Nothing)
+              `andThen` assertEqual "a list Everyone may write to" fileForm (written ValidLeaf administratorsSid (Just [AllowEntry 0 fullControl everyone]))
+              `andThen` assertEqual "a build directory" True (below (state <> "\\builds\\abc"))
+              `andThen` assertEqual "one moved aside, in another case" True (below "c:\\NIX\\Store\\.Nova-Nix\\Builds\\abc.leftover.1\\build")
+              `andThen` assertEqual "the directory of build directories itself" False (below (state <> "\\builds"))
+              `andThen` assertEqual "a tree of the store moved aside" False (below (state <> "\\leftover\\abc.leftover.1"))
+              `andThen` assertEqual "the directory itself is handed over as any node, and keeps its label" (Right (Just ("O:" <> sidText user <> "D:P(A;OICI;0x1f01ff;;;" <> sidText user <> ")"))) (handoverSddl back OutsideStorePaths (DirSecurity (Just novaNixServiceSid) (Just [AllowEntry 0x3 fullControl novaNixServiceSid])))
+              `andThen` assertEqual "a handover to the service has no such directory" (EndedBuilds [] [] Nothing) (hoEnded (handoverFor ToService user)),
+    runTest "a hand back gives the user alone a node that a build account it deletes owns, passed down where it is a directory in a store path, and leaves another account's node as it is" $
+      withBuildSids $ \user account logon _ _ _ ->
+        let back = handoverFor (FromService builtInBuilds {endedAccounts = [account]}) user
+            owned place = handoverResult back place (DirSecurity (Just account) (Just [AllowEntry 0x3 fullControl logon]))
+            alone flags = Right (Just (DirSecurity (Just user) (Just [AllowEntry flags fullControl user])))
+         in assertEqual "a directory of an unregistered output" (alone 0x3) (owned (InStorePath ValidDirectory))
+              `andThen` assertEqual "a file of one" (alone 0) (owned (InStorePath ValidLeaf))
+              `andThen` assertEqual "a node elsewhere" (alone 0) (owned OutsideStorePaths)
+              `andThen` assertEqual "another account's node" (Right Nothing) (handoverResult back OutsideStorePaths (DirSecurity (Just administratorsSid) (Just [AllowEntry 0x3 fullControl logon]))),
+    runTest "a file a build left that has another name ends with the list a registered path of the user's own store has, whichever name the walk meets first, so that a path in use keeps what Users may read" $
+      withBuildSids $ \user account logon _ ownerRights _ ->
+        withAccounts $ \_ users _ ->
+          let back = handoverFor (FromService builtInBuilds {endedAccounts = [account]}) user
+              handed place security = fromMaybe security <$> handoverResult back place security
+              registered =
+                DirSecurity
+                  (Just novaNixServiceSid)
+                  (Just [AllowEntry 0 fullControl novaNixServiceSid, AllowEntry 0 fullControl localSystemSid, AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute users, AllowEntry 0 readAndExecute storeCapability, AllowEntry 0 readControl ownerRights])
+              ownStores = DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, AllowEntry 0 fullControl localSystemSid, AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute users, AllowEntry 0 readControl ownerRights])
+              built = DirSecurity (Just account) (Just [AllowEntry 0 fullControl logon])
+              inBuilds = LeftSharedFile
+              inStore = InStorePath ValidLeaf
+              bothOrders security = (handed inBuilds security >>= handed inStore, handed inStore security >>= handed inBuilds)
+           in assertEqual "a path in use" (Right ownStores, Right ownStores) (bothOrders registered)
+                `andThen` assertEqual "a build account's file" (Right ownStores, Right ownStores) (bothOrders built),
+    runTestM "whatever the list of a node that a build left holds, the node handed back passes the user's check of a store, and a second hand back changes nothing" $
+      withAccountList $ \user accounts ->
+        property $
+          QC.forAll ((,) <$> securityOf (novaNixServiceSid : accounts) accounts <*> QC.elements [ValidDirectory, ValidLeaf]) $ \(security, node) ->
+            let back = handoverFor (FromService builtInBuilds) user
+                passes = securityDistrust (StoreAccounts user [])
+             in case fromMaybe security <$> handoverResult back (LeftByBuild node) security of
+                  Right result ->
+                    QC.conjoin
+                      [ dsOwner result QC.=== Just user,
+                        passes StateAccess result QC.=== Nothing,
+                        passes StoreAccess result QC.=== Nothing,
+                        handoverResult back (LeftByBuild node) result QC.=== Right Nothing
+                      ]
+                  Left refusal -> QC.counterexample ("refused: " <> refusal) False
   ]
 
 -- | The checks of the sandbox helper an install makes beside the executable,
@@ -1210,7 +1275,7 @@ refusalTests
 -- no node to rewrite, no directory to make and no entry to give back, and is
 -- the same check on every system.
 noStoreHandover :: IO (Either String HandoverPlan)
-noStoreHandover = checkHandover (FromService []) "C:\\nova-nix-no-such-root\\store\\.nova-nix"
+noStoreHandover = checkHandover (FromService endedNothing) "C:\\nova-nix-no-such-root\\store\\.nova-nix"
 
 -- | A test that needs the handover plan of a store that is not there.
 withNoHandover :: (HandoverPlan -> TestResult) -> IO TestResult
@@ -1311,6 +1376,23 @@ withAccounts body = case traverse sidFromText ["S-1-5-21-111-222-333-1001", "S-1
 withBinarySids :: (Sid -> Sid -> Sid -> Sid -> Sid -> Sid -> TestResult) -> TestResult
 withBinarySids body = case traverse sidFromText ["S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-3-0", "S-1-15-2-1", "S-1-5-6"] of
   Just [users, authenticated, everyone, creatorOwner, packages, serviceGroup] -> body users authenticated everyone creatorOwner packages serviceGroup
+  _ -> Fail "the SIDs the test names are not SIDs"
+
+-- | What an uninstall that deletes no group and no account ends of the
+-- builds, with no folder of theirs.
+endedNothing :: EndedBuilds
+endedNothing = EndedBuilds [] [] Nothing
+
+-- | 'endedNothing' with the directory of build directories.
+builtInBuilds :: EndedBuilds
+builtInBuilds = EndedBuilds [] [] (Just "builds")
+
+-- | The account of the user and that of a build account, the SIDs of the
+-- logon session and the container of a build, and those of OWNER RIGHTS and
+-- Everyone.
+withBuildSids :: (Sid -> Sid -> Sid -> Sid -> Sid -> Sid -> TestResult) -> TestResult
+withBuildSids body = case traverse sidFromText ["S-1-5-21-111-222-333-1001", "S-1-5-21-111-222-333-1003", "S-1-5-5-0-4242", "S-1-15-2-1-2-3-4-5-6-7", "S-1-3-4", "S-1-1-0"] of
+  Just [user, account, logon, container, ownerRights, everyone] -> body user account logon container ownerRights everyone
   _ -> Fail "the SIDs the test names are not SIDs"
 
 -- | @INHERITED_ACE@ (winnt.h) as an entry's flags: the entry came from the

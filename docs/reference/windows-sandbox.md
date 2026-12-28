@@ -799,11 +799,16 @@ keeps too, so a build in a container can read a path registered before.
 - From every node under the root, the entries that allow the groups and the
   capability, while it replaces the service's entry with the user's. The groups
   are deleted after that.
+- What a build left becomes yours alone, with full control and no mandatory
+  label: what a build account owns, and what is in `builds` of the state
+  directory. A file in `builds` that has another name gets the access list of
+  a registered path of your own store.
 
 The entry that lets Users list the root stays.
 
 An uninstall is refused before anything changes in two cases, where the groups
-are still there. The refusal names the node or the directory:
+are still there, neither of them over an entry of what a build left. The
+refusal names the node or the directory:
 
 | Refused | What to do |
 | --- | --- |

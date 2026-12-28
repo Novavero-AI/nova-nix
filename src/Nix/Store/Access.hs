@@ -187,6 +187,15 @@
 -- them, so it is handed over only where every name is in a directory under
 -- the root, and refused, naming it, where one is elsewhere.
 --
+-- A node that a build left is handed back another way: it becomes the user's
+-- alone, with full control, whatever its list holds, since a build holds
+-- full control of what it makes and can write any list.  A build left the
+-- nodes its account owns, and what is below the directory of build
+-- directories in the state directory.  A file below that directory that has
+-- another name may share its data with a path in use, and becomes the user's
+-- with the list a registered path of the user's own store has.  A node a
+-- build left loses its mandatory label.
+--
 -- What a store lacks of its root, its directory and its state directory,
 -- each inside the one before, is made by the handover to the service
 -- ('StoreMaking'): never the database, which the service makes when it first
@@ -434,11 +443,13 @@ module Nix.Store.Access
     -- * Handing a store to the service
     HandoverDirection (..),
     DroppedGroup (..),
+    EndedBuilds (..),
     CapabilityChange (..),
     Handover (..),
     handoverFor,
     NodePlace (..),
     inStorePath,
+    inBuildsDirectory,
     handoverUserRefusal,
     handoverEntries,
     rootHandoverResult,
@@ -2035,10 +2046,24 @@ word32At offset bytes = do
 data HandoverDirection
   = -- | The service keeps the store in the user's place.
     ToService
-  | -- | The user keeps the store in the service's place, and the entries of
-    -- these groups, which an uninstall then deletes, are taken off every
-    -- node, so that no node names a group that is gone.
-    FromService ![DroppedGroup]
+  | -- | The user keeps the store in the service's place, after the builds
+    -- have ended as given.
+    FromService !EndedBuilds
+  deriving (Eq, Show)
+
+-- | What an uninstall ends of the builds, which a hand back of the store is
+-- told.
+data EndedBuilds = EndedBuilds
+  { -- | The groups it deletes, whose entries are taken off every node, so
+    -- that no node names a group that is gone.
+    endedGroups :: ![DroppedGroup],
+    -- | The build accounts it deletes, whose nodes become the user's alone.
+    endedAccounts :: ![Sid],
+    -- | The name of the directory of build directories in the state
+    -- directory, what is below which becomes the user's alone, where there
+    -- is one to hand back.
+    endedBuildsDirectory :: !(Maybe FilePath)
+  }
   deriving (Eq, Show)
 
 -- | A group a hand back of a store takes the entries of off every node: its
@@ -2075,9 +2100,8 @@ data Handover = Handover
     -- | The owner of a node the first account owns: an account the one
     -- that hands the store over may assign.
     hoOwner :: !Sid,
-    -- | The groups whose entries the handover takes off every node it
-    -- carries over, since they are then deleted.
-    hoDropped :: ![DroppedGroup],
+    -- | What has ended of the builds: nothing on a handover to the service.
+    hoEnded :: !EndedBuilds,
     -- | What it does with the entry of the builds' containers' capability.
     hoCapability :: !CapabilityChange
   }
@@ -2088,8 +2112,14 @@ data NodePlace
   = -- | In one of the paths of the store, as a directory or as a file or a
     -- link.
     InStorePath !ValidNode
+  | -- | Below the directory of build directories ('inBuildsDirectory'), which
+    -- only a hand back tells apart.
+    LeftByBuild !ValidNode
+  | -- | A file or a link below the directory of build directories that has
+    -- other names, any of which may be in a path of the store.
+    LeftSharedFile
   | -- | Anywhere else: the root, the store's directory, its state
-    -- directory and what that holds.
+    -- directory and what else that holds.
     OutsideStorePaths
   deriving (Eq, Show)
 
@@ -2102,14 +2132,26 @@ data NodePlace
 -- containers' capability it is given lets a build's container read only
 -- what the build's account may.
 inStorePath :: HandoverLayout -> FilePath -> Bool
-inStorePath layout path = case below (Windows.splitDirectories (hlStore layout)) (Windows.splitDirectories path) of
+inStorePath layout path = case componentsBelow (hlStore layout) path of
   Just (entry : _) -> isJust (parseStorePathBaseName (T.pack entry))
   _ -> False
+
+-- | Whether the node at the path is below the directory of the name given in
+-- the state directory given, that directory itself not among what is below
+-- it.  Names compare as 'inStorePath' compares them.
+inBuildsDirectory :: FilePath -> FilePath -> FilePath -> Bool
+inBuildsDirectory state name path = maybe False (not . null) (componentsBelow (state Windows.</> name) path)
+
+-- | The names of the path below the directory given, none for the directory
+-- itself, or 'Nothing' where the path is not in it.  Names compare without
+-- regard to case, as Windows compares them.
+componentsBelow :: FilePath -> FilePath -> Maybe [FilePath]
+componentsBelow top path = go (Windows.splitDirectories top) (Windows.splitDirectories path)
   where
-    below [] rest = Just rest
-    below (dir : dirs) (part : parts)
-      | map toLower dir == map toLower part = below dirs parts
-    below _ _ = Nothing
+    go [] rest = Just rest
+    go (dir : dirs) (part : parts)
+      | map toLower dir == map toLower part = go dirs parts
+    go _ _ = Nothing
 
 -- | The hand over a direction is, for the user nova-nix runs as.  To the
 -- service, the user's nodes become Administrators', which a token that
@@ -2117,14 +2159,15 @@ inStorePath layout path = case below (Windows.splitDirectories (hlStore layout))
 -- change, where the service's SID is one only a process with the restore
 -- privilege may assign.  Back, the service's nodes become the user's, who
 -- may always assign themselves.  A node another account owns keeps its
--- owner either way.  Back, the entries of the groups named are dropped as
--- well.  To the service, each node of a path in the store is given the
--- entry of the builds' containers' capability, whether or not the machine
--- has the build accounts' groups yet, since an install makes them; back,
--- that entry is taken off every node.
+-- owner, but for what a build left, which becomes the user's alone
+-- ('handoverResult').  Back, the entries of the groups named are dropped as
+-- well.  To the service, each node of a path in the store is given the entry
+-- of the builds' containers' capability, whether or not the machine has the
+-- build accounts' groups yet, since an install makes them; back, that entry is
+-- taken off every node.
 handoverFor :: HandoverDirection -> Sid -> Handover
-handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoDropped = [], hoCapability = CapabilityGiven}
-handoverFor (FromService groups) user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user, hoDropped = groups, hoCapability = CapabilityTakenOff}
+handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoEnded = EndedBuilds [] [] Nothing, hoCapability = CapabilityGiven}
+handoverFor (FromService ended) user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user, hoEnded = ended, hoCapability = CapabilityTakenOff}
 
 -- | Why a handover is refused to the account that runs it, or 'Nothing'
 -- for one it is made for: SYSTEM, Administrators and the service are
@@ -2152,7 +2195,7 @@ handoverEntries handover place = fmap (withCapability . nubOrd . map replaced . 
       AllowEntry flags rights sid -> Just (AllowEntry (flags .&. complement inheritedAce) rights sid)
       _ -> Nothing
     dropped entry = case entry of
-      AllowEntry _ _ sid -> sid `elem` map droppedSid (hoDropped handover) || (hoCapability handover == CapabilityTakenOff && sid == storeCapability)
+      AllowEntry _ _ sid -> sid `elem` map droppedSid (endedGroups (hoEnded handover)) || (hoCapability handover == CapabilityTakenOff && sid == storeCapability)
       _ -> False
     replaced entry = case entry of
       AllowEntry flags rights sid
@@ -2186,21 +2229,38 @@ grantsCapability entry = case entry of
 -- accounts are handed over, or 'Nothing' when it names neither as its owner
 -- or in its DACL, no entry of it may name a group that is dropped, and the
 -- entry of the builds' containers' capability is neither given to it nor
--- taken off it, so there is nothing to change.  It is the DACL of the node with the first account in place of
--- the second and without the entries of the groups that are dropped, and
--- its owner only where that is the first account ('hoOwner').  A reason, to
--- follow the node's path, where the node cannot be carried over: it has no
--- DACL, or an entry that 'handoverEntries' does not carry, which is the
--- group's where the entry may name a group that is dropped, since the group
--- is deleted and the entry is not carried to name nothing.
+-- taken off it, so there is nothing to change.  It is the DACL of the node
+-- with the first account in place of the second and without the entries of
+-- the groups that are dropped, and its owner only where that is the first
+-- account ('hoOwner').  A reason, to follow the node's path, where the node
+-- cannot be carried over: it has no DACL, or an entry that 'handoverEntries'
+-- does not carry, which is the group's where the entry may name a group that
+-- is dropped, since the group is deleted and the entry is not carried to
+-- name nothing.
+--
+-- A node that a build left is never refused and is judged by none of that,
+-- since nothing of its list is read: it is to have the owner 'hoOwner' and
+-- one entry, full control for 'hoTo', passed down from a directory whose
+-- kind its place says and on the node alone otherwise, and there is nothing
+-- to change where it has them.  It is a node an account of 'endedAccounts'
+-- owns, or one at 'LeftByBuild' or 'LeftSharedFile'.  A file at
+-- 'LeftSharedFile' may share its data with a path in use, so it is to have
+-- instead the entries a registered path of the store of 'hoTo' has where the
+-- store has no build accounts, whoever owns it.
 handoverResult :: Handover -> NodePlace -> DirSecurity -> Either String (Maybe DirSecurity)
-handoverResult handover place (DirSecurity owner dacl)
+handoverResult handover place security@(DirSecurity owner dacl)
+  | Just inheritance <- leftInheritance handover place owner =
+      let grants = case place of
+            LeftSharedFile -> validPathGrants (StoreAccounts (hoTo handover) []) ValidLeaf
+            _ -> [Grant inheritance fileAllAccess (hoTo handover)]
+          left = DirSecurity (Just (hoOwner handover)) (Just (map grantEntry grants))
+       in Right (if security == left then Nothing else Just left)
   | not (ownsNode || namesAccount || capabilityChanges) = Right Nothing
   | otherwise = case dacl of
       Nothing -> Left noDaclNode
       Just entries -> case handoverEntries handover place entries of
         Just carried -> Right (Just (DirSecurity newOwner (Just carried)))
-        Nothing -> Left (maybe uncarriableNode (groupEntryNode (hoDropped handover)) (listToMaybe (groupEntriesOf handover entries)))
+        Nothing -> Left (maybe uncarriableNode (groupEntryNode (endedGroups (hoEnded handover))) (listToMaybe (groupEntriesOf handover entries)))
   where
     ownsNode = owner == Just (hoFrom handover)
     namesAccount = maybe False (any names) dacl
@@ -2214,9 +2274,33 @@ handoverResult handover place (DirSecurity owner dacl)
       | ownsNode = Just (hoOwner handover)
       | otherwise = owner
 
+-- | How the entry of a node a build left is passed on, given its place and
+-- owner, or 'Nothing' for a node no build left: one below the directory of
+-- build directories, or one that an account that is deleted owns, which
+-- passes nothing on outside the paths of the store, where its kind is not
+-- known.
+leftInheritance :: Handover -> NodePlace -> Maybe Sid -> Maybe Inheritance
+leftInheritance handover place owner = case place of
+  LeftByBuild node -> Just (validInheritance node)
+  LeftSharedFile -> Just ItselfAlone
+  InStorePath node | accountOwns -> Just (validInheritance node)
+  OutsideStorePaths | accountOwns -> Just ItselfAlone
+  _ -> Nothing
+  where
+    accountOwns = any (`elem` endedAccounts (hoEnded handover)) owner
+
+-- | The security descriptor, in SDDL, written for the result given of a node
+-- at the place given, whose owner and DACL were the first: 'resultSddl', and
+-- for a node a build left no mandatory label, since with one, a process of
+-- Low integrity that runs as the user could still write there.
+writtenSddl :: Handover -> NodePlace -> DirSecurity -> DirSecurity -> Either String Text
+writtenSddl handover place security result = (<> label) <$> resultSddl security result
+  where
+    label = maybe "" (const noLabel) (leftInheritance handover place (dsOwner security))
+
 -- | Whether an entry may name a group the handover drops.
 namesDropped :: Handover -> AclEntry -> Bool
-namesDropped handover entry = any ((`entryMayName` entry) . droppedSid) (hoDropped handover)
+namesDropped handover entry = any ((`entryMayName` entry) . droppedSid) (endedGroups (hoEnded handover))
 
 -- | The entries that are no plain allow entry and may name a group the
 -- handover drops, which no handover carries, in their order.
@@ -2230,10 +2314,10 @@ groupEntriesOf handover = filter (\entry -> namesDropped handover entry && not (
 -- | The security descriptor, in SDDL, a node at the place given is to have
 -- once the accounts are handed over ('handoverResult'), or 'Nothing' when
 -- there is nothing to change: its DACL, protected, and its owner only where
--- that changes.  A reason, to follow the node's path, where the node cannot
--- be carried over.
+-- that changes, and for a node a build left no mandatory label.  A reason, to
+-- follow the node's path, where the node cannot be carried over.
 handoverSddl :: Handover -> NodePlace -> DirSecurity -> Either String (Maybe Text)
-handoverSddl handover place security = handoverResult handover place security >>= traverse (resultSddl security)
+handoverSddl handover place security = handoverResult handover place security >>= traverse (writtenSddl handover place security)
 
 -- | What a handover leaves on the store's root: what 'handoverResult' says
 -- of any node and, where no entry of the root lets Users list it, the entry
@@ -2773,10 +2857,10 @@ linkedInside directories = all (`Set.member` directories)
 -- more than one name must have every name under the root, and the volume
 -- must be NTFS, whose file IDs a directory's entries are opened by.  A
 -- handover back that drops groups also refuses a node with an entry that is
--- no plain allow entry and may name one of them.  Either direction is
--- refused to an account no handover is made for ('handoverUserRefusal').  A
--- failure to read a node is thrown, naming it.  On POSIX nothing is handed
--- over, so nothing is refused.
+-- no plain allow entry and may name one of them, but for a node that a build
+-- left ('handoverResult').  Either direction is refused to an account no
+-- handover is made for ('handoverUserRefusal').  A failure to read a node is
+-- thrown, naming it.  On POSIX nothing is handed over, so nothing is refused.
 checkHandover :: HandoverDirection -> FilePath -> IO (Either String HandoverPlan)
 
 -- | 'checkHandover' of a handover to the service that also gives back the
@@ -3831,7 +3915,7 @@ visit env path node = do
     LeafNode -> do
       forM_ (linkedStoreRefusal env path) throwError
       linked <- linkedNames env path node info
-      own <- handoverNode env path (placeOf ValidLeaf) node
+      own <- handoverNode env path (leafPlace info) node
       pure (linked <> nodesWalk own)
     DirectoryNode -> do
       vetStoreOwner env path node
@@ -3847,8 +3931,12 @@ visit env path node = do
   where
     ownedByVolume child = path == hlRoot (envLayout env) && volumeOwnEntry (envRoot env) (childName child)
     placeOf kind
+      | any (\name -> inBuildsDirectory (envState env) name path) (endedBuildsDirectory (hoEnded (envHandover env))) = LeftByBuild kind
       | inStorePath (envLayout env) path = InStorePath kind
       | otherwise = OutsideStorePaths
+    leafPlace info = case placeOf ValidLeaf of
+      LeftByBuild _ | hasOtherNames info -> LeftSharedFile
+      place -> place
 
 -- | Refuse a directory that a hand back of the store drops groups from, as
 -- 'handoverNode' would refuse it, before the entries it holds are visited.
@@ -3861,7 +3949,7 @@ visit env path node = do
 -- which its message says how to remove.  A hand over that drops no group
 -- refuses a node only once what it holds is handed over.
 refuseGroupEntries :: Env -> FilePath -> NodePlace -> Node -> ExceptT String IO ()
-refuseGroupEntries env path place node = unless (null (hoDropped (envHandover env))) $ do
+refuseGroupEntries env path place node = unless (null (endedGroups (hoEnded (envHandover env)))) $ do
   security <- nodeDescriptor path node
   either (refuseNode path) (const (pure ())) (handoverResult (envHandover env) place security)
 
@@ -3883,7 +3971,7 @@ refuseNode path reason = throwError (path <> " " <> reason)
 -- The root, where it is the store's directory, is refused by 'walkStore'.
 linkedStoreRefusal :: Env -> FilePath -> Maybe String
 linkedStoreRefusal env path
-  | not (null (hoDropped (envHandover env))) && sameDirectory path (hlStore (envLayout env)) = Just (path <> " is a link, or not a directory, so the entries of the groups the uninstall deletes cannot be taken off the store through it; name the directory the link leads to, which is the store's own")
+  | not (null (endedGroups (hoEnded (envHandover env)))) && sameDirectory path (hlStore (envLayout env)) = Just (path <> " is a link, or not a directory, so the entries of the groups the uninstall deletes cannot be taken off the store through it; name the directory the link leads to, which is the store's own")
   | otherwise = Nothing
 
 -- | A walk that rewrote the number of nodes given.
@@ -3903,13 +3991,17 @@ directoryWalk identifier = mempty {wkDirectories = Set.singleton identifier}
 linkedWalk :: FilePath -> [Word64] -> Walk
 linkedWalk path parents = mempty {wkLinked = [(path, parents)]}
 
+-- | Whether a node is a file with more than one name.
+hasOtherNames :: NodeInfo -> Bool
+hasOtherNames info = niNames info > 1
+
 -- | Where the other names of a file with more than one are.  A preview
 -- notes them, to compare with the directories it finds in all; the pass
 -- that writes holds to the directories the preview found, and refuses a
 -- file with a name anywhere else, naming it.
 linkedNames :: Env -> FilePath -> Node -> NodeInfo -> ExceptT String IO Walk
 linkedNames env path node info
-  | niNames info <= 1 = pure mempty
+  | not (hasOtherNames info) = pure mempty
   | otherwise = do
       parents <- liftIO (nodeLinkParents path node)
       -- Windows may list fewer names than a file has, none at all where
@@ -3979,12 +4071,11 @@ entryGone :: [ErrCode]
 entryGone = [errorFileNotFound, errorInvalidParameter]
 
 -- | Hand over the one node at the path, at the place given and open as
--- given: 1 where it names the first account, or is given or loses the entry
--- of the builds' containers' capability, and was, or on a preview would be,
--- rewritten, 0 where it did not.  A node that cannot be carried over ('handoverResult')
--- is refused, naming it, and so is one the service would refuse as the
--- handover leaves it, where the preview is of a handover to the service
--- and the node is one of the directories the service checks.
+-- given: 1 where 'nodeResult' says it is to change, and was, or on a preview
+-- would be, rewritten, 0 where it did not.  A node that cannot be carried
+-- over ('handoverResult') is refused, naming it, and so is one the service
+-- would refuse as the handover leaves it, where the preview is of a handover
+-- to the service and the node is one of the directories the service checks.
 handoverNode :: Env -> FilePath -> NodePlace -> Node -> ExceptT String IO Int
 handoverNode env path place node = do
   security <- nodeDescriptor path node
@@ -3993,7 +4084,7 @@ handoverNode env path place node = do
     forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal access path)
   case (envPass env, changed) of
     (Apply _, Just result) -> do
-      sddl <- either (refuseNode path) pure (resultSddl security result)
+      sddl <- either (refuseNode path) pure (writtenSddl (envHandover env) place security result)
       liftIO (withSddlDescriptor sddl (setNodeSecurity path node))
     _ -> pure ()
   pure (maybe 0 (const 1) changed)
