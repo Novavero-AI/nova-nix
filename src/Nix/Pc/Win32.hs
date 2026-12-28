@@ -24,6 +24,7 @@ module Nix.Pc.Win32
     Hive (..),
     keyThereIn,
     readValueIn,
+    peekValueIn,
     writeValueIn,
 
     -- * The user's session
@@ -140,8 +141,17 @@ readValue = readValueIn UserHive
 
 -- | 'readValue' of a key below any root.
 readValueIn :: Hive -> String -> String -> IO (Maybe RegistryValue)
-readValueIn hive path name =
-  fmap join . withKeyIn hive (kEY_QUERY_VALUE .|. kEY_SET_VALUE) path $ \key ->
+readValueIn = valueWith (kEY_QUERY_VALUE .|. kEY_SET_VALUE)
+
+-- | 'readValueIn' of a key that the user may not write, such as most of the
+-- machine's.
+peekValueIn :: Hive -> String -> String -> IO (Maybe RegistryValue)
+peekValueIn = valueWith kEY_QUERY_VALUE
+
+-- | The value of a name in a key opened with these rights.
+valueWith :: REGSAM -> Hive -> String -> String -> IO (Maybe RegistryValue)
+valueWith rights hive path name =
+  fmap join . withKeyIn hive rights path $ \key ->
     withCWString name $ \cName -> alloca $ \typeOut -> alloca $ \sizeOut ->
       -- A value may grow after its size was asked for, and is then asked for
       -- again.

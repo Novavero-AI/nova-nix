@@ -82,7 +82,8 @@ data Place
   = NoFolder
   | -- | A folder with nothing in it.
     EmptyFolder
-  | -- | A folder that holds the program, or the script that installed it.
+  | -- | A folder that holds the program, or the script that installed it, or
+    -- what a first install that was cut short leaves.
     HoldsInstall
   | -- | Anything else: a file, a link, or a folder of something else.
     HoldsSomethingElse

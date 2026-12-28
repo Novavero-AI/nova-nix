@@ -5311,7 +5311,7 @@ cliOperands name flagName = case name of
   Ref.PcRemoveCommand -> []
   Ref.SelfUpgradeCommand -> []
   Ref.SelfUninstallCommand -> []
-  Ref.SelfInstallCommand -> ["--store-only" | flagName /= Ref.StoreOnlyFlag]
+  Ref.SelfInstallCommand -> []
   where
     expression = concat [["--expr", "1"] | flagName /= Ref.ExprFlag]
 
