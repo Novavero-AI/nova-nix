@@ -1592,7 +1592,7 @@
       ]
     },
     {
-      "description": "Removes an install for one user, made by `self install` or by the installer: the folder `%LOCALAPPDATA%\\Programs\\nova-nix`, its two entries in the user's `Path`, and its entry in Installed apps. It says what it would remove and asks first. Without a terminal to ask in, it is refused unless `--yes` is given.\n\nThe store in `C:\\nix\\store`, your profiles and what nova-nix has fetched and downloaded stay. `--remove-store` removes them too, and `C:\\nix` where nothing else is in it. It names what it leaves: a profile that is no link into the store, and a folder that holds more, cannot be opened or is not on a drive. It is refused where a file of the store belongs to another account, or another account may change one.\n\nWhere `nova-nix pc` holds settings of yours, they are given back first, as `nova-nix pc remove` does. What you changed by hand since stays, and is named before you are asked; `nova-nix pc remove --force`, run first, gives back what was there before. Where a setting cannot be given back for another reason, or the window runs as administrator, the command is refused and nothing changes. A setting that fails to be given back during the run stops it with nova-nix still installed. With `--remove-store` the record of `nova-nix pc` in your Local AppData folder goes too, unless it holds a setting or a file of yours; one that cannot be removed is named. An install for every user, and an install on Linux or macOS, are removed by the installer's script, so both are refused. A folder that does not hold an install is never removed. A link is removed as itself, and an install folder that is a link is left.\n\nWhere a step fails, it says what was done and what was not, and running the command again does what is left. The program that runs is deleted a moment after the command ends.",
+      "description": "Removes an install for one user, made by `self install` or by the installer: the folder `%LOCALAPPDATA%\\Programs\\nova-nix`, its two entries in the user's `Path`, and its entry in Installed apps. With `--daemon` it removes the install for every user instead. It says what it would remove and asks first. Without a terminal to ask in, it is refused unless `--yes` is given.\n\nThe store in `C:\\nix\\store`, your profiles and what nova-nix has fetched and downloaded stay. `--remove-store` removes them too, and `C:\\nix` where nothing else is in it. It names what it leaves: a profile that is no link into the store, and a folder that holds more, cannot be opened or is not on a drive. It is refused where a file of the store belongs to another account, or another account may change one.\n\nWhere `nova-nix pc` holds settings of yours, they are given back first, as `nova-nix pc remove` does. What you changed by hand since stays, and is named before you are asked; `nova-nix pc remove --force`, run first, gives back what was there before. Where a setting cannot be given back for another reason, or the window runs as administrator, the command is refused and nothing changes. A setting that fails to be given back during the run stops it with nova-nix still installed. With `--remove-store` the record of `nova-nix pc` in your Local AppData folder goes too, unless it holds a setting or a file of yours; one that cannot be removed is named. An install on Linux or macOS is removed by the installer's script, so it is refused. A folder that does not hold an install is never removed. A link is removed as itself, and an install folder that is a link is left.\n\nWith `--daemon`, from a terminal started as an administrator, `--dry-run` too, it removes the install for every user: the service `nova-nix`, which ends the builds it runs, its build accounts, the folder `%ProgramFiles%\\nova-nix`, its two entries in the machine's `Path`, and its entry in Installed apps. The store is handed back to you, and `%ProgramData%\\nix\\nix.conf` stays. `--remove-store` removes the store and what nova-nix keeps for you, not for other users; whose the store is, is judged after it is handed back. A service that runs another program, or serves another store, is refused. Where `nova-nix pc` holds settings of yours and the window runs as administrator, run `nova-nix pc remove` first. Of an install for one user beside it, the program stays, and its store goes with `--remove-store`.\n\nWhere a step fails, it says what was done and what was not, and running the command again does what is left. The program that runs is deleted a moment after the command ends.",
       "examples": [
         {
           "arguments": [
@@ -1623,12 +1623,22 @@
           "command": "nova-nix self uninstall --remove-store --yes",
           "description": "Remove the store and your profiles as well, without being asked.",
           "output": []
+        },
+        {
+          "arguments": [
+            "self",
+            "uninstall",
+            "--daemon"
+          ],
+          "command": "nova-nix self uninstall --daemon",
+          "description": "Remove the install for every user, from an elevated terminal.",
+          "output": []
         }
       ],
       "name": "nova-nix self uninstall",
       "synopsis": [
         {
-          "summary": "Remove the install of nova-nix for one user of a Windows machine",
+          "summary": "Remove an install of nova-nix from a Windows machine",
           "usage": "nova-nix self uninstall"
         }
       ]
@@ -2900,6 +2910,17 @@
       "name": "--store-only",
       "spellings": [
         "--store-only"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix self uninstall"
+      ],
+      "description": "Act on the install for every user of the machine",
+      "name": "--daemon",
+      "spellings": [
+        "--daemon"
       ]
     },
     {

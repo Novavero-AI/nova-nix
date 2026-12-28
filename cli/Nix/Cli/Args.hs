@@ -55,7 +55,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Cli.Self.Plan (Confirmation (..))
 import Nix.Cli.Self.Windows.InstallPlan (Scope (..))
-import Nix.Cli.Self.Windows.Plan (StoreFate (..))
+import Nix.Cli.Self.Windows.Plan (Audience (..), StoreFate (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))
@@ -279,9 +279,10 @@ data Command
     -- the program is part of, or set up the store alone, asking first unless
     -- @--yes@ is given.
     CmdSelfInstall !Scope !Confirmation !Changes
-  | -- | @self uninstall [--remove-store] [--yes] [--dry-run]@: remove the
-    -- install for one user, asking first unless @--yes@ is given.
-    CmdSelfUninstall !StoreFate !Confirmation !Changes
+  | -- | @self uninstall [--daemon] [--remove-store] [--yes] [--dry-run]@:
+    -- remove the install for one user, or with @--daemon@ for every user,
+    -- asking first unless @--yes@ is given.
+    CmdSelfUninstall !Audience !StoreFate !Confirmation !Changes
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -1163,7 +1164,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goSelf opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelf opts ("upgrade" : rest) = goSelfUpgrade opts Nothing MakeChanges rest
     goSelf opts ("install" : rest) = goSelfInstall opts WholeInstall AskFirst MakeChanges rest
-    goSelf opts ("uninstall" : rest) = goSelfUninstall opts KeepStore AskFirst MakeChanges rest
+    goSelf opts ("uninstall" : rest) = goSelfUninstall opts OneUser KeepStore AskFirst MakeChanges rest
     goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: install, upgrade, uninstall)")
     goSelfInstall opts scope confirmation changes [] = Right opts {optCommand = CmdSelfInstall scope confirmation changes}
     goSelfInstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -1171,12 +1172,13 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goSelfInstall opts scope _ changes ("--yes" : rest) = goSelfInstall opts scope AssumeYes changes rest
     goSelfInstall opts scope confirmation _ ("--dry-run" : rest) = goSelfInstall opts scope confirmation DryRun rest
     goSelfInstall _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
-    goSelfUninstall opts store confirmation changes [] = Right opts {optCommand = CmdSelfUninstall store confirmation changes}
-    goSelfUninstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goSelfUninstall opts _ confirmation changes ("--remove-store" : rest) = goSelfUninstall opts RemoveStore confirmation changes rest
-    goSelfUninstall opts store _ changes ("--yes" : rest) = goSelfUninstall opts store AssumeYes changes rest
-    goSelfUninstall opts store confirmation _ ("--dry-run" : rest) = goSelfUninstall opts store confirmation DryRun rest
-    goSelfUninstall _ _ _ _ (arg : _) = Left ("unknown self uninstall argument: " ++ arg)
+    goSelfUninstall opts audience store confirmation changes [] = Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
+    goSelfUninstall opts _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goSelfUninstall opts _ store confirmation changes ("--daemon" : rest) = goSelfUninstall opts EveryUser store confirmation changes rest
+    goSelfUninstall opts audience _ confirmation changes ("--remove-store" : rest) = goSelfUninstall opts audience RemoveStore confirmation changes rest
+    goSelfUninstall opts audience store _ changes ("--yes" : rest) = goSelfUninstall opts audience store AssumeYes changes rest
+    goSelfUninstall opts audience store confirmation _ ("--dry-run" : rest) = goSelfUninstall opts audience store confirmation DryRun rest
+    goSelfUninstall _ _ _ _ _ (arg : _) = Left ("unknown self uninstall argument: " ++ arg)
     -- The version is not read here, so that a wrong one is refused by the
     -- command with its own message.
     goSelfUpgrade opts named changes [] = Right opts {optCommand = CmdSelfUpgrade named changes}

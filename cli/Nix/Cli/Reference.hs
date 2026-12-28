@@ -892,17 +892,19 @@ command name = case name of
       }
   SelfUninstallCommand ->
     CommandEntry
-      { commandForms = Form "" "Remove the install of nova-nix for one user of a Windows machine" :| [],
+      { commandForms = Form "" "Remove an install of nova-nix from a Windows machine" :| [],
         commandDescription =
-          "Removes an install for one user, made by `self install` or by the installer: the folder `%LOCALAPPDATA%\\Programs\\nova-nix`, its two entries in the user's `Path`, and its entry in Installed apps. It says what it would remove and asks first. Without a terminal to ask in, it is refused unless `--yes` is given."
+          "Removes an install for one user, made by `self install` or by the installer: the folder `%LOCALAPPDATA%\\Programs\\nova-nix`, its two entries in the user's `Path`, and its entry in Installed apps. With `--daemon` it removes the install for every user instead. It says what it would remove and asks first. Without a terminal to ask in, it is refused unless `--yes` is given."
             :| [ "The store in `C:\\nix\\store`, your profiles and what nova-nix has fetched and downloaded stay. `--remove-store` removes them too, and `C:\\nix` where nothing else is in it. It names what it leaves: a profile that is no link into the store, and a folder that holds more, cannot be opened or is not on a drive. It is refused where a file of the store belongs to another account, or another account may change one.",
-                 "Where `nova-nix pc` holds settings of yours, they are given back first, as `nova-nix pc remove` does. What you changed by hand since stays, and is named before you are asked; `nova-nix pc remove --force`, run first, gives back what was there before. Where a setting cannot be given back for another reason, or the window runs as administrator, the command is refused and nothing changes. A setting that fails to be given back during the run stops it with nova-nix still installed. With `--remove-store` the record of `nova-nix pc` in your Local AppData folder goes too, unless it holds a setting or a file of yours; one that cannot be removed is named. An install for every user, and an install on Linux or macOS, are removed by the installer's script, so both are refused. A folder that does not hold an install is never removed. A link is removed as itself, and an install folder that is a link is left.",
+                 "Where `nova-nix pc` holds settings of yours, they are given back first, as `nova-nix pc remove` does. What you changed by hand since stays, and is named before you are asked; `nova-nix pc remove --force`, run first, gives back what was there before. Where a setting cannot be given back for another reason, or the window runs as administrator, the command is refused and nothing changes. A setting that fails to be given back during the run stops it with nova-nix still installed. With `--remove-store` the record of `nova-nix pc` in your Local AppData folder goes too, unless it holds a setting or a file of yours; one that cannot be removed is named. An install on Linux or macOS is removed by the installer's script, so it is refused. A folder that does not hold an install is never removed. A link is removed as itself, and an install folder that is a link is left.",
+                 "With `--daemon`, from a terminal started as an administrator, `--dry-run` too, it removes the install for every user: the service `nova-nix`, which ends the builds it runs, its build accounts, the folder `%ProgramFiles%\\nova-nix`, its two entries in the machine's `Path`, and its entry in Installed apps. The store is handed back to you, and `%ProgramData%\\nix\\nix.conf` stays. `--remove-store` removes the store and what nova-nix keeps for you, not for other users; whose the store is, is judged after it is handed back. A service that runs another program, or serves another store, is refused. Where `nova-nix pc` holds settings of yours and the window runs as administrator, run `nova-nix pc remove` first. Of an install for one user beside it, the program stays, and its store goes with `--remove-store`.",
                  "Where a step fails, it says what was done and what was not, and running the command again does what is left. The program that runs is deleted a moment after the command ends."
                ],
         commandExamples =
           Example "Remove nova-nix, and keep the store." ("self" :| ["uninstall"]) []
             :| [ Example "Say what would be removed, without removing anything." ("self" :| ["uninstall", "--dry-run"]) [],
-                 Example "Remove the store and your profiles as well, without being asked." ("self" :| ["uninstall", "--remove-store", "--yes"]) []
+                 Example "Remove the store and your profiles as well, without being asked." ("self" :| ["uninstall", "--remove-store", "--yes"]) [],
+                 Example "Remove the install for every user, from an elevated terminal." ("self" :| ["uninstall", "--daemon"]) []
                ]
       }
 
@@ -1058,6 +1060,7 @@ data FlagName
   | OlderThanFlag
   | DryRunFlag
   | StoreOnlyFlag
+  | DaemonFlag
   | RemoveStoreFlag
   | YesFlag
   | RecursiveFlag
@@ -1266,6 +1269,8 @@ flag name = case name of
     long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
   StoreOnlyFlag ->
     long "store-only" Nothing "Set up the store and install nothing" (CommandFlag (SelfInstallCommand :| []))
+  DaemonFlag ->
+    long "daemon" Nothing "Act on the install for every user of the machine" (CommandFlag (SelfUninstallCommand :| []))
   RemoveStoreFlag ->
     long "remove-store" Nothing "Remove the store, your profiles and what nova-nix has fetched and downloaded too" (CommandFlag (SelfUninstallCommand :| []))
   YesFlag ->
