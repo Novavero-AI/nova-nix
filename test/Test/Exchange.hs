@@ -220,13 +220,15 @@ testExchange = do
         quickly failureBringsTheServiceBack,
       runTestM "whatever else fails on the way back, a service left stopped is said to be" $
         quickly stoppedServiceIsSaid,
+      runTestM "a service that was disabled stays so" $
+        quickly disabledStaysDisabled,
       runTestM "an interrupt stops an upgrade with a service only before the moves are made" $
         quickly interruptAroundTheService,
       runTestM "an interrupt that leaves the service stopped is answered with that" $ do
-        (outcome, _, runs, _, _) <- onMachine (Just "old") (Exchange [] Map.empty Map.empty) $ \exchanged ->
+        (outcome, _, runs, _, _) <- onMachine usual (Just "old") (Exchange [] Map.empty Map.empty) $ \exchanged ->
           withInterrupt (\interrupt -> exchanged (\step -> if step == 0 then Nothing <$ interrupt else pure (Just Refused)))
         pure $
-          assertEqual "the outcome" (Right (Left (Whole, "the upgrade was interrupted. Nothing was changed. The service nova-nix is not as it was before, and may be disabled (refused). To set it up and start it, run: the commands"))) outcome
+          assertEqual "the outcome" (Right (Left (Whole, "the run was interrupted. Nothing was changed. The service nova-nix is not as it was before, and may be disabled (refused). To set it up and start it, run: the commands"))) outcome
             `andThen` assertEqual "what the service runs" Nothing runs,
       runTestM "a service that cannot be disabled is left alone, and nothing is said of it" $ do
         let untouched :: IO a
@@ -372,17 +374,17 @@ type After a = (a, Map FilePath Text, Maybe Text, Bool, Bool)
 -- by its number how it is stopped.  A stop of a service that is stopped never
 -- fails.  A step ends where an interrupt can come in, unless interrupts are held
 -- off whatever a thread waits for.
-onMachine :: Maybe Text -> Exchange -> (((Int -> IO (Maybe Stop)) -> IO (Either (InstallState, Text) ())) -> IO a) -> IO (After a)
-onMachine ran (Exchange moves before _) run = do
+onMachine :: Before -> Maybe Text -> Exchange -> (((Int -> IO (Maybe Stop)) -> IO (Either (InstallState, Text) ())) -> IO a) -> IO (After a)
+onMachine (Before startType state) ran (Exchange moves before _) run = do
   folder <- newIORef before
   runs <- newIORef ran
   setUpBy <- newIORef (Just "old")
   restarts <- newIORef False
-  disabled <- newIORef False
+  disabled <- newIORef (startType == StartDisabled)
   asked <- newIORef (0 :: Int)
   finished <- newIORef False
   let inPlace = Map.lookup ("root" </> program) <$> readIORef folder
-      exchanged stops = exchangeServed service Whole (made moves) (made (undone moves)) (writeIORef finished True)
+      exchanged stops = exchangeServed service state (made moves) (made (undone moves)) (writeIORef finished True)
         where
           stopped = readIORef asked >>= \count -> writeIORef asked (count + 1) *> stops count
           step :: IO () -> IO (Either Text b) -> IO (Either Text b)
@@ -412,7 +414,10 @@ onMachine ran (Exchange moves before _) run = do
               else pure (Left "not this release")
           service =
             Service
-              { disableIt = Right (Right <$> writeIORef disabled False) <$ writeIORef disabled True,
+              { disableIt = do
+                  was <- readIORef disabled
+                  writeIORef disabled True
+                  pure (Right (Right <$> writeIORef disabled was)),
                 stopIt = stop,
                 setItUp = step (pure ()) setUp,
                 startOld = start "old",
@@ -422,6 +427,33 @@ onMachine ran (Exchange moves before _) run = do
               }
   outcome <- run exchanged
   (outcome,,,,) <$> readIORef folder <*> readIORef runs <*> readIORef finished <*> readIORef disabled
+
+-- | How the machine is before an exchange: whether Windows may start the
+-- service, and whether the install is whole.
+data Before = Before !StartType !InstallState
+
+data StartType = StartsAlone | StartDisabled
+  deriving (Eq)
+
+usual :: Before
+usual = Before StartsAlone Whole
+
+-- | A disabled service stays disabled, whether it ran or not, and whether the
+-- new release can set it up or the old one has to go back.  In an install that
+-- was not whole it is left as set up.
+disabledStaysDisabled :: QC.Property
+disabledStaysDisabled =
+  QC.forAll genRan $ \ran ->
+    QC.forAll (genExchangeOn WindowsHost) $ \exchange@(Exchange moves before whole) -> QC.ioProperty $ do
+      -- The stop is counted first, then the moves, and the set-up after them.
+      let setUp = length moves + 1
+          exchanged state refused = do
+            (_, after, runs, _, disabled) <- onMachine (Before StartDisabled state) ran exchange $ \run -> run (\step -> pure (if step == refused then Just Refused else Nothing))
+            pure (after, runs, disabled)
+      new <- exchanged Whole (-1)
+      old <- exchanged Whole setUp
+      cutShort <- exchanged CutShort (-1)
+      pure $ (new, old, cutShort) QC.=== ((whole, "new" <$ ran, True), (before, ran, True), (whole, "new" <$ ran, False))
 
 -- | The release that a service runs, if it runs.
 genRan :: QC.Gen (Maybe Text)
@@ -440,9 +472,9 @@ failureBringsTheServiceBack =
           steps = length moves + (if isJust ran then 3 else 2)
        in QC.forAll (QC.choose (firstStep, steps)) $ \stopAt ->
             QC.forAll QC.arbitraryBoundedEnum $ \stop -> QC.ioProperty $ do
-              (outcome, after, runs, ended, disabled) <- onMachine ran exchange $ \exchanged -> try (exchanged (\step -> pure (if step == stopAt then Just stop else Nothing)))
+              (outcome, after, runs, ended, disabled) <- onMachine usual ran exchange $ \exchanged -> try (exchanged (\step -> pure (if step == stopAt then Just stop else Nothing)))
               let asBefore = (after, runs, ended, disabled) QC.=== (before, ran, False, False)
-                  nowIs = if isJust ran then "The service nova-nix runs again." else "The service nova-nix was stopped, and the upgrade did not start it."
+                  nowIs = if isJust ran then "The service nova-nix runs again." else "The service nova-nix was stopped, and was not started."
               pure $ case outcome of
                 Right (Right ()) -> (stopAt, after, runs, ended, disabled) QC.=== (steps, whole, "new" <$ ran, True, False)
                 Right (Left (state, why)) -> asBefore QC..&&. state QC.=== Whole QC..&&. QC.counterexample (T.unpack why) (nowIs `T.isInfixOf` why)
@@ -456,7 +488,7 @@ stoppedServiceIsSaid =
   QC.forAll genRan $ \ran ->
     QC.forAll (genExchangeOn WindowsHost) $ \exchange@(Exchange _ before whole) ->
       QC.forAll (QC.listOf (QC.choose (0, 40))) $ \places -> QC.ioProperty $ do
-        (outcome, after, runs, ended, disabled) <- onMachine ran exchange $ \exchanged -> exchanged (\step -> pure (if step `elem` places then Just Refused else Nothing))
+        (outcome, after, runs, ended, disabled) <- onMachine usual ran exchange $ \exchanged -> exchanged (\step -> pure (if step `elem` places then Just Refused else Nothing))
         pure . QC.counterexample (show (outcome, after, runs)) $ case outcome of
           Right () -> (after, runs, ended, disabled) QC.=== (whole, "new" <$ ran, True, False)
           Left (state, why) ->
@@ -477,7 +509,7 @@ interruptAroundTheService =
   QC.forAll genRan $ \ran ->
     QC.forAll (genExchangeOn WindowsHost) $ \exchange@(Exchange moves before whole) ->
       QC.forAll (QC.choose (0, length moves + (if isJust ran then 2 else 1))) $ \comesAt -> QC.ioProperty $ do
-        (outcome, after, runs, ended, disabled) <- onMachine ran exchange $ \exchanged -> withInterrupt (\interrupt -> exchanged (\step -> Nothing <$ when (step == comesAt) interrupt))
+        (outcome, after, runs, ended, disabled) <- onMachine usual ran exchange $ \exchanged -> withInterrupt (\interrupt -> exchanged (\step -> Nothing <$ when (step == comesAt) interrupt))
         pure $ case comesAt of
           0 -> (outcome, after, runs, ended, disabled) QC.=== (Left UserInterrupt, before, ran, False, False)
           _ -> (outcome, after, runs, ended, disabled) QC.=== (Left UserInterrupt, whole, "new" <$ ran, True, False)

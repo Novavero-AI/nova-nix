@@ -76,6 +76,7 @@ module Nix.Cli.Exchange
     servedStore,
     setUpArguments,
     serviceSays,
+    toStartIt,
     Service (..),
     serviceSteps,
     exchangeServed,
@@ -631,7 +632,7 @@ serviceSteps say root from to found =
       setItUp = step ("Setting up the service " <> serviceName <> ". This can take a while on a large store: do not close this window.") (runInstalled (root </> programEntry) arguments),
       startOld = startAs from,
       startNew = startAs to,
-      sayStopped = saying say (wasStopped <> " To start it, run: Start-Service " <> serviceName),
+      sayStopped = saying say (wasStopped <> " " <> toStartIt),
       byHand = "nova-nix " <> T.pack (unwords (map quoteArgument arguments)) <> "; Start-Service " <> serviceName
     }
   where
@@ -652,9 +653,10 @@ serviceSteps say root from to found =
 -- interrupt stops it only until the moves are made, and goes on once everything
 -- is as it was.
 --
--- A service that was stopped is never started.  Windows plans to start one again
--- that failed as it started, so a start that fails could leave a stopped service
--- running once the upgrade has ended.
+-- A service that was stopped is never started.  In a whole install a service
+-- has its start type back at the end, after any start.  Windows plans to
+-- start one again that failed as it started, so a start that fails could
+-- leave a stopped service running once the upgrade has ended.
 exchangeServed :: Service -> InstallState -> IO (Either RefusedMove ()) -> IO (Either RefusedMove ()) -> IO () -> IO (Either (InstallState, Text) ())
 exchangeServed service before there back finish =
   mask_ . whileDisabled $ \giveBack ->
@@ -664,11 +666,11 @@ exchangeServed service before there back finish =
       Left why -> stoppedWith giveBack ServiceRunning (why <> ". Nothing was changed.")
       Right ran ->
         try (allowInterrupt *> there) >>= \case
-          Left (failure :: SomeException) -> resume giveBack ran >>= either (answer ran "the upgrade was interrupted. Nothing was changed." . Left) (const (throwIO failure))
+          Left (failure :: SomeException) -> resume giveBack ran >>= either (answer ran "the run was interrupted. Nothing was changed." . Left) (const (throwIO failure))
           Right (Left refused)
             | null (refusedLeft refused) -> stoppedWith giveBack ran (refusedText servedAgain refused)
             | otherwise -> pure (Left (CutShort, refusedText servedAgain refused <> staysDisabled))
-          Right (Right ()) -> uninterruptibleMask_ (runExceptT (ExceptT (setItUp service) *> ExceptT (startIf ran (sayStopped service) (startNew service))) >>= either (goBack ran) (const (Right <$> finish)))
+          Right (Right ()) -> uninterruptibleMask_ (runExceptT (ExceptT (setItUp service) *> ExceptT (startIf ran (sayStopped service) (startNew service)) *> ExceptT (asFound giveBack)) >>= either (goBack giveBack ran) (const (Right <$> finish)))
   where
     whileDisabled rest = uninterruptibleMask_ (disableIt service) >>= either (\why -> pure (Left (before, why <> ". Nothing was changed."))) rest
     stoppedWith giveBack ran why = resume giveBack ran >>= answer ran why
@@ -676,9 +678,16 @@ exchangeServed service before there back finish =
     startIf ran otherwiseDo start = case ran of
       ServiceNotRunning -> Right () <$ otherwiseDo
       ServiceRunning -> start
+    -- A set-up has Windows start the service by itself from then on, so it
+    -- gets its start type back, and a disabled or manual one stays so.  That is
+    -- after any start, which Windows refuses a disabled one.  In an install
+    -- that was not whole, the run that was cut short may be what disabled it.
+    asFound giveBack = case before of
+      Whole -> giveBack
+      CutShort -> pure (Right ())
     resume giveBack ran = uninterruptibleMask_ (runExceptT (ExceptT giveBack *> ExceptT (startIf ran (pure ()) (startOld service))))
     staysDisabled = " The service " <> serviceName <> " is disabled until then."
-    goBack ran why = do
+    goBack giveBack ran why = do
       let failed = "the service does not work with the new release."
           -- What a release says of the service as its set-up fails is over once
           -- the other release is back, so it comes last and as what was said.
@@ -687,7 +696,7 @@ exchangeServed service before there back finish =
       stopped <- stopIt service
       back >>= \case
         Left refused -> pure (Left (CutShort, failed <> " The old one could not be put back: " <> stoppedAt refused <> " " <> servedAgain <> either (\problem -> " The service " <> serviceName <> " may not run (" <> problem <> ").") (const staysDisabled) (void disabled *> void stopped) <> saidThen))
-        Right () -> runExceptT (ExceptT (setItUp service) *> ExceptT (resume (pure (Right ())) ran)) >>= \outcome -> pure (Left (before, failed <> " The old one is back in its place." <> serviceNow ran outcome <> saidThen))
+        Right () -> runExceptT (ExceptT (setItUp service) *> ExceptT (resume (pure (Right ())) ran) *> ExceptT (asFound giveBack)) >>= \outcome -> pure (Left (before, failed <> " The old one is back in its place." <> serviceNow ran outcome <> saidThen))
     serviceNow ran = \case
       Right () -> case ran of
         ServiceNotRunning -> " " <> wasStopped
@@ -698,7 +707,12 @@ exchangeServed service before there back finish =
 -- after the upgrade, one that failed a moment before, that starts late after a
 -- boot or that a client asks for.
 wasStopped :: Text
-wasStopped = "The service " <> serviceName <> " was stopped, and the upgrade did not start it."
+wasStopped = "The service " <> serviceName <> " was stopped, and was not started."
+
+-- | How a service that is stopped is started.  Windows refuses to start a
+-- disabled one.
+toStartIt :: Text
+toStartIt = "To start it, run: Start-Service " <> serviceName <> ". A disabled one needs Set-Service " <> serviceName <> " -StartupType Automatic first."
 
 -- | Run a step, and answer a failure of the system as the step's own.
 tried :: IO (Either Text a) -> IO (Either Text a)
