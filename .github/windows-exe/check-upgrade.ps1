@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Fails unless nova-nix upgrade puts a published release in the place of an
+  Fails unless nova-nix self upgrade puts a published release in the place of an
   install that the installer made, whole or not at all.
 
 .DESCRIPTION
@@ -81,11 +81,11 @@ function Get-Listing([string]$Folder, [string[]]$Except) {
 
 # Run an upgrade and hold it to its exit code and to texts it has to print.
 function Assert-Upgrade([int]$ExitCode, [string[]]$Arguments, [string[]]$Says) {
-  $output = @(& $program upgrade @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
-  Write-Host "> nova-nix upgrade $Arguments`n$output`n"
-  if ($LASTEXITCODE -ne $ExitCode) { throw "nova-nix upgrade $Arguments exited $LASTEXITCODE, not $ExitCode" }
+  $output = @(& $program self upgrade @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  Write-Host "> nova-nix self upgrade $Arguments`n$output`n"
+  if ($LASTEXITCODE -ne $ExitCode) { throw "nova-nix self upgrade $Arguments exited $LASTEXITCODE, not $ExitCode" }
   foreach ($text in $Says) {
-    if (-not $output.Contains($text)) { throw "nova-nix upgrade $Arguments does not say '$text'" }
+    if (-not $output.Contains($text)) { throw "nova-nix self upgrade $Arguments does not say '$text'" }
   }
 }
 
@@ -272,12 +272,12 @@ try {
 }
 
 if ($EveryUser) {
-  # Over what the upgrade left, which has no upgrade command of its own.
+  # Over what the upgrade left, which has no self upgrade command.
   Install-Release
   Assert-Service $version
   # An upgrade that waits for a file is ended as a machine that goes off ends it.
   $held = [IO.File]::Open((Join-Path $root 'share\nova-nix\nix\fetchurl.nix'), 'Open', 'Read', 'Read')
-  $cut = Start-Process -FilePath $program -ArgumentList 'upgrade', $To -NoNewWindow -PassThru
+  $cut = Start-Process -FilePath $program -ArgumentList 'self', 'upgrade', $To -NoNewWindow -PassThru
   try {
     (Get-Service -Name nova-nix).WaitForStatus('Stopped', [timespan]::FromMinutes(5))
   } finally {

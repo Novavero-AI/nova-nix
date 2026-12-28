@@ -761,7 +761,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdDaemonGrantDevices -> grantDevicesCommand
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
-    CmdUpgrade named changes -> upgradeCommand config named changes
+    CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -913,8 +913,8 @@ pcCommand config opts chosenStore openings dataDir asked =
 
 -- | Put another release in the place of the install this nova-nix runs from
 -- ("Nix.Cli.Exchange"): the one that is named, or the newest.
-upgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
-upgradeCommand config named changes = do
+selfUpgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
+selfUpgradeCommand config named changes = do
   install <- runningInstall
   root <- orStop (upgradable currentHost install)
   mayUpgrade install root >>= orStop
@@ -939,7 +939,7 @@ upgradeCommand config named changes = do
           say ["Downloading " <> releaseName release <> "."]
           let finish = do
                 notRecorded <- recordRelease install root release
-                say (upgradedLines version release)
+                say (upgradedLines install version release)
                 reportWarnings notRecorded
               steps =
                 Steps

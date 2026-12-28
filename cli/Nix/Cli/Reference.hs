@@ -126,7 +126,7 @@ data CommandName
   | PcRollbackCommand
   | PcHistoryCommand
   | PcRemoveCommand
-  | UpgradeCommand
+  | SelfUpgradeCommand
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | What the reference says about a command, or about the global form.
@@ -225,7 +225,7 @@ commandWords name = case name of
   PcRollbackCommand -> ["pc", "rollback"]
   PcHistoryCommand -> ["pc", "history"]
   PcRemoveCommand -> ["pc", "remove"]
-  UpgradeCommand -> ["upgrade"]
+  SelfUpgradeCommand -> ["self", "upgrade"]
 
 -- | A command as it is invoked, @nova-nix store gc@.
 commandInvocation :: CommandName -> Text
@@ -847,7 +847,7 @@ command name = case name of
                  Example "Give back what was changed by hand since, too." ("pc" :| ["remove", "--force"]) []
                ]
       }
-  UpgradeCommand ->
+  SelfUpgradeCommand ->
     CommandEntry
       { commandForms =
           Form "" "Put the newest release of nova-nix in the place of the one that runs"
@@ -861,9 +861,9 @@ command name = case name of
                  "With `--dry-run` it finds the release, says what it would change, and downloads no archive."
                ],
         commandExamples =
-          Example "Upgrade to the newest release." ("upgrade" :| []) []
-            :| [ Example "Say what that would change, without changing anything." ("upgrade" :| ["--dry-run"]) [],
-                 Example "Go to a release by its version." ("upgrade" :| ["0.22.0.0"]) []
+          Example "Upgrade to the newest release." ("self" :| ["upgrade"]) []
+            :| [ Example "Say what that would change, without changing anything." ("self" :| ["upgrade", "--dry-run"]) [],
+                 Example "Go to a release by its version." ("self" :| ["upgrade", "0.22.0.0"]) []
                ]
       }
 
@@ -1221,7 +1221,7 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, UpgradeCommand]))
+    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfUpgradeCommand]))
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->

@@ -1,7 +1,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TupleSections #-}
 
--- | @nova-nix upgrade@ ("Nix.Cli.Exchange"): the releases it goes to, the
+-- | @nova-nix self upgrade@ ("Nix.Cli.Exchange"): the releases it goes to, the
 -- installs it works on, and the exchange of a release for another, on a model
 -- of a folder, with and without a service that runs from it, and on folders of
 -- its own.
@@ -83,14 +83,23 @@ testExchange = do
   sequence
     [ runTest "the command takes a version and --dry-run, in any order" $
         allFailures
-          [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs ("upgrade" : args))
+          [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs ("self" : "upgrade" : args))
           | (args, expected) <-
-              [ ([], Right (Cli.CmdUpgrade Nothing MakeChanges)),
-                (["--dry-run"], Right (Cli.CmdUpgrade Nothing DryRun)),
-                (["0.21.0.0", "--dry-run"], Right (Cli.CmdUpgrade (Just "0.21.0.0") DryRun)),
-                (["--dry-run", "0.21.0.0"], Right (Cli.CmdUpgrade (Just "0.21.0.0") DryRun)),
-                (["0.21.0.0", "0.22.0.0"], Left "upgrade: unexpected argument '0.22.0.0'"),
-                (["--force"], Left "unknown upgrade flag: --force")
+              [ ([], Right (Cli.CmdSelfUpgrade Nothing MakeChanges)),
+                (["--dry-run"], Right (Cli.CmdSelfUpgrade Nothing DryRun)),
+                (["0.21.0.0", "--dry-run"], Right (Cli.CmdSelfUpgrade (Just "0.21.0.0") DryRun)),
+                (["--dry-run", "0.21.0.0"], Right (Cli.CmdSelfUpgrade (Just "0.21.0.0") DryRun)),
+                (["0.21.0.0", "0.22.0.0"], Left "self upgrade: unexpected argument '0.22.0.0'"),
+                (["--force"], Left "unknown self upgrade flag: --force")
+              ]
+          ],
+      runTest "self takes upgrade, which is no command by itself" $
+        allFailures
+          [ assertEqual (T.pack (unwords args)) (Left expected) (Cli.optCommand <$> Cli.parseArgs args)
+          | (args, expected) <-
+              [ (["self"], "self: expected a subcommand (upgrade)"),
+                (["self", "update"], "unknown self subcommand: update (expected: upgrade)"),
+                (["upgrade"], "unknown argument: upgrade (run nova-nix --help for usage)")
               ]
           ],
       runTest "only a named release is ever an older one" $
@@ -112,9 +121,10 @@ testExchange = do
           ],
       runTest "a finished upgrade says how to go back, by the upgrade where the release has it" $
         allFailures
-          [ assertEqual "to a release with the command" ["nova-nix 0.24.0.0 is installed in the place of 0.23.0.0.", "To go back, run: nova-nix upgrade 0.23.0.0"] (upgradedLines running newer),
-            assertEqual "to one without" ["nova-nix 0.22.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.22.0.0 has no upgrade command. To come back, run the installer: https://github.com/Novavero-AI/install-nova-nix"] (upgradedLines running older),
-            assertEqual "to the same one" ["nova-nix 0.23.0.0 is installed again, whole."] (upgradedLines running running)
+          [ assertEqual "to a release with the command" ["nova-nix 0.26.0.0 is installed in the place of 0.23.0.0.", "To go back, run: nova-nix self upgrade 0.23.0.0"] (upgradedLines own running (makeVersion [0, 26, 0, 0])),
+            assertEqual "to one without" ["nova-nix 0.25.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.25.0.0 has no self upgrade command. To come back, run the installer: https://github.com/Novavero-AI/install-nova-nix"] (upgradedLines own running (makeVersion [0, 25, 0, 0])),
+            assertEqual "to one without, for every user" ["nova-nix 0.25.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.25.0.0 has no self upgrade command. To come back, run the installer with -Daemon: https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md"] (upgradedLines (SharedInstall "shared") running (makeVersion [0, 25, 0, 0])),
+            assertEqual "to the same one" ["nova-nix 0.23.0.0 is installed again, whole."] (upgradedLines own running running)
           ],
       runTestM "the list of installed apps shows a release where it has this install, and nowhere else" $ do
         folder <- Dir.getTemporaryDirectory >>= Dir.canonicalizePath
@@ -239,11 +249,13 @@ testExchange = do
             `andThen` assertEqual "the folder" (Map.fromList [("previous/a", "old"), ("root/b", "old")]) after
     ]
   where
-    -- The first release with the command, the one before it and the next.
+    -- The release that runs, the one before it and the next.
     running, older, newer :: Version
     running = makeVersion [0, 23, 0, 0]
     older = makeVersion [0, 22, 0, 0]
     newer = makeVersion [0, 24, 0, 0]
+    own :: Install
+    own = OwnInstall "own"
 
 -- | The name of the program on this system, and where a release has it.
 programName, program :: FilePath

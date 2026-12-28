@@ -4,7 +4,7 @@
 {-# LANGUAGE TupleSections #-}
 
 -- | One release put in the place of another, in the install that nova-nix runs
--- from, as @nova-nix upgrade@ does with a release ("Nix.Cli.Release").
+-- from, as @nova-nix self upgrade@ does with a release ("Nix.Cli.Release").
 --
 -- A release is downloaded, checked against the hash it lists for its archive,
 -- unpacked inside the install's folder and started once, all before anything
@@ -163,22 +163,29 @@ nothingToDo Whole running wanted = case wanted of
     | running == named -> Just (releaseName running <> " is installed already.")
   _ -> Nothing
 
--- | The newest release that has no @upgrade@ command, so that nobody is told
--- to go back with a command that is not there.
-lastWithoutUpgrade :: Version
-lastWithoutUpgrade = makeVersion [0, 22, 0, 0]
+-- | The newest release that has no @self upgrade@ command, so that nobody is
+-- told to go back with a command that is not there.
+lastWithoutSelfUpgrade :: Version
+lastWithoutSelfUpgrade = makeVersion [0, 25, 0, 0]
 
 -- | What a finished upgrade from one release to another says.  The two are
 -- the same where an install that was not whole is so again.
-upgradedLines :: Version -> Version -> [Text]
-upgradedLines from to
+upgradedLines :: Install -> Version -> Version -> [Text]
+upgradedLines install from to
   | from == to = [releaseName to <> " is installed again, whole."]
   | otherwise =
       [ releaseName to <> " is installed in the place of " <> T.pack (showVersion from) <> ".",
-        if to > lastWithoutUpgrade
-          then "To go back, run: nova-nix upgrade " <> T.pack (showVersion from)
-          else releaseName to <> " has no upgrade command. To come back, run the installer: " <> installerUrl
+        if to > lastWithoutSelfUpgrade
+          then "To go back, run: nova-nix self upgrade " <> T.pack (showVersion from)
+          else releaseName to <> " has no self upgrade command. To come back, run the installer" <> installerOf
       ]
+  where
+    -- The installer refuses to put an install for one user beside one for
+    -- every user, so it is told which this is.
+    installerOf = case install of
+      SharedInstall _ -> " with -Daemon: " <> multiUserUrl
+      OwnInstall _ -> ": " <> installerUrl
+      OtherInstall _ -> ": " <> installerUrl
 
 -- | Where the installer is.
 installerUrl :: Text
@@ -229,7 +236,7 @@ runningInstall = installOf <$> folders <*> (getExecutablePath >>= canonicalizePa
     below variable folder = lookupEnv variable >>= canonical . fmap (</> folder)
     canonical = traverse canonicalizePath
 
--- | The folder of an install that @nova-nix upgrade@ works on, or why it
+-- | The folder of an install that @nova-nix self upgrade@ works on, or why it
 -- leaves the install alone.
 upgradable :: Host -> Install -> Either Text FilePath
 upgradable host = \case
@@ -417,8 +424,8 @@ stoppedAt refused = "cannot move " <> T.pack (moveFrom (refusedMove refused)) <>
     reason = maybe "interrupted" (T.dropWhileEnd (== '.') . T.pack . ioe_description) (refusedFor refused)
 
 -- | How an install for one user that is not whole becomes so, and one for every
--- user.  The release that a service is brought back from may have no @upgrade@,
--- so the installer is named for the second, which always works.
+-- user.  The release that a service is brought back from may have no
+-- @self upgrade@, so the installer is named for the second, which always works.
 ownAgain, servedAgain :: Text
 ownAgain = "Run the upgrade again to put a whole release there, or, where nova-nix does not run, the installer (" <> installerUrl <> ")."
 servedAgain = "Run the installer again with -Daemon to put a whole release there (" <> multiUserUrl <> ")."
