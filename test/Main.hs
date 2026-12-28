@@ -394,6 +394,7 @@ import Test.Eval
   )
 import Test.EvalOutput (testEvalOutput)
 import Test.Exceptions (testInterruptsPropagate)
+import Test.Exchange (testExchange, testExchangeIO)
 import Test.Fetch
   ( testExperimentalFeatures,
     testFetchUrls,
@@ -459,6 +460,7 @@ import Test.Push
     testPushSource,
   )
 import Test.Realise (testDepGraph, testRealise)
+import Test.Release (testRelease)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.SlotWait (testSlotWait)
 import Test.Store
@@ -513,7 +515,6 @@ import Test.Timeout (testTransferTimeouts, testTransferTimeoutsIO)
 import Test.TreeRemoval (testTreeRemovalIO, treeRaceChild, treeRaceChildFlag)
 import Test.TreeWalk (testTreeWalkPure)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO, testTrustTarIO)
-import Test.Upgrade (testUpgrade, testUpgradeIO)
 import Test.WindowsSandbox
   ( testWindowsSandboxIO,
     windowsSandboxAccounts,
@@ -986,8 +987,9 @@ runSuite = do
           testPcRun,
           testPcCommands,
           testPcWindowsIO,
-          testUpgrade,
-          testUpgradeIO,
+          testRelease,
+          testExchange,
+          testExchangeIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,
