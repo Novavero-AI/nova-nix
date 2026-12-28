@@ -67,7 +67,8 @@ data TarNode
   | TarSymlink !ByteString
   | -- | A hard link to the entry the path names.
     TarHardLink !ByteString
-  | -- | A device or a FIFO, by the file type libarchive gives it.
+  | -- | A device, a FIFO or an entry of no type a tree holds, by the file type
+    -- libarchive gives it, 0 where it gives none.
     TarSpecial !Int
   deriving (Eq, Show)
 
@@ -803,7 +804,7 @@ entryHeader format pending block rest
   | size > entryLimit = failWith "Tar entry size overflow"
   | otherwise = case node of
       Nothing -> TarFile entry (fromIntegral size) (fileContents size rest (\after -> skipping (paddingOf size) 0 after next (TarFail . TarDataFailure)))
-      Just other -> TarOther entry other (bodyAfter other)
+      Just other -> TarOther entry other afterOther
   where
     flag = typeFlag block
     headerFormat = case (variantOf block, format) of
@@ -829,8 +830,14 @@ entryHeader format pending block rest
     -- libarchive reads a regular entry whose name ends in a slash as a
     -- directory, with no body, when its headers gave no warning.
     asDirectory = regular && endsInSlash path && isNothing (pendingWarning pending)
-    -- Whether the type flag is one libarchive reads as a regular file.
-    regular = flag `notElem` [hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag]
+    -- Whether libarchive reads the entry as a regular file, by its type flag.
+    regular
+      | flag == continuedFlag = continuedType == regularFileType
+      | otherwise = flag `notElem` [hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag]
+    -- The type of an entry that continues a file of an earlier volume, which
+    -- libarchive takes from the header's mode.  GNU tar keeps only the
+    -- permissions there, which leaves the entry with no type.
+    continuedType = fromIntegral (fieldNumber modeField block .&. fileTypeMask) :: Int
     -- What the entry is, when it is not a regular file.
     node
       | Just target <- givenLink = Just (TarHardLink target)
@@ -841,7 +848,9 @@ entryHeader format pending block rest
       | flag == directoryFlag || flag == dumpDirFlag = Just TarDirectory
       | flag == fifoFlag = Just (TarSpecial fifoType)
       | asDirectory = Just TarDirectory
-      | otherwise = Nothing
+      | regular = Nothing
+      | continuedType == directoryType = Just TarDirectory
+      | otherwise = Just (TarSpecial continuedType)
     entry =
       TarEntry
         { tarPath = path,
@@ -862,17 +871,14 @@ entryHeader format pending block rest
       | flag == oldFileFlag = not (endsInSlash (headerPath block))
       | otherwise = flag == fileFlag
     following = headers LaterHeader headerFormat noPending
-    -- What follows an entry that is not a regular file.  A hard link keeps
-    -- its size by the rules below; the body a regular entry or a dump
-    -- directory has is passed over when the entry is a hard link only
-    -- through a given link.
-    bodyAfter other = case other of
-      TarHardLink _
-        | flag == hardLinkFlag -> hardLinkBody
-        | hasBody -> skipBody rest
-      TarDirectory | flag == dumpDirFlag -> skipBody rest
-      _ -> next rest
-    hasBody = flag == dumpDirFlag || (regular && not asDirectory)
+    -- What follows an entry that is not a regular file.  A hard link by its
+    -- flag keeps its size by the rules below, and the body another entry has
+    -- is passed over.
+    afterOther
+      | flag == hardLinkFlag = hardLinkBody
+      | hasBody = skipBody rest
+      | otherwise = next rest
+    hasBody = not asDirectory && (regular || flag == dumpDirFlag || flag == continuedFlag)
     -- A hard link's size counts in a pax archive and not in a GNU or old
     -- one.  In a ustar archive it counts unless libarchive's bidder takes
     -- the link's own header, which a standard ustar header always is.
@@ -890,12 +896,18 @@ entryHeader format pending block rest
     skipBody bytes = skipping (padded size) 0 bytes next (TarFail . TarHeaderFailure Nothing)
     failWith = TarFail . TarHeaderFailure (Just path)
 
--- | libarchive's file types for the entries upstream refuses, as its
--- refusal prints them.
-characterDeviceType, blockDeviceType, fifoType :: Int
+-- | libarchive's file types, which are POSIX's.  Upstream's refusal of an
+-- entry prints its type.
+regularFileType, directoryType, characterDeviceType, blockDeviceType, fifoType :: Int
+regularFileType = 0o100000
+directoryType = 0o040000
 characterDeviceType = 0o020000
 blockDeviceType = 0o060000
 fifoType = 0o010000
+
+-- | The bits of a mode that hold the file type.
+fileTypeMask :: Int64
+fileTypeMask = 0o170000
 
 -- ---------------------------------------------------------------------------
 -- Reading bytes
@@ -986,7 +998,7 @@ lowerA = 0x61
 lowerZ = 0x7a
 
 -- | The type flags the reader acts on.
-oldFileFlag, fileFlag, hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag, sparseFlag, aclFlag, globalFlag, longLinkFlag, longNameFlag, volumeFlag, sunPaxFlag, paxFlag :: Word8
+oldFileFlag, fileFlag, hardLinkFlag, symlinkFlag, charDeviceFlag, blockDeviceFlag, directoryFlag, fifoFlag, dumpDirFlag, continuedFlag, sparseFlag, aclFlag, globalFlag, longLinkFlag, longNameFlag, volumeFlag, sunPaxFlag, paxFlag :: Word8
 oldFileFlag = 0
 fileFlag = 0x30
 hardLinkFlag = 0x31
@@ -996,6 +1008,7 @@ blockDeviceFlag = 0x34
 directoryFlag = 0x35
 fifoFlag = 0x36
 dumpDirFlag = 0x44
+continuedFlag = 0x4d
 sparseFlag = 0x53
 aclFlag = 0x41
 globalFlag = 0x67

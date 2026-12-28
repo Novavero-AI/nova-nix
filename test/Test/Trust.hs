@@ -1140,12 +1140,12 @@ testTrustTarIO = do
           "tar archive stops reading at pkg/stray: Tar entry size overflow",
         scansTo
           "a member of a type that is no link, directory or device is a file, and is reported, since other programs may have no body for it"
-          (BS.concat [member flag ("pkg/" <> BS8.singleton flag) "" trustPe | flag <- "7INMZ"] <> ending)
-          (Trust.ContentFacts (tarCode [("pkg/" <> BS8.singleton flag, trustPe) | flag <- "7INMZ"]) [disputed ("pkg/" <> T.singleton flag) | flag <- "7INMZ"]),
+          (BS.concat [member flag ("pkg/" <> BS8.singleton flag) "" trustPe | flag <- "7INZ"] <> ending)
+          (Trust.ContentFacts (tarCode [("pkg/" <> BS8.singleton flag, trustPe) | flag <- "7INZ"]) [disputed ("pkg/" <> T.singleton flag) | flag <- "7INZ"]),
         scansTo
           "the bytes of a member that is no file are reported"
-          (Archive.member MagicGnu 'V' "label" "" trustPe <> plain [note] <> member 'A' "pkg/acl" "" trustPe <> plain [("pkg/more", "text\n")] <> Archive.member MagicGnu 'D' "pkg/dump/" "" trustPe <> Archive.longLink "pkg/notes" <> Archive.member MagicGnu '0' "pkg/made-a-link" "" trustPe <> plain [tool] <> ending)
-          (Trust.ContentFacts found (map disputed ["pkg/notes", "pkg/more", "pkg/dump/", "pkg/made-a-link"])),
+          (Archive.member MagicGnu 'V' "label" "" trustPe <> plain [note] <> member 'A' "pkg/acl" "" trustPe <> plain [("pkg/more", "text\n")] <> Archive.member MagicGnu 'D' "pkg/dump/" "" trustPe <> Archive.member MagicGnu 'M' "pkg/rest" "" trustPe <> Archive.longLink "pkg/notes" <> Archive.member MagicGnu '0' "pkg/made-a-link" "" trustPe <> plain [tool] <> ending)
+          (Trust.ContentFacts found (map disputed ["pkg/notes", "pkg/more", "pkg/dump/", "pkg/rest", "pkg/made-a-link"])),
         notWhole
           "a sparse file stops the archive, and what is before it is found"
           (plain [tool] <> Archive.member MagicGnu 'S' "pkg/disk.img" "" trustPe <> plain [stray] <> ending)

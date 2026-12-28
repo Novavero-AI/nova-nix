@@ -3958,6 +3958,24 @@ if upstreamAtLeast 2.36.0; then
   withNovaStore checkValue "an empty directory in a tarball is kept" "$(fetchTarballOf hollow.tar.gz)"
   withNovaStore checkValue "a hard link keeps what its target was when the target is appended again" "$(fetchTarballOf linked.tar)"
   withNovaStore checkValue "the hard link's contents" "builtins.readFile \"\${$(fetchTarballOf linked.tar)}/link\""
+  # An entry that continues a file of an earlier volume has the type its mode
+  # holds, and none where the mode holds only permissions.  Python's tarfile
+  # writes only those, so the mode goes into the header it made.
+  python3 -I - "$tarballs" <<'EOF'
+import sys, tarfile
+for name, mode in (("untyped", 0o644), ("typed", 0o100644)):
+    entry = tarfile.TarInfo("top/f")
+    entry.type = b"M"
+    entry.size = len(b"rest\n")
+    header = bytearray(entry.tobuf(tarfile.GNU_FORMAT))
+    header[100:108] = b"%07o\0" % mode
+    header[148:156] = b" " * 8
+    header[148:156] = b"%06o\0 " % sum(header)
+    with open(f"{sys.argv[1]}/{name}.tar", "wb") as archive:
+        archive.write(header + b"rest\n".ljust(512, b"\0") + bytes(1024))
+EOF
+  refused "a tarball that continues a file, with no type in its mode" "$(fetchTarballOf untyped.tar)" "unsupported file type 0"
+  withNovaStore checkValue "a tarball that continues a file, with a file's type in its mode" "$(fetchTarballOf typed.tar)"
   refused "a tarball that is not there" "$(fetchTarballOf absent.tar.gz)"
   refused "a directory given as a tarball" "$(fetchTarballOf plain-directory)"
   refused "a tarball whose tree is not its pin" "builtins.fetchTarball { url = \"file://$tarballs/two.tar.gz\"; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }"
