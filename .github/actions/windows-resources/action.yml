@@ -1,0 +1,41 @@
+name: Windows resources
+description: >-
+  Link the icon and the version details into the Windows executables the job
+  builds next.  cabal's Simple build type compiles no resource script, so
+  this compiles windows/nova-nix.rc with the windres GHC's toolchain ships,
+  once for each executable, and turns on the package's windows-resources
+  flag in cabal.project.local, which each cabal command of the job after this
+  step reads.  The linker merges the resource section with the manifest GHC
+  embeds, so an executable carries both
+  (.github/windows-exe/check-resources.ps1 checks that it does).  Run after
+  GHC's setup and before the first build of the executables in the job.  A
+  build outside CI leaves the flag off and links neither.
+runs:
+  using: composite
+  steps:
+    # ghc --info prints a tool's path as a Haskell string, so its backslashes
+    # are doubled; slashes name the same file.  The folder is named with
+    # slashes as well (cygpath -m), which leaves no escape in
+    # cabal.project.local.
+    - name: Compile the resource script
+      shell: bash
+      run: |
+        set -euo pipefail
+        windres=$(ghc --info | sed -n '/"windres command"/{s/.*("windres command","\([^"]*\)").*/\1/;s|\\\\|/|g;p;}')
+        if [ -z "$windres" ]; then
+          echo "::error::ghc --info names no windres command"
+          exit 1
+        fi
+        version=$(sed -n 's/^version: *\([0-9.]*\) *$/\1/p' "$GITHUB_WORKSPACE/nova-nix.cabal")
+        if [ -z "$version" ]; then
+          echo "::error::nova-nix.cabal names no version"
+          exit 1
+        fi
+        objects="$(cygpath -m "$RUNNER_TEMP")/windows-resources"
+        mkdir -p "$objects"
+        cd "$GITHUB_WORKSPACE/windows"
+        for program in nova-nix nova-nix-sandbox; do
+          "$windres" --define="NOVA_NIX_PROGRAM=$program" --define="NOVA_NIX_VERSION=$version" --define="NOVA_NIX_VERSION_NUMBERS=${version//./,}" --input=nova-nix.rc --output="$objects/$program.res.o" --output-format=coff
+        done
+        printf 'package nova-nix\n  flags: +windows-resources\n  extra-lib-dirs: %s\n' "$objects" >> "$GITHUB_WORKSPACE/cabal.project.local"
+        cat "$GITHUB_WORKSPACE/cabal.project.local"

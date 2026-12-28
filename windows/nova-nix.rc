@@ -1,4 +1,41 @@
-// The icon of nova-nix.exe.  cabal's Simple build type compiles no resource
-// script, so CI compiles this one with GHC's windres and links the object in
-// (.github/actions/windows-icon).  GHC embeds the manifest on its own.
+// The resources of an executable: the icon, and the details that Windows shows
+// in the file's Properties and in Task Manager.  cabal's Simple build type
+// compiles no resource script, so CI compiles this one with GHC's windres,
+// once for each executable (.github/actions/windows-resources).  It gives the
+// executable's name as NOVA_NIX_PROGRAM, and the release as NOVA_NIX_VERSION
+// (four numbers between dots) and NOVA_NIX_VERSION_NUMBERS (the same between
+// commas).  GHC embeds the manifest on its own.
+#include <winver.h>
+
+#define TEXT_OF(name) #name
+#define TEXT_OF_VALUE(name) TEXT_OF(name)
+
 1 ICON "nova-nix.ico"
+
+1 VERSIONINFO
+FILEVERSION NOVA_NIX_VERSION_NUMBERS
+PRODUCTVERSION NOVA_NIX_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    // US English, in Unicode, as the translation below names it.
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Novavero AI Inc."
+      VALUE "FileDescription", TEXT_OF_VALUE(NOVA_NIX_PROGRAM)
+      VALUE "FileVersion", TEXT_OF_VALUE(NOVA_NIX_VERSION)
+      VALUE "InternalName", TEXT_OF_VALUE(NOVA_NIX_PROGRAM)
+      VALUE "LegalCopyright", "Copyright 2026 Novavero AI Inc. and contributors"
+      VALUE "OriginalFilename", TEXT_OF_VALUE(NOVA_NIX_PROGRAM.exe)
+      VALUE "ProductName", "nova-nix"
+      VALUE "ProductVersion", TEXT_OF_VALUE(NOVA_NIX_VERSION)
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
