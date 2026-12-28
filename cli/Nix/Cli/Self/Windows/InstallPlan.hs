@@ -54,7 +54,7 @@ import Data.Version (Version, showVersion)
 import Data.Word (Word32)
 import Nix.Cli.Exchange (InstallState (..))
 import Nix.Cli.Release (releaseName)
-import Nix.Cli.Self.Plan (EveryUser (..), scriptUninstall)
+import Nix.Cli.Self.Plan (EveryUser (..))
 import Nix.Cli.Self.Windows.Plan (Place (..), binPathEntry, profilePathEntry)
 import Nix.Pc.Registry (RegistryValue, dwordValue, textValue)
 import Nix.Store.Access (OwnStorePart (..), OwnStoreRefusal (..))
@@ -318,9 +318,7 @@ describeStep = \case
 refusalText :: Refusal -> Text
 refusalText = \case
   InstalledForEveryUser ->
-    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with "
-      <> scriptUninstall
-      <> " -Daemon, from an elevated PowerShell, before setting up a store of your own"
+    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon, from a terminal started as an administrator, before setting up a store of your own"
   StoreUntrusted why -> why
   NotAnInstall root -> T.pack root <> " exists and does not hold a nova-nix install; move it away, then run this again"
   NoRelease program ->

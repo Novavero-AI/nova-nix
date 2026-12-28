@@ -162,9 +162,11 @@ import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
 import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallMachine)
 import qualified Nix.Cli.Self.Windows.InstallPlan as InstallPlan
 import Nix.Cli.Self.Windows.Plan
-  ( StoreFate (..),
+  ( Audience (..),
+    StoreFate (..),
     describeStep,
     finishedLines,
+    planChanges,
     planNotes,
     planPreviewNotes,
     planSteps,
@@ -779,7 +781,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
-    CmdSelfUninstall fate confirmation changes -> selfUninstallCommand fate confirmation changes
+    CmdSelfUninstall audience fate confirmation changes -> selfUninstallCommand audience fate confirmation changes
     CmdSelfInstall scope confirmation changes -> selfInstallCommand scope confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
@@ -999,6 +1001,7 @@ selfInstallCommand scope confirmation changes = do
           { selfVerb = "install",
             selfSteps = InstallPlan.planSteps plan,
             selfDescribe = InstallPlan.describeStep,
+            selfChanges = const [],
             selfNothing = InstallPlan.nothingLines plan,
             selfNotes = InstallPlan.planNotes plan,
             selfConsent = UnlessNo,
@@ -1011,24 +1014,28 @@ selfInstallCommand scope confirmation changes = do
           }
   selfCommand confirmation changes machine () planned shown
 
--- | @self uninstall@: remove the install for one user of a Windows machine
--- ("Nix.Cli.Self.Windows.Plan").
-selfUninstallCommand :: StoreFate -> Confirmation -> Changes -> IO ()
-selfUninstallCommand fate confirmation changes = do
-  machine <- uninstallMachine (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
-  let planned = first refusedLines . uninstallPlan fate
+-- | @self uninstall@: remove an install of a Windows machine, the one for one
+-- user or for every user ("Nix.Cli.Self.Windows.Plan").
+selfUninstallCommand :: Audience -> StoreFate -> Confirmation -> Changes -> IO ()
+selfUninstallCommand audience fate confirmation changes = do
+  machine <- uninstallMachine audience (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
+  let planned = first refusedLines . uninstallPlan audience fate
+      (whose, ofAudience) = case audience of
+        OneUser -> ("you", "")
+        EveryUser -> ("every user", " --daemon")
       shown plan =
         SelfPlan
           { selfVerb = "uninstall",
             selfSteps = planSteps plan,
             selfDescribe = describeStep,
-            selfNothing = "nova-nix is not installed for you; nothing was changed." : planNotes plan,
+            selfChanges = planChanges plan,
+            selfNothing = "nova-nix is not installed for " <> whose <> "; nothing was changed." : planNotes plan,
             selfNotes = planPreviewNotes plan,
             selfConsent = OnlyOnYes,
             selfQuestion = questionLines plan,
             selfFinished = finishedLines plan,
             selfAfter = pure (),
-            selfFlags = if fate == RemoveStore then " --remove-store" else ""
+            selfFlags = ofAudience <> if fate == RemoveStore then " --remove-store" else ""
           }
   selfCommand confirmation changes machine fate planned shown
 
@@ -1039,6 +1046,8 @@ data SelfPlan step = SelfPlan
     selfVerb :: !T.Text,
     selfSteps :: ![step],
     selfDescribe :: !(step -> T.Text),
+    -- | What a dry run says below a step's line.
+    selfChanges :: !(step -> [T.Text]),
     -- | What is said where there is no step.
     selfNothing :: ![T.Text],
     -- | What a dry run says after the steps.
@@ -1055,7 +1064,7 @@ data SelfPlan step = SelfPlan
 
 -- | Look, plan, ask, hold, look again and carry the plan out, given what is
 -- asked, the plan or the words of its refusal, and what is said of a plan.
-selfCommand :: (Eq plan) => Confirmation -> Changes -> Machine asked found step -> asked -> (found -> Either T.Text plan) -> (plan -> SelfPlan step) -> IO ()
+selfCommand :: (Eq step) => Confirmation -> Changes -> Machine asked found step -> asked -> (found -> Either T.Text plan) -> (plan -> SelfPlan step) -> IO ()
 selfCommand confirmation changes machine asked planned shown = do
   -- Read before an uninstall renames the program.
   program <- getExecutablePath
@@ -1068,7 +1077,8 @@ selfCommand confirmation changes machine asked planned shown = do
     then say (selfNothing wording) >> selfAfter wording
     else case changes of
       DryRun -> do
-        dryRunReport (selfVerb wording) (map (selfDescribe wording) steps) []
+        let lined one = selfDescribe wording one : map ("  " <>) (selfChanges wording one)
+        dryRunReport (selfVerb wording) (concatMap lined steps) []
         say (selfNotes wording)
       MakeChanges -> do
         when (confirmation == AskFirst) (ask name wording)
@@ -1078,7 +1088,7 @@ selfCommand confirmation changes machine asked planned shown = do
               there <- doesFileExist program
               pure (if there then Just (carryOn program wording) else Nothing)
             interrupted = again >>= mapM_ (TIO.hPutStrLn stderr . ("To carry on, run: " <>))
-            held = holdUnchanged machine asked planned (Right plan) >>= either (failWith . ("error: " <>)) pure
+            held = holdUnchanged machine asked (fmap (selfSteps . shown) . planned) steps >>= either (failWith . ("error: " <>)) pure
         ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
         case ended of
           Finished -> say (selfFinished wording) >> selfAfter wording

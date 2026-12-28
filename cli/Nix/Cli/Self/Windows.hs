@@ -28,6 +28,7 @@ module Nix.Cli.Self.Windows
     -- * A machine at places of its own
     installAt,
     Places (..),
+    DaemonService (..),
     machineAt,
   )
 where
@@ -53,16 +54,18 @@ import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (UnsatisfiedConstraints))
-import Nix.Cli.Exchange (InstallState (..), binFolder, installState, lockName, nextName, patiently, programEntry, uninstallerName)
-import Nix.Cli.Self.Plan (EveryUser, everyUserOf)
+import Nix.Cli.Exchange (InstallState (..), binFolder, everyUserFolder, installState, lockName, nextName, oneUserFolder, patiently, programEntry, servedStore, uninstallerName)
+import Nix.Cli.Self.Plan (EveryUser (..), everyUserOf)
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.Windows.Plan
-  ( Folder (..),
+  ( Audience (..),
+    Folder (..),
     Found (..),
     Kept (..),
     PathFound (..),
     Place (..),
     ProgramAt (..),
+    Refusal (..),
     SettingsFound (..),
     Step (..),
     StoreFate (..),
@@ -77,10 +80,13 @@ import Nix.Cli.Self.Windows.Plan
     pathEntriesIn,
     pathWithout,
     profilePathEntry,
+    refusalText,
     sameFolderPath,
     userFolders,
   )
-import Nix.Daemon.ServiceInstall (serviceInstalled)
+import Nix.Daemon.BuildAccounts (Described (..))
+import Nix.Daemon.Service (serviceName)
+import Nix.Daemon.ServiceInstall (Removal (..), actAsAdministrators, describeUninstall, planUninstall, registeredCommand, sameDirectory, serviceInstalled, uninstallService)
 import Nix.Fetch.Cache (downloadCacheName)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, readCacheHome)
 import Nix.Logger (Logger, plainLogger)
@@ -91,10 +97,9 @@ import Nix.Pc.Registry (valueText, withText)
 import Nix.Pc.Run (Purpose (..))
 import Nix.Pc.State (State (..), heldItems)
 import Nix.Pc.User (userSessionRefusal)
-import Nix.Pc.Win32 (Hive (..), keyThereIn, readValue, removeKeyTree, removeValue, tellSettingsChanged, writeValue)
+import Nix.Pc.Win32 (Hive (..), keyThereIn, readValueIn, removeKeyTreeIn, removeValueIn, tellSettingsChanged, writeValueIn)
 import Nix.Pc.Windows (PcPlaces (..), removeRecord, userPlaces, withPcSession)
 import Nix.Profile.Generation (Changes (..), ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
-import qualified Nix.Profile.Generation as Profile
 import Nix.Store.Access (OwnStoreCheck (..), OwnStoreRefusal (..), checkOwnStore, mountedVolumeAt, storeNamesService)
 import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..), attributeDirectory, kindOfAttributes)
@@ -118,26 +123,28 @@ type UninstallMachine = Machine StoreFate Found Step
 -- Where an install is
 -- ---------------------------------------------------------------------------
 
--- | Where the parts of an install for one user are.
+-- | Where the parts of an install are.
 data Places = Places
   { -- | The folder of the install, as it is listed.
     placeRoot :: !FilePath,
     placeStoreDir :: !FilePath,
-    -- | The key, of the user's registry, of the entry in Installed apps.
+    -- | The registry that the two keys below are in.
+    placeHive :: !Hive,
+    -- | The key of the entry in Installed apps.
     placeUninstallKey :: !String,
-    -- | The key, of the user's registry, that holds the user's Path.
+    -- | The key that holds the Path.
     placeEnvironmentKey :: !String,
-    -- | The variables an entry of the user's Path may name a folder by.
+    -- | The variables an entry of the Path may name a folder by.
     placeVariables :: !Variables,
     -- | Where the user's files are, read when they are to be removed, or why
     -- that cannot be told.
     placeFolders :: !(IO (Either Text UserFolders)),
     -- | The program that runs.
     placeProgram :: !FilePath,
-    -- | Whether the machine has a mark of an install for every user.  A
-    -- store root that cannot be read is no mark, and 'checkOwnStore' refuses
-    -- it where the store is to be removed.
-    placeEveryUser :: !(IO EveryUser),
+    -- | Whether there is an install for the other 'Audience'.
+    placeOtherInstall :: !(IO Bool),
+    -- | The service, where the install is one that has it.
+    placeService :: !(Maybe DaemonService),
     -- | Where @nova-nix pc@ keeps the user's settings, or why that cannot be
     -- told.
     placePc :: !(IO (Either Text PcPlaces)),
@@ -147,15 +154,39 @@ data Places = Places
     placeTellPath :: !(IO ())
   }
 
--- | The folder of the install for one user and the running program as the
--- steps compare it, given the Local AppData folder, the folder the entry in
--- Installed apps names, and the canonical path of the program.
+-- | The service of an install for every user, as an uninstall uses it, each
+-- call given the store directory it serves.
+data DaemonService = DaemonService
+  { -- | The command line it is registered with, where it is.
+    serviceRegistered :: !(IO (Maybe String)),
+    -- | What taking it down would change, or why it cannot be.
+    serviceChanges :: !(FilePath -> IO (Either Text Described)),
+    -- | Take it down, and answer what was left, or why that stopped.
+    serviceTakeDown :: !(FilePath -> IO (Either Text [Text]))
+  }
+
+-- | The service of this machine.
+daemonService :: DaemonService
+daemonService =
+  DaemonService
+    { serviceRegistered = registeredCommand,
+      serviceChanges = \storeDir -> fmap describeUninstall <$> planUninstall (Just storeDir),
+      serviceTakeDown = fmap (fmap left) . uninstallService . Just
+    }
+  where
+    left = \case
+      NotInstalled _ _ passedOver -> passedOver
+      Removed _ _ passedOver -> passedOver
+
+-- | The folder of an install and the running program as the steps compare it,
+-- given the folder the installer uses, the folder the entry in Installed apps
+-- names, and the canonical path of the program.
 --
 -- The listed folder is the install, spelled as it is listed, where it leads to
 -- the place the installer uses or to the folder the program runs from.  The
 -- installer writes that spelling into the user's Path too.
 installAt :: FilePath -> Maybe FilePath -> FilePath -> IO (FilePath, FilePath)
-installAt localAppData listed program = do
+installAt standard listed program = do
   root <- case listed of
     Nothing -> pure standard
     Just folder -> do
@@ -165,48 +196,68 @@ installAt localAppData listed program = do
       pure (if isStandard || isOwn then full else standard)
   installed <- Dir.canonicalizePath (programIn root)
   pure (root, if sameFolderPath installed program then programIn root else program)
-  where
-    standard = localAppData </> "Programs" </> "nova-nix"
 
 -- | Whether two paths lead to one place, through whatever links are on them.
 samePlace :: FilePath -> FilePath -> IO Bool
 samePlace left right = sameFolderPath <$> Dir.canonicalizePath left <*> Dir.canonicalizePath right
 
--- | This machine, given where to say what a step passes over or leaves.
-thisMachine :: (Text -> IO ()) -> IO (Either Text UninstallMachine)
-thisMachine say = do
-  found <- findInstall
-  case found of
-    Left why -> pure (Left why)
-    Right (root, running) -> do
-      variables <- userPathVariables
-      fmap Right . machineAt say $
+-- | This machine, for the install of the audience given, and given where to
+-- say what a step passes over or leaves.  An install for every user takes an
+-- elevated process, which then acts for the machine's administrators.
+thisMachine :: Audience -> (Text -> IO ()) -> IO (Either Text UninstallMachine)
+thisMachine audience say = runExceptT $ do
+  case audience of
+    OneUser -> pure ()
+    EveryUser -> ExceptT actAsAdministrators
+  (root, running) <- ExceptT (findInstall audience)
+  variables <- liftIO userPathVariables
+  let places =
         Places
           { placeRoot = root,
             placeStoreDir = storeDirectory,
+            placeHive = UserHive,
             placeUninstallKey = uninstallKey,
             placeEnvironmentKey = environmentKey,
             placeVariables = variables,
             placeFolders = readUserFolders,
             placeProgram = running,
-            placeEveryUser = everyUserMarks,
+            placeOtherInstall = (== HasEveryUser) <$> everyUserMarks,
+            placeService = Nothing,
             placePc = userPlaces,
             placePcRefusal = userSessionRefusal,
             placeTellPath = tellSettingsChanged environmentKey
           }
+  liftIO . machineAt say $ case audience of
+    OneUser -> places
+    EveryUser ->
+      places
+        { placeHive = MachineHive,
+          placeEnvironmentKey = machineEnvironmentKey,
+          placeOtherInstall = oneUserInstall,
+          placeService = Just daemonService
+        }
 
--- | The folder of the install for one user and the running program, as
+-- | The folder of the install of an audience and the running program, as
 -- 'installAt' answers them on this machine, or why the folder cannot be told.
-findInstall :: IO (Either Text (FilePath, FilePath))
-findInstall =
-  localAppDataFolder >>= \case
+findInstall :: Audience -> IO (Either Text (FilePath, FilePath))
+findInstall audience =
+  standardFolder >>= \case
     Left why -> pure (Left why)
-    Right localAppData -> do
+    Right standard -> do
       program <- getExecutablePath >>= Dir.canonicalizePath
-      listed <- listedFolder uninstallKey
-      Right <$> installAt localAppData listed program
+      listed <- listedFolder hive uninstallKey
+      Right <$> installAt standard listed program
   where
-    localAppDataFolder = Profile.localAppDataFolder >>= either (pure . Left) (fmap Right . OP.decodeFS)
+    (hive, standardFolder) = case audience of
+      OneUser -> (UserHive, oneUserFolder)
+      EveryUser -> (MachineHive, everyUserFolder)
+
+-- | Whether this user has an install of their own.
+oneUserInstall :: IO Bool
+oneUserInstall = do
+  listed <- keyThereIn UserHive uninstallKey
+  there <- oneUserFolder >>= either (const (pure False)) (fmap (== HoldsInstall) . placeAt)
+  pure (listed || there)
 
 -- | The variables that an entry of the user's Path may name a folder of an
 -- install by.
@@ -218,10 +269,10 @@ userPathVariables = do
 -- | Whether this machine has a mark of an install for every user.
 everyUserMarks :: IO EveryUser
 everyUserMarks = do
-  folder <- fmap (</> "nova-nix") <$> lookupEnv "ProgramW6432"
+  folder <- everyUserFolder
   everyUserOf
     [ serviceInstalled,
-      maybe (pure False) Dir.doesDirectoryExist folder,
+      either (const (pure False)) Dir.doesDirectoryExist folder,
       keyThereIn MachineHive uninstallKey,
       storeNamesService storeDirectory `catch` \(_ :: IOException) -> pure False
     ]
@@ -257,6 +308,10 @@ storeDirectory = "C:\\nix\\store"
 environmentKey :: String
 environmentKey = "Environment"
 
+-- | The key, of the machine's registry, that holds the machine's variables.
+machineEnvironmentKey :: String
+machineEnvironmentKey = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+
 -- | The key of the entry in Installed apps, in the user's registry and the
 -- machine's alike.
 uninstallKey :: String
@@ -276,13 +331,47 @@ pcSettings places =
       | null (heldItems (stateHeld state)), isNothing (statePending state) = pure NoSettings
       | otherwise = placePcRefusal places >>= maybe (preview session) (pure . refused)
     preview session = either SettingsRefused HoldsSettings <$> giveBackLeavingHandChanges session DryRun
-    refused why = SettingsRefused (why <> "; run this command again in a window that does not run as administrator")
+    refused why = SettingsRefused (why <> "; " <> remedy)
+    -- A service is taken down from an elevated window alone.
+    remedy = case placeService places of
+      Nothing -> "run this command again in a window that does not run as administrator"
+      Just _ -> "run nova-nix pc remove in a window that does not, then run this again"
 
 -- ---------------------------------------------------------------------------
 -- The machine
 -- ---------------------------------------------------------------------------
 
--- | The install for one user at the places given.  The lock that
+-- | What taking down the service of an install would change, or why it is not
+-- done: a service that runs another program than the install's, or serves
+-- another store, is another install's.
+serviceAt :: Places -> IO (Either Text Described)
+serviceAt places = case placeService places of
+  Nothing -> pure (Right (Described [] []))
+  Just service ->
+    try (judged service) >>= \case
+      Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
+      Right found -> pure found
+  where
+    storeDir = placeStoreDir places
+    judged service = do
+      root <- Dir.canonicalizePath (placeRoot places)
+      registered <- serviceRegistered service
+      case registered of
+        Just command
+          | either (const True) (not . sameDirectory storeDir) (servedStore root (Just command)) ->
+              pure . Left $
+                "the service "
+                  <> serviceName
+                  <> " is registered as '"
+                  <> T.pack command
+                  <> "', which does not run "
+                  <> T.pack (programIn root)
+                  <> " for the store "
+                  <> T.pack storeDir
+                  <> "; remove that service with its own nova-nix daemon uninstall, then run this again"
+        _ -> serviceChanges service storeDir
+
+-- | The install at the places given.  The lock that
 -- 'machineHold' takes is kept in a cell, since the step that removes the
 -- install's folder has to give it back first.
 machineAt :: (Text -> IO ()) -> Places -> IO UninstallMachine
@@ -319,10 +408,14 @@ kindAt path =
 look :: Places -> StoreFate -> IO Found
 look places fate = do
   own <- placeAt root
-  everyUser <- placeEveryUser places
-  store <- storeAt (placeStoreDir places) fate
-  path <- readValue (placeEnvironmentKey places) "Path"
-  listed <- listedFolder (placeUninstallKey places)
+  other <- placeOtherInstall places
+  service <- serviceAt places
+  -- A service that is to be taken down, or cannot be, may own the store.
+  store <- storeAt (placeStoreDir places) $ case service of
+    Right (Described [] _) -> fate
+    _ -> KeepStore
+  path <- readValueIn (placeHive places) (placeEnvironmentKey places) "Path"
+  listed <- listedFolder (placeHive places) (placeUninstallKey places)
   -- The entry may spell the folder another way than the steps do.
   listedAs <- for listed $ \folder -> do
     here <- samePlace folder root
@@ -335,7 +428,8 @@ look places fate = do
     Found
       { foundRoot = root,
         foundOwn = own,
-        foundEveryUser = everyUser,
+        foundOtherInstall = other,
+        foundService = service,
         foundStoreDir = placeStoreDir places,
         foundStore = store,
         foundPath = case path of
@@ -351,9 +445,9 @@ look places fate = do
   where
     root = placeRoot places
 
-listedFolder :: String -> IO (Maybe FilePath)
-listedFolder key = do
-  value <- readValue key "InstallLocation"
+listedFolder :: Hive -> String -> IO (Maybe FilePath)
+listedFolder hive key = do
+  value <- readValueIn hive key "InstallLocation"
   pure (value >>= valueText >>= nonEmptyText)
   where
     nonEmptyText text = if T.null text then Nothing else Just (T.unpack text)
@@ -431,7 +525,16 @@ holdInstall root keep = do
 perform :: (Text -> IO ()) -> Places -> IO () -> Step -> IO (Either Text ())
 perform say places letGo = \case
   GiveSettingsBack -> giveSettingsBack say places
-  RemoveStoreTree storeDir -> done $ removeStore say storeDir
+  TakeDownService ->
+    maybe (pure (Right ())) (\service -> serviceTakeDown service (placeStoreDir places) >>= traverse (traverse_ say)) (placeService places)
+  -- Where a service owned the store until the step before, it has not been
+  -- judged yet.
+  RemoveStoreTree storeDir -> case placeService places of
+    Nothing -> done (removeStore say storeDir)
+    Just _ ->
+      checkOwnStore storeDir >>= \case
+        NotOwnStore refusal -> pure (Left (refusalText (StoreUntrusted (T.pack (refusedWhy refusal)))))
+        _ -> done (removeStore say storeDir)
   RemoveUserState -> runExceptT $ do
     -- First, so that the folder it is in can be empty by the end.
     record <- ExceptT (forgetSettings say places)
@@ -439,24 +542,26 @@ perform say places letGo = \case
       placeFolders places >>= \case
         Left why -> say ("Left your profiles, fetches and downloads in place: " <> why)
         Right folders -> removeUserState say (placeStoreDir places) record folders
-  EditPath entries -> done $ do
+  EditPath _ entries -> done $ do
     let key = placeEnvironmentKey places
-    value <- readValue key "Path"
+        hive = placeHive places
+    value <- readValueIn hive key "Path"
     for_ value $ \old -> for_ (valueText old) $ \text -> do
       let kept = pathWithout (placeVariables places) (toList entries) text
       if T.null kept
-        then removeValue key "Path"
-        else when (kept /= text) (writeValue key "Path" (withText kept old))
+        then removeValueIn hive key "Path"
+        else when (kept /= text) (writeValueIn hive key "Path" (withText kept old))
       placeTellPath places
   RemoveFiles root -> done $ removeFiles say root
   UnlistApp -> done $ do
     -- The entry may have been written again since the plan was made.
     let key = placeUninstallKey places
-    listed <- listedFolder key
+        hive = placeHive places
+    listed <- listedFolder hive key
     for_ listed $ \folder -> do
       here <- samePlace folder (placeRoot places)
       if here
-        then removeKeyTree key
+        then removeKeyTreeIn hive key
         else say ("The entry in Installed apps now names " <> T.pack folder <> ", and it stays.")
   RemoveProgram root -> done $ do
     letGo
