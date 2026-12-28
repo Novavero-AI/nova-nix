@@ -21,6 +21,7 @@ module Nix.Pc
     rollBack,
     showGenerations,
     giveBack,
+    giveBackLeavingHandChanges,
   )
 where
 
@@ -114,13 +115,13 @@ planFromJson storeDir json = runExceptT (liftEither (first refusalText (parseJso
 -- left is taken back.  A dry run takes nothing back and says that the command
 -- would.  It goes no further, since what is changed after that depends on what
 -- can be taken back.
-onRecord :: (Monad m) => Session m -> Text -> Changes -> (State -> ExceptT Text m ()) -> m (Either Text ())
-onRecord session command changes run = runExceptT $ do
+onRecord :: (Monad m) => Session m -> Text -> Changes -> a -> (State -> ExceptT Text m a) -> m (Either Text a)
+onRecord session command changes wouldAnswer run = runExceptT $ do
   state <- ExceptT (sessionState session)
   case statePending state of
     Nothing -> begin state
     Just pending -> case changes of
-      DryRun -> say session (stoppedLines command pending)
+      DryRun -> wouldAnswer <$ say session (stoppedLines command pending)
       MakeChanges -> takenBack session state pending >>= begin
   where
     begin settled = say session [settingsOf session] *> run settled
@@ -245,7 +246,7 @@ carryOut session state next = do
 -- | Bring the PC to a plan, as a new generation where that changes anything, or
 -- say what that would change.
 switchTo :: (Monad m) => Session m -> Supply m -> HandChanges -> Plan ByteString -> Changes -> m (Either Text ())
-switchTo session supply hand plan changes = onRecord session "switch" changes $ \state -> do
+switchTo session supply hand plan changes = onRecord session "switch" changes () $ \state -> do
   let wanted = contentHash <$> plan
   outlook <- lift (outlookOf session supply hand state wanted)
   case changes of
@@ -268,7 +269,7 @@ switchTo session supply hand plan changes = onRecord session "switch" changes $ 
 -- | Bring the PC to the plan of a generation, the one given or the one before
 -- the current one, or say what that would change.
 rollBack :: (Monad m) => Session m -> Supply m -> HandChanges -> Maybe GenerationNumber -> Changes -> m (Either Text ())
-rollBack session supply hand given changes = onRecord session "rollback" changes $ \state -> do
+rollBack session supply hand given changes = onRecord session "rollback" changes () $ \state -> do
   number <- liftEither (generationBack state given)
   plan <- ExceptT (sessionPlanOf session (supplyStoreDir supply) number) >>= maybe (throwError ("the plan of generation " <> numberText number <> " is gone")) pure
   outlook <- lift (outlookOf session supply hand state plan)
@@ -291,10 +292,33 @@ showGenerations session = runExceptT (say session . generationLines =<< ExceptT 
 -- generation, or say what that would change.  What somebody changed since
 -- stays, and is named as the failure.
 giveBack :: (Monad m) => Session m -> HandChanges -> Changes -> m (Either Text ())
-giveBack session hand changes = onRecord session "remove" changes $ \state -> do
+giveBack session hand changes = (>>= whole) <$> removal session hand changes
+  where
+    whole (left, said)
+      | changes == MakeChanges, not (null left) = Left said
+      | otherwise = Right ()
+
+-- | 'giveBack' for a caller that lets what somebody changed by hand since
+-- stay: it answers a line that names each of those.  Anything else that stays
+-- is a failure, in a dry run too.
+giveBackLeavingHandChanges :: (Monad m) => Session m -> Changes -> m (Either Text [Text])
+giveBackLeavingHandChanges session changes = (>>= byHand) <$> removal session LeaveHandChanges changes
+  where
+    byHand (left, said)
+      | all ((== ChangedByHand) . snd) left = Right (map leftLine left)
+      | otherwise = Left said
+
+-- | Give back what can be, or say what that would be, and answer what stays
+-- and what is said of it.  A dry run that meets a change under way says so,
+-- and answers that nothing stays.
+removal :: (Monad m) => Session m -> HandChanges -> Changes -> m (Either Text ([(Item, LeftBecause)], Text))
+removal session hand changes = onRecord session "remove" changes ([], T.empty) $ \state -> do
   let held = length (heldItems (stateHeld state))
   if held == 0 && isNothing (stateCurrent state) && null (stateMade state)
-    then say session ["nothing to give back; nova-nix holds no setting of yours"] *> when (changes == MakeChanges) freed
+    then do
+      say session ["nothing to give back; nova-nix holds no setting of yours"]
+      when (changes == MakeChanges) freed
+      pure ([], T.empty)
     else do
       comparison <- lift (compareNow (sessionMachine session) hand state (Plan []))
       keepsPackages <- lift (sessionKeepsPackages session)
@@ -307,8 +331,8 @@ giveBack session hand changes = onRecord session "remove" changes $ \state -> do
         MakeChanges -> do
           carryOut session state (Next comparison Nothing (stateGenerations state))
           say session [if held == 0 then "nova-nix holds no setting of yours" else "given back: " <> T.pack (show (held - length left)) <> " of " <> T.pack (show held) <> " settings"]
-          unless (null staying) (throwError (T.intercalate "\n" staying))
-          freed
+          when (null left) freed
+      pure (left, T.intercalate "\n" staying)
   where
     freed = withExceptT ("the packages are still kept from collection: " <>) (ExceptT (sessionFreePackages session))
     packagesStay = "the packages of every generation stay kept from collection until a remove leaves nothing"

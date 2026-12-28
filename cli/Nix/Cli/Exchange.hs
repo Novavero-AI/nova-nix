@@ -389,7 +389,7 @@ saying say line = say line `catch` \(_ :: IOException) -> pure ()
 -- | Do what an open file may refuse on Windows, where a virus scanner or the
 -- indexer has a new file open for a moment: a failure of the kind to wait for
 -- is tried again, and the first wait names the path it is for.
-patiently :: (Text -> IO ()) -> (IOException -> Bool) -> FilePath -> IO () -> IO ()
+patiently :: (Text -> IO ()) -> (IOException -> Bool) -> FilePath -> IO a -> IO a
 patiently say waitsFor path act = go $ case currentHost of
   WindowsHost -> zipWith (*>) (saying say waiting : repeat (pure ())) (map threadDelay openFileWaits)
   PosixHost -> []
@@ -397,7 +397,7 @@ patiently say waitsFor path act = go $ case currentHost of
     waiting = "Waiting for another program to let go of " <> T.pack path <> "."
     go waits =
       try act >>= \case
-        Right () -> pure ()
+        Right done -> pure done
         Left failure
           | wait : later <- waits, waitsFor failure -> wait *> go later
           | otherwise -> throwIO failure

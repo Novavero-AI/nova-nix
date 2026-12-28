@@ -71,14 +71,13 @@ as `history` numbers them.
 
 ## Uninstall
 
-If you [set up this PC](../guides/windows-settings.md) with `nova-nix pc`, run
-`nova-nix pc remove` first.
-
 ```powershell
 nova-nix self uninstall
 ```
 
-It says what it would remove and asks before it does. It keeps the store in
+It says what it would remove and asks before it does. If you
+[set up this PC](../guides/windows-settings.md) with `nova-nix pc`, it gives
+those settings back first. It keeps the store in
 `C:\nix`, so a later install finds everything you built or downloaded. To
 remove the store, your profiles and what nova-nix has downloaded as well:
 
@@ -88,7 +87,8 @@ nova-nix self uninstall --remove-store
 
 `nova-nix self uninstall --help` says what each removes and what it leaves.
 Removing nova-nix from Settings, Apps, Installed apps (Apps & features on
-Windows 10) keeps the store too, and leaves what `pc` changed as it is.
+Windows 10) keeps the store too, and leaves what `pc` changed as it is, so run
+`nova-nix pc remove` before you remove it there.
 
 After `--remove-store`, the `result` link the build left in the current folder
 leads into a store that is gone. This removes the link alone:

@@ -60,6 +60,7 @@ import Nix.Cli.Self.Windows.Plan
     binPathEntry,
     emptiedFolders,
     insideFolder,
+    keptByHandLines,
     linkHop,
     offDriveFolders,
     pathEntriesIn,
@@ -72,14 +73,16 @@ import Nix.Daemon.ServiceInstall (serviceInstalled)
 import Nix.Fetch.Cache (downloadCacheName)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, readCacheHome)
 import Nix.Logger (Logger, plainLogger)
+import Nix.Pc (Session (..), giveBackLeavingHandChanges)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.PathList (Variables)
 import Nix.Pc.Registry (valueText, withText)
 import Nix.Pc.Run (Purpose (..))
 import Nix.Pc.State (State (..), heldItems)
+import Nix.Pc.User (userSessionRefusal)
 import Nix.Pc.Win32 (Hive (..), keyThereIn, readValue, removeKeyTree, removeValue, tellSettingsChanged, writeValue)
-import Nix.Pc.Windows (readRecord, userPlaces, withPc)
-import Nix.Profile.Generation (ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
+import Nix.Pc.Windows (PcPlaces (..), removeRecord, userPlaces, withPcSession)
+import Nix.Profile.Generation (Changes (..), ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
 import qualified Nix.Profile.Generation as Profile
 import Nix.Store.Access (OwnStoreCheck (..), OwnStoreRefusal (..), checkOwnStore, mountedVolumeAt, storeNamesService)
 import Nix.Store.Tree (removeTree)
@@ -124,7 +127,11 @@ data Places = Places
     -- store root that cannot be read is no mark, and 'checkOwnStore' refuses
     -- it where the store is to be removed.
     placeEveryUser :: !(IO EveryUser),
-    placeSettings :: !(IO SettingsFound),
+    -- | Where @nova-nix pc@ keeps the user's settings, or why that cannot be
+    -- told.
+    placePc :: !(IO (Either Text PcPlaces)),
+    -- | Why the settings are not changed from this process, if they are not.
+    placePcRefusal :: !(IO (Maybe Text)),
     -- | Tell the running programs that the Path changed.
     placeTellPath :: !(IO ())
   }
@@ -175,7 +182,8 @@ thisMachine say = do
             placeFolders = readUserFolders,
             placeProgram = running,
             placeEveryUser = everyUserMarks,
-            placeSettings = pcSettings,
+            placePc = userPlaces,
+            placePcRefusal = userSessionRefusal,
             placeTellPath = tellSettingsChanged "Environment"
           }
   where
@@ -224,18 +232,21 @@ storeDirectory = "C:\\nix\\store"
 uninstallKey :: String
 uninstallKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nova-nix"
 
--- | What @nova-nix pc@ holds of this user's settings.
-pcSettings :: IO SettingsFound
-pcSettings =
-  userPlaces >>= \case
-    Left why -> pure (SettingsUnread why)
-    Right places ->
-      withPc ToLook places readRecord >>= \case
-        Nothing -> pure (SettingsUnread "another run of nova-nix pc is at work")
-        Just (Left why) -> pure (SettingsUnread why)
-        Just (Right state)
-          | null (heldItems (stateHeld state)), isNothing (statePending state) -> pure NoSettings
-          | otherwise -> pure HoldsSettings
+-- | What @nova-nix pc@ holds of this user's settings, and what giving it back
+-- would leave, which a dry run of that says.
+pcSettings :: Places -> IO SettingsFound
+pcSettings places =
+  try (placePc places >>= either (pure . Left) onPlaces) >>= \case
+    Left (failure :: IOException) -> pure (SettingsUnread (T.pack (displayException failure)))
+    Right found -> pure (either SettingsUnread id found)
+  where
+    onPlaces pc = withPcSession ToLook pc (const (pure ())) $ \session ->
+      sessionState session >>= traverse (heldIn session)
+    heldIn session state
+      | null (heldItems (stateHeld state)), isNothing (statePending state) = pure NoSettings
+      | otherwise = placePcRefusal places >>= maybe (preview session) (pure . refused)
+    preview session = either SettingsRefused HoldsSettings <$> giveBackLeavingHandChanges session DryRun
+    refused why = SettingsRefused (why <> "; run this command again in a window that does not run as administrator")
 
 -- ---------------------------------------------------------------------------
 -- The machine
@@ -255,7 +266,7 @@ machineAt say places = do
         machinePerform = \step ->
           try (perform say places letGo step) >>= \case
             Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
-            Right () -> pure (Right ()),
+            Right done -> pure done,
         machineLetGo = letGo
       }
 
@@ -286,7 +297,7 @@ look places fate = do
   listedAs <- for listed $ \folder -> do
     here <- samePlace folder root
     pure (if here then root else folder)
-  settings <- placeSettings places
+  settings <- pcSettings places
   running <- Dir.canonicalizePath (placeProgram places)
   storeAsFound <- Dir.canonicalizePath (placeStoreDir places)
   installed <- Dir.doesFileExist (programIn root)
@@ -381,14 +392,20 @@ hold places keep = do
         Just lock -> Right () <$ keep lock
     _ -> pure (Right ())
 
-perform :: (Text -> IO ()) -> Places -> IO () -> Step -> IO ()
+-- | Do a step, and answer why where it could not all be done without an
+-- exception.
+perform :: (Text -> IO ()) -> Places -> IO () -> Step -> IO (Either Text ())
 perform say places letGo = \case
-  RemoveStoreTree storeDir -> removeStore say storeDir
-  RemoveUserState ->
-    placeFolders places >>= \case
-      Left why -> say ("Left your profiles, fetches and downloads in place: " <> why)
-      Right folders -> removeUserState say (placeStoreDir places) folders
-  EditPath entries -> do
+  GiveSettingsBack -> giveSettingsBack say places
+  RemoveStoreTree storeDir -> done $ removeStore say storeDir
+  RemoveUserState -> runExceptT $ do
+    -- First, so that the folder it is in can be empty by the end.
+    record <- ExceptT (forgetSettings say places)
+    liftIO $
+      placeFolders places >>= \case
+        Left why -> say ("Left your profiles, fetches and downloads in place: " <> why)
+        Right folders -> removeUserState say (placeStoreDir places) record folders
+  EditPath entries -> done $ do
     let key = placeEnvironmentKey places
     value <- readValue key "Path"
     for_ value $ \old -> for_ (valueText old) $ \text -> do
@@ -397,8 +414,8 @@ perform say places letGo = \case
         then removeValue key "Path"
         else when (kept /= text) (writeValue key "Path" (withText kept old))
       placeTellPath places
-  RemoveFiles root -> removeFiles say root
-  UnlistApp -> do
+  RemoveFiles root -> done $ removeFiles say root
+  UnlistApp -> done $ do
     -- The entry may have been written again since the plan was made.
     let key = placeUninstallKey places
     listed <- listedFolder key
@@ -407,9 +424,45 @@ perform say places letGo = \case
       if here
         then removeKeyTree key
         else say ("The entry in Installed apps now names " <> T.pack folder <> ", and it stays.")
-  RemoveProgram root -> do
+  RemoveProgram root -> done $ do
     letGo
     removeProgram say (placeProgram places) root
+  where
+    done = fmap Right
+
+-- | What the user changed by hand stays theirs, and is named.
+giveSettingsBack :: (Text -> IO ()) -> Places -> IO (Either Text ())
+giveSettingsBack say places = placePc places >>= either (pure . Left) onPlaces
+  where
+    onPlaces pc =
+      withPcSession ToGoBack pc (traverse_ say) (`giveBackLeavingHandChanges` MakeChanges)
+        >>= traverse (named (recordFolder pc))
+    named record kept =
+      traverse_ say $
+        keptByHandLines kept
+          <> ["what was there before is kept in " <> T.pack record <> ", and nova-nix pc remove --force of a new install gives it back" | not (null kept)]
+
+-- | Remove the record of @nova-nix pc@, unless something of the user's
+-- depends on it, and the folder it was in once that holds nothing.  Answers
+-- the folder of the record where it stays, and fails where another run is at
+-- work on it, for the next run to look again.
+forgetSettings :: (Text -> IO ()) -> Places -> IO (Either Text (Maybe FilePath))
+forgetSettings say places = placePc places >>= either (pure . Left) onPlaces
+  where
+    onPlaces pc = do
+      let record = recordFolder pc
+          stays why = Right (Just record) <$ leftInPlace say record why
+      try (patiently say heldByAnother record (removeRecord pc)) >>= \case
+        Left (failure :: IOException) -> stays ("it cannot be removed: " <> T.pack (displayException failure))
+        Right (Left busy) -> pure (Left busy)
+        Right (Right (Just why)) -> stays (why <> ".")
+        -- The fetches are elsewhere where a variable names the cache folder,
+        -- and then nothing else removes this one.
+        Right (Right Nothing) -> Right Nothing <$ removeIfNothing (takeDirectory record)
+    removeIfNothing folder =
+      namesIn folder >>= \case
+        Right (Just []) -> removeEmptyWaiting say folder
+        _ -> pure ()
 
 -- | Remove what is at a path, a folder with all it holds and a link as
 -- itself, waiting for a program that has a part of it open.
@@ -442,13 +495,16 @@ removeStore say storeDir = do
 linkHops :: Int
 linkHops = 40
 
-removeUserState :: (Text -> IO ()) -> FilePath -> UserFolders -> IO ()
-removeUserState say storeDir folders = do
+removeUserState :: (Text -> IO ()) -> FilePath -> Maybe FilePath -> UserFolders -> IO ()
+removeUserState say storeDir record folders = do
   for_ (offDriveFolders folders) $ \folder -> leftInPlace say folder "it is not on a drive."
   for_ (onDrive (fetchCacheFolder folders)) $ \cache ->
     try (kindAt cache) >>= \case
       Left failure -> unopened cache failure
-      Right (Just TreeLink) -> removeWaiting say cache
+      Right (Just TreeLink)
+        -- The record that stays is reached through this link.
+        | any (insideFolder cache) record -> leftInPlace say cache "the record of nova-nix pc is still there through it."
+        | otherwise -> removeWaiting say cache
       Right _ -> removeOpened (cache </> "fetch")
   for_ (onDrive (NE.head (downloadCacheFolders folders))) $ \cache -> removeOpened (cache </> downloadCacheName)
   candidates <- profileLinks

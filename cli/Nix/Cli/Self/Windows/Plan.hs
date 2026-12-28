@@ -20,6 +20,7 @@ module Nix.Cli.Self.Windows.Plan
     Plan,
     planSteps,
     planNotes,
+    planPreviewNotes,
     Refusal (..),
     uninstallPlan,
 
@@ -29,6 +30,7 @@ module Nix.Cli.Self.Windows.Plan
     refusedLines,
     questionLines,
     finishedLines,
+    keptByHandLines,
 
     -- * The user's Path
     profilePathEntry,
@@ -98,11 +100,15 @@ data StoreFound
     StoreNotOurs !Text
   deriving (Eq, Show)
 
--- | Whether @nova-nix pc@ holds settings of this user's, which only it can
--- give back.
+-- | Whether @nova-nix pc@ holds settings of this user's, or a change that a
+-- stopped run left.
 data SettingsFound
   = NoSettings
-  | HoldsSettings
+  | -- | It holds some, and a line names each that stays because the user
+    -- changed it by hand.
+    HoldsSettings ![Text]
+  | -- | It holds some, which cannot be given back, and why.
+    SettingsRefused !Text
   | -- | Its record could not be read, and why.
     SettingsUnread !Text
   deriving (Eq, Show)
@@ -146,9 +152,13 @@ data Found = Found
 -- | One thing an uninstall does.  Each can be done again after it was cut
 -- short.
 data Step
-  = -- | The store directory, and its root folder once that holds nothing.
+  = -- | What @nova-nix pc@ set, as @pc remove@ gives it back, but that a
+    -- hand change that stays is no failure.
+    GiveSettingsBack
+  | -- | The store directory, and its root folder once that holds nothing.
     RemoveStoreTree !FilePath
-  | -- | The profiles, fetches and downloads kept for the user.
+  | -- | The profiles, fetches and downloads kept for the user, and the record
+    -- of @nova-nix pc@ where nothing of the user's depends on it.
     RemoveUserState
   | -- | Take these entries out of the user's Path.
     EditPath !(NonEmpty Text)
@@ -165,6 +175,8 @@ data Step
 data Plan = Plan
   { plannedSteps :: ![Step],
     plannedNotes :: ![Text],
+    -- | What to know of the settings before they are given back.
+    plannedByHand :: ![Text],
     -- | Whether this user had an install, as against a store or files alone.
     plannedInstall :: !Bool
   }
@@ -179,13 +191,19 @@ planSteps = plannedSteps
 planNotes :: Plan -> [Text]
 planNotes = plannedNotes
 
+-- | What to read before the answer: what will stay of the settings, and the
+-- notes.
+planPreviewNotes :: Plan -> [Text]
+planPreviewNotes plan = plannedByHand plan <> planNotes plan
+
 -- | A reason an uninstall changes nothing.
 data Refusal
   = -- | The install is for every user.
     InstalledForEveryUser
   | -- | The install's place holds something else.
     NotAnInstall !FilePath
-  | SettingsHeld
+  | -- | The settings that are to be given back first cannot be, and why.
+    SettingsNotGivenBack !Text
   | SettingsUnknown !Text
   | -- | The store is not this user's to remove.
     StoreUntrusted !Text
@@ -196,7 +214,7 @@ data Refusal
 
 -- | The plan of an uninstall, or every reason there is to refuse it.
 uninstallPlan :: StoreFate -> Found -> Either (NonEmpty Refusal) Plan
-uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (nonEmpty refusals)
+uninstallPlan fate found = maybe (Right (Plan steps notes byHand hasOwnInstall)) Left (nonEmpty refusals)
   where
     root = foundRoot found
     listedHere = maybe False (sameFolderPath root) (foundListed found)
@@ -205,9 +223,17 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
       PathNoText -> []
     hasOwnInstall = foundOwn found `elem` [HoldsInstall, EmptyFolder] || listedHere || any (samePathEntry (binPathEntry root)) pathEntries
     removesStore = fate == RemoveStore
+    -- What stays by hand of the settings that are held, where some are.
+    settingsKept = case foundSettings found of
+      HoldsSettings named -> Just named
+      _ -> Nothing
+    byHand = case settingsKept of
+      Just named@(_ : _) -> keptByHandLines named <> ["To have back what was there before, run nova-nix pc remove --force first."]
+      _ -> []
     steps =
       catMaybes
-        [ only (removesStore && foundStore found /= NoStoreRoot) (RemoveStoreTree (foundStoreDir found)),
+        [ GiveSettingsBack <$ settingsKept,
+          only (removesStore && foundStore found /= NoStoreRoot) (RemoveStoreTree (foundStoreDir found)),
           only removesStore RemoveUserState,
           EditPath <$> nonEmpty pathEntries,
           only (foundOwn found == HoldsInstall) (RemoveFiles root),
@@ -219,12 +245,10 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
         [ only (foundEveryUser found == HasEveryUser && (removesStore || not hasOwnInstall)) InstalledForEveryUser,
           -- A drive's root is never removed, whatever it holds.
           only (foundOwn found == HoldsSomethingElse || foundOwn found /= NoFolder && isDriveRoot root) (NotAnInstall root),
-          if null steps
-            then Nothing
-            else case foundSettings found of
-              NoSettings -> Nothing
-              HoldsSettings -> Just SettingsHeld
-              SettingsUnread why -> Just (SettingsUnknown why),
+          case foundSettings found of
+            SettingsRefused why -> Just (SettingsNotGivenBack why)
+            SettingsUnread why | not (null steps) -> Just (SettingsUnknown why)
+            _ -> Nothing,
           case foundStore found of
             StoreNotOurs why | removesStore -> Just (StoreUntrusted why)
             _ -> Nothing,
@@ -259,8 +283,9 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
 -- | A step as a line of the plan, of a dry run and of the progress.
 describeStep :: Step -> Text
 describeStep = \case
+  GiveSettingsBack -> "give back the settings nova-nix pc holds, but for what you changed by hand since"
   RemoveStoreTree store -> "remove the store in " <> T.pack store <> ", and " <> T.pack (Windows.takeDirectory store) <> " where nothing else is in it"
-  RemoveUserState -> "remove the profiles, fetches and downloads nova-nix keeps for you"
+  RemoveUserState -> "remove the profiles, fetches and downloads nova-nix keeps for you, and the record of nova-nix pc where nothing of yours depends on it"
   EditPath entries -> "take " <> T.intercalate " and " (toList entries) <> " out of your Path"
   RemoveFiles root -> "remove nova-nix's files in " <> T.pack root
   UnlistApp -> "remove nova-nix from Installed apps"
@@ -274,7 +299,7 @@ refusalText = \case
       <> scriptUninstall
       <> " -Daemon, from an elevated PowerShell"
   NotAnInstall root -> T.pack root <> " does not hold a nova-nix install; leaving it in place"
-  SettingsHeld -> "nova-nix pc holds settings of yours, which nothing can give back once nova-nix is gone; run nova-nix pc remove first"
+  SettingsNotGivenBack why -> "nova-nix pc holds settings of yours, which are to be given back first: " <> why
   SettingsUnknown why -> "whether nova-nix pc holds settings of yours cannot be told: " <> why
   StoreUntrusted why -> why
   RunsFromStore installed ->
@@ -287,7 +312,7 @@ refusedLines = refusedWith refusalText
 
 -- | The plan as it is shown before it is carried out.
 questionLines :: Plan -> [Text]
-questionLines plan = heading : map (("  " <>) . describeStep) (planSteps plan) <> planNotes plan
+questionLines plan = heading : map (("  " <>) . describeStep) (planSteps plan) <> planPreviewNotes plan
   where
     heading = if plannedInstall plan then "This removes nova-nix:" else "This will be done:"
 
@@ -299,6 +324,12 @@ finishedLines plan = done <> planNotes plan
     done
       | plannedInstall plan = ["nova-nix is uninstalled."]
       | otherwise = "Done:" : map (("  " <>) . describeStep) (planSteps plan)
+
+-- | What stays because the user changed it by hand, given a line for each.
+keptByHandLines :: [Text] -> [Text]
+keptByHandLines named
+  | null named = []
+  | otherwise = "these stay as you changed them:" : named
 
 -- ---------------------------------------------------------------------------
 -- The user's Path

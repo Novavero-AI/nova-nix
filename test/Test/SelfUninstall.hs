@@ -47,6 +47,7 @@ import Nix.Cli.Self.Windows.Plan
     pathEntriesIn,
     pathWithout,
     planNotes,
+    planPreviewNotes,
     planSteps,
     profilePathEntry,
     questionLines,
@@ -63,16 +64,28 @@ import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, throwTo, tryPutMVar)
-import Control.Exception (AsyncException (..), bracket, bracket_, try)
+import Control.Exception (AsyncException (..), IOException, bracket, bracket_, try)
 import Control.Monad (unless, void)
+import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
+import Data.Foldable (traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Maybe (isJust)
 import Nix.Cli.Self.Run (Machine (..), holdUnchanged)
 import Nix.Cli.Self.Windows (Places (..), installAt, machineAt)
-import Nix.Pc.Registry (expandingValue, textValue)
+import Nix.Pc (Session (..), giveBack, switchTo)
+import Nix.Pc.Compare (HandChanges (..))
+import Nix.Pc.Packages (Supply (..))
+import qualified Nix.Pc.Plan as Pc
+import Nix.Pc.ProfilePath (recordedPath)
+import Nix.Pc.Registry (dwordValue, expandingValue, recordedPlace, textValue)
+import qualified Nix.Pc.Run as PcRun
+import Nix.Pc.Windows (PcPlaces (..), withPcSession)
+import Nix.Store.Path (windowsStoreDir)
 import Nix.Pc.Win32 (keyThere, makeKey, readValue, removeKeyTree, writeValue)
 import qualified System.Directory as Dir
 import System.Environment (getEnv, getExecutablePath)
+import System.FileLock (SharedExclusive (..), tryLockFile, unlockFile)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import qualified System.Process as Proc
 import System.Win32.File (closeHandle, createFile, fILE_FLAG_BACKUP_SEMANTICS, fILE_SHARE_NONE, gENERIC_READ, oPEN_EXISTING)
@@ -134,9 +147,13 @@ plans =
     ("an entry for another folder stays", KeepStore, installed {foundListed = Just "D:\\nova-nix"}, Right [EditPath (profileEntry :| [binEntry]), RemoveFiles (T.unpack root), RemoveProgram (T.unpack root)]),
     ("an entry spelt another way is this one", KeepStore, installed {foundListed = Just "c:/users/U/appdata/local/programs/NOVA-NIX/"}, Right programSteps),
     ("a folder of something else", KeepStore, installed {foundOwn = HoldsSomethingElse}, Left [NotAnInstall (T.unpack root)]),
-    ("settings held", KeepStore, installed {foundSettings = HoldsSettings}, Left [SettingsHeld]),
+    ("settings held", KeepStore, installed {foundSettings = HoldsSettings []}, Right (GiveSettingsBack : programSteps)),
+    ("settings held, and the store to go", RemoveStore, installed {foundSettings = HoldsSettings []}, Right (GiveSettingsBack : storeSteps <> programSteps)),
+    ("settings held and nothing installed", KeepStore, bare {foundSettings = HoldsSettings []}, Right [GiveSettingsBack]),
+    ("settings that cannot be given back", KeepStore, installed {foundSettings = SettingsRefused "why"}, Left [SettingsNotGivenBack "why"]),
+    ("the same with nothing installed", KeepStore, bare {foundSettings = SettingsRefused "why"}, Left [SettingsNotGivenBack "why"]),
     ("settings unread", KeepStore, installed {foundSettings = SettingsUnread "why"}, Left [SettingsUnknown "why"]),
-    ("settings held and nothing installed", KeepStore, bare {foundSettings = HoldsSettings}, Right []),
+    ("settings unread and nothing installed", KeepStore, bare {foundSettings = SettingsUnread "why"}, Right []),
     ("a store of another's", RemoveStore, installed {foundStore = StoreNotOurs "why"}, Left [StoreUntrusted "why"]),
     ("a store of another's that is kept", KeepStore, installed {foundStore = StoreNotOurs "why"}, Right programSteps),
     ("an install for every user alone", KeepStore, bare {foundEveryUser = HasEveryUser}, Left [InstalledForEveryUser]),
@@ -148,8 +165,8 @@ plans =
     ("a Path that is no text", KeepStore, installed {foundPath = PathNoText}, Right [RemoveFiles (T.unpack root), UnlistApp, RemoveProgram (T.unpack root)]),
     ( "every reason at once",
       RemoveStore,
-      installed {foundOwn = HoldsSomethingElse, foundSettings = HoldsSettings, foundStore = StoreNotOurs "why", foundEveryUser = HasEveryUser},
-      Left [InstalledForEveryUser, NotAnInstall (T.unpack root), SettingsHeld, StoreUntrusted "why"]
+      installed {foundOwn = HoldsSomethingElse, foundSettings = SettingsRefused "why", foundStore = StoreNotOurs "why", foundEveryUser = HasEveryUser},
+      Left [InstalledForEveryUser, NotAnInstall (T.unpack root), SettingsNotGivenBack "why", StoreUntrusted "why"]
     )
   ]
 
@@ -167,6 +184,7 @@ data World = World
 
 applied :: World -> Step -> World
 applied world step = case step of
+  GiveSettingsBack -> found $ \f -> f {foundSettings = NoSettings}
   RemoveStoreTree _ -> found $ \f -> f {foundStore = NoStoreRoot}
   RemoveUserState -> world {worldUserState = False}
   EditPath entries -> found $ \f -> f {foundPath = without entries (foundPath f)}
@@ -201,8 +219,9 @@ genWorld = do
   listed <- QC.elements [Nothing, Just (T.unpack root), Just "D:\\nova-nix"]
   program <- QC.elements [FromElsewhere, FromStore Nothing]
   files <- QC.arbitrary
+  settings <- QC.elements [NoSettings, HoldsSettings []]
   World
-    installed {foundOwn = own, foundEveryUser = everyUser, foundStore = storeFound, foundPath = path, foundListed = listed, foundProgram = program}
+    installed {foundOwn = own, foundEveryUser = everyUser, foundStore = storeFound, foundPath = path, foundListed = listed, foundSettings = settings, foundProgram = program}
     (files && own == HoldsInstall)
     <$> QC.arbitrary
 
@@ -288,6 +307,13 @@ testSelfUninstall = do
             assertEqual "yes" [True, True, True] (map (agreed OnlyOnYes) ["y", "YES", " y\r"]),
             assertEqual "no" [False, False, False, False] (map (agreed OnlyOnYes) ["", "n", "yess", "sure"])
           ],
+      runTest "what stays by hand is read before the answer, with how to have the old back" $
+        let held named = installed {foundSettings = HoldsSettings named}
+            offered = any ("nova-nix pc remove --force" `T.isInfixOf`)
+         in assertEqual "named" True ("  the file x" `elem` questionsOf (held ["  the file x"]))
+              `andThen` assertEqual "in a dry run" True ("  the file x" `elem` planOf KeepStore (held ["  the file x"]) planPreviewNotes)
+              `andThen` assertEqual "the old" [True, False] (map (offered . questionsOf . held) [["  the file x"], []])
+              `andThen` assertEqual "not after" False (offered (planOf KeepStore (held ["  the file x"]) finishedLines)),
       runTest "a refusal names every reason" $
         assertEqual
           "lines"
@@ -298,7 +324,7 @@ testSelfUninstall = do
           "lines"
           [ "could not remove nova-nix from Installed apps: why",
             "Done:",
-            "  remove the profiles, fetches and downloads nova-nix keeps for you",
+            "  remove the profiles, fetches and downloads nova-nix keeps for you, and the record of nova-nix pc where nothing of yours depends on it",
             "Not done:",
             "  remove nova-nix from Installed apps",
             "  remove the program and the folder C:\\x",
@@ -417,9 +443,79 @@ placesIn base program =
       placeFolders = pure (Right (foldersIn base)),
       placeProgram = program,
       placeEveryUser = pure NoEveryUser,
-      placeSettings = pure NoSettings,
+      placePc = pure (Right (pcIn base)),
+      placePcRefusal = pure Nothing,
       placeTellPath = pure ()
     }
+
+-- | The profile folder of the test's settings, beside its folder.
+profileIn :: FilePath -> FilePath
+profileIn base = base <> "-profile"
+
+-- | The settings of a PC of the test's own, with the record where an uninstall
+-- removes the user's files.
+pcIn :: FilePath -> PcPlaces
+pcIn base = PcPlaces (profileIn base) (recordIn base) (T.pack testKey <> "\\pc\\")
+
+recordIn :: FilePath -> FilePath
+recordIn base = base </> "local\\nova-nix\\pc"
+
+-- | The file that the test's settings replace.
+replacedIn :: FilePath -> FilePath
+replacedIn base = profileIn base </> ".gitconfig"
+
+-- | Run a command of @nova-nix pc@ on those settings.
+onSettings :: PcRun.Purpose -> FilePath -> (Session IO -> IO (Either Text a)) -> IO (Either Text a)
+onSettings purpose base = withPcSession purpose (pcIn base) (const (pure ()))
+
+-- | Switch those settings to a file and a registry value, as @pc switch@
+-- does, in a session that is changed first.
+switchPc :: (Session IO -> Session IO) -> HandChanges -> FilePath -> IO (Either Text ())
+switchPc changed hand base =
+  onSettings PcRun.ToChange base (\session -> switchTo (changed session) noPackages hand plan MakeChanges)
+  where
+    plan =
+      Pc.Plan $
+        Pc.FileSetting (recordedPath ".gitconfig") "ours"
+          : [Pc.ValueSetting place (dwordValue 1) Pc.noAbout | Just place <- [recordedPlace "HKCU\\Software\\Example" "Setting"]]
+    noPackages =
+      Supply
+        { supplyStoreDir = windowsStoreDir,
+          supplyHas = \packages -> pure (packages, []),
+          supplyObtain = const (pure (Right ())),
+          supplyPrograms = const (pure (Right [])),
+          supplyKeep = \_ _ -> pure (Right ())
+        }
+
+-- | @pc remove@ on those settings.
+removePc :: FilePath -> IO (Either Text ())
+removePc base = onSettings PcRun.ToGoBack base (\session -> giveBack session LeaveHandChanges MakeChanges)
+
+-- | An install, with a file of the user's that is there to be replaced.
+installWithFile :: FilePath -> IO ()
+installWithFile base = do
+  install base
+  BS.writeFile (replacedIn base) "theirs"
+
+-- | An install, with a file of the user's that @pc switch@ replaced.
+installWithSettings :: FilePath -> IO (Either Text ())
+installWithSettings base = do
+  installWithFile base
+  switchPc id LeaveHandChanges base
+
+valueThere :: IO Bool
+valueThere = isJust <$> readValue (testKey <> "\\pc\\Software\\Example") "Setting"
+
+-- | The file that the settings replace, and whether their registry value is
+-- there.
+settingsAt :: FilePath -> IO (BS.ByteString, Bool)
+settingsAt base = (,) <$> BS.readFile (replacedIn base) <*> valueThere
+
+-- | What an uninstall shows before it asks.
+shownAt :: StoreFate -> Places -> IO Text
+shownAt fate places = do
+  machine <- machineAt (const (pure ())) places
+  either refusedLines (T.unlines . questionLines) . uninstallPlan fate <$> machineLook machine fate
 
 -- | Run a test on a new folder and a new key, both removed afterwards.
 onFolder :: String -> (FilePath -> IO a) -> IO a
@@ -428,13 +524,17 @@ onFolder name action = do
   let base = temporary </> ("nova-nix-uninstall-" <> name)
   here <- Dir.getCurrentDirectory
   let fresh = do
-        forceRemoveIfExists base
-        removeKeyTree testKey
+        clear
         Dir.createDirectory base
+        -- A look at the settings opens it, and every account has one.
+        Dir.createDirectory (profileIn base)
         makeKey testKey
       gone = do
         Dir.setCurrentDirectory here
+        clear
+      clear = do
         forceRemoveIfExists base
+        forceRemoveIfExists (profileIn base)
         removeKeyTree testKey
   bracket_ fresh gone (action base)
 
@@ -484,6 +584,10 @@ install base = do
   makeKey (testKey <> "\\listed")
   writeValue (testKey <> "\\listed") "InstallLocation" (textValue (T.pack (at "install")))
 
+-- | Whether a run said a line with this text.
+saidIn :: Text -> Either Text ([Text], Ended Step) -> Bool
+saidIn text = either (const False) (any (text `T.isInfixOf`) . fst)
+
 -- | Look, plan and carry out, as the command does.
 uninstallAt :: StoreFate -> Places -> IO (Either Text ([Text], Ended Step))
 uninstallAt fate places = do
@@ -532,6 +636,190 @@ testSelfUninstallIO = do
             `andThen` assertEqual "gone" (replicate 6 False) gone
             `andThen` assertEqual "stays" [True, True] stays
             `andThen` assertEqual "again" (Right Finished) (snd <$> again),
+      runTestM "settings are given back first, and with the store their record goes" . onFolder "settings" $ \base -> do
+        switched <- installWithSettings base
+        set <- settingsAt base
+        ran <- uninstallAt RemoveStore (placesIn base elsewhere)
+        given <- settingsAt base
+        left <- entryThere (base </> "local\\nova-nix")
+        pure $
+          assertEqual "switched" (Right (), ("ours", True)) (switched, set)
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "said" True (saidIn "given back: 2 of 2 settings" ran)
+            `andThen` assertEqual "given back" ("theirs", False) given
+            `andThen` assertEqual "nova-nix's folder" False left,
+      runTestM "what was changed by hand is named before the answer, stays and keeps the record" . onFolder "by-hand" $ \base -> do
+        switched <- installWithSettings base
+        BS.writeFile (replacedIn base) "mine now"
+        shown <- shownAt RemoveStore (placesIn base elsewhere)
+        ran <- uninstallAt RemoveStore (placesIn base elsewhere)
+        given <- settingsAt base
+        stays <- entryThere (recordIn base </> "state.json")
+        gone <- mapM (entryThere . (base </>)) ["install", "nix", "local\\nova-nix\\fetch"]
+        again <- uninstallAt RemoveStore (placesIn base elsewhere)
+        pure $
+          assertEqual "switched" (Right ()) switched
+            `andThen` assertEqual "shown" [True, True] (map (`T.isInfixOf` shown) [".gitconfig: somebody changed it", "nova-nix pc remove --force"])
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "named" True (saidIn ".gitconfig: somebody changed it" ran)
+            `andThen` assertEqual "where the old is" True (saidIn ("kept in " <> T.pack (recordIn base)) ran)
+            `andThen` assertEqual "why the record stays" True (saidIn "records settings" ran)
+            `andThen` assertEqual "left" ("mine now", False) given
+            `andThen` assertEqual "record" True stays
+            `andThen` assertEqual "gone" [False, False, False] gone
+            `andThen` assertEqual "again" (Right Finished) (snd <$> again),
+      runTestM "a file that a switch replaced by force is kept, with the record" . onFolder "kept-file" $ \base -> do
+        switched <- installWithSettings base
+        BS.writeFile (replacedIn base) "mine now"
+        forced <- switchPc id ReplaceHandChanges base
+        ran <- uninstallAt RemoveStore (placesIn base elsewhere)
+        given <- settingsAt base
+        let originals = recordIn base </> "originals"
+        kept <- Dir.listDirectory originals >>= mapM (BS.readFile . (originals </>))
+        pure $
+          assertEqual "switched" [Right (), Right ()] [switched, forced]
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "said" True (saidIn "originals holds files of yours" ran)
+            `andThen` assertEqual "given back" ("theirs", False) given
+            `andThen` assertEqual "kept" ["mine now"] kept,
+      runTestM "a setting that cannot be given back is refused, and stops a run that meets it" . onFolder "stuck" $ \base -> do
+        switched <- installWithSettings base
+        Dir.removeFile (replacedIn base)
+        Dir.createDirectory (replacedIn base)
+        path <- readValue testKey "Path"
+        refused <- uninstallAt RemoveStore (placesIn base elsewhere)
+        untouched <- valueThere
+        stays <- mapM (entryThere . (base </>)) ["install\\share\\data", "nix\\store\\abc-hello", "home\\.nix-profile"]
+        pathAfter <- readValue testKey "Path"
+        machine <- machineAt (const (pure ())) (placesIn base elsewhere)
+        stopped <- machinePerform machine GiveSettingsBack
+        Dir.removeDirectory (replacedIn base)
+        BS.writeFile (replacedIn base) "ours"
+        ran <- uninstallAt RemoveStore (placesIn base elsewhere)
+        given <- settingsAt base
+        pure $
+          assertEqual "switched" (Right ()) switched
+            `andThen` assertEqual "refused" True (either (".gitconfig: a folder is there" `T.isInfixOf`) (const False) refused)
+            `andThen` assertEqual "nothing changed" (True, [True, True, True], path) (untouched, stays, pathAfter)
+            `andThen` assertEqual "stops" True (either (".gitconfig" `T.isInfixOf`) (const False) stopped)
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "given back" ("theirs", False) given,
+      runTestM "a change that a stopped run left is taken back" . onFolder "pending" $ \base -> do
+        installWithFile base
+        let stopping session =
+              session {sessionMachine = (sessionMachine session) {PcRun.flushRegistry = liftIO (ioError (userError "stopped"))}}
+        stopped <- try (switchPc stopping LeaveHandChanges base) :: IO (Either IOException (Either Text ()))
+        left <- settingsAt base
+        ran <- uninstallAt KeepStore (placesIn base elsewhere)
+        given <- settingsAt base
+        pure $
+          assertEqual "stopped" True (either (const True) (const False) stopped)
+            `andThen` assertEqual "left" ("ours", True) left
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "taken back" True (saidIn "is taken back first" ran)
+            `andThen` assertEqual "given back" ("theirs", False) given,
+      runTestM "a window that takes no change of settings is refused only where there are some" . onFolder "window" $ \base -> do
+        let places = (placesIn base elsewhere) {placePcRefusal = pure (Just "not from this window")}
+        switched <- installWithSettings base
+        refused <- uninstallAt KeepStore places
+        stays <- entryThere (base </> "install\\share\\data")
+        removed <- removePc base
+        ran <- uninstallAt KeepStore places
+        pure $
+          assertEqual "switched" (Right ()) switched
+            `andThen` assertEqual "refused" True (either ("not from this window; run this command again in a window that does not run as administrator" `T.isInfixOf`) (const False) refused)
+            `andThen` assertEqual "stays" True stays
+            `andThen` assertEqual "removed" (Right ()) removed
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran),
+      runTestM "a record that cannot be read is refused" . onFolder "unread" $ \base -> do
+        switched <- installWithSettings base
+        BS.writeFile (recordIn base </> "state.json") "{"
+        damaged <- uninstallAt KeepStore (placesIn base elsewhere)
+        -- Something is there, and it is no folder that can be looked into.
+        Dir.removeDirectoryRecursive (recordIn base)
+        file (recordIn base)
+        unopened <- uninstallAt KeepStore (placesIn base elsewhere)
+        stays <- entryThere (base </> "install\\share\\data")
+        pure $
+          assertEqual "switched" (Right ()) switched
+            `andThen` assertEqual "refused" [True, True] (map (either ("cannot be told" `T.isInfixOf`) (const False)) [damaged, unopened])
+            `andThen` assertEqual "stays" True stays,
+      runTestM "a record whose removal was cut short goes" . onFolder "cut-record" $ \base -> do
+        switched <- installWithSettings base
+        removed <- removePc base
+        Dir.removeDirectoryRecursive (recordIn base </> "contents")
+        first <- uninstallAt RemoveStore (placesIn base elsewhere)
+        gone <- entryThere (base </> "local\\nova-nix")
+        Dir.createDirectoryIfMissing True (recordIn base)
+        file (recordIn base </> "lock")
+        second <- uninstallAt RemoveStore (placesIn base elsewhere)
+        goneToo <- entryThere (base </> "local\\nova-nix")
+        pure $
+          assertEqual "set and removed" (Right (), Right ()) (switched, removed)
+            `andThen` assertEqual "ran" [Right Finished, Right Finished] (map (fmap snd) [first, second])
+            `andThen` assertEqual "gone" [False, False] [gone, goneToo],
+      runTestM "another run at work on the record stops the run, which the next one finishes" . onFolder "busy" $ \base -> do
+        switched <- installWithSettings base
+        removed <- removePc base
+        machine <- machineAt (const (pure ())) (placesIn base elsewhere)
+        (refused, stopped) <-
+          bracket (tryLockFile (recordIn base </> "lock") Exclusive) (traverse_ unlockFile) . const $
+            (,) <$> uninstallAt RemoveStore (placesIn base elsewhere) <*> machinePerform machine RemoveUserState
+        stays <- entryThere (base </> "local\\nova-nix\\fetch\\data")
+        ran <- uninstallAt RemoveStore (placesIn base elsewhere)
+        pure $
+          assertEqual "set and removed" (Right (), Right ()) (switched, removed)
+            `andThen` assertEqual "refused" True (either ("is at work" `T.isInfixOf`) (const False) refused)
+            `andThen` assertEqual "stopped" (Left "another run of nova-nix pc is at work") stopped
+            `andThen` assertEqual "stays" True stays
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran),
+      runTestM "a record that cannot be removed is waited for and named" . onFolder "held-record" $ \base -> do
+        switched <- installWithSettings base
+        removed <- removePc base
+        ran <-
+          bracket (holdAlone (recordIn base </> "generations")) closeHandle . const $
+            uninstallAt RemoveStore (placesIn base elsewhere)
+        stays <- entryThere (recordIn base </> "state.json")
+        pure $
+          assertEqual "set and removed" (Right (), Right ()) (switched, removed)
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "said" [True, True] [saidIn "Waiting for another program" ran, saidIn "it cannot be removed" ran]
+            `andThen` assertEqual "record" True stays,
+      runTestM "a link to nova-nix's folder stays while the record is there through it" . onFolder "linked-record" $ \base -> do
+        let folder = base </> "local\\nova-nix"
+        installWithFile base
+        Dir.renameDirectory folder (base </> "moved")
+        junction folder (base </> "moved")
+        switched <- switchPc id LeaveHandChanges base
+        BS.writeFile (replacedIn base) "mine now"
+        kept <- uninstallAt RemoveStore (placesIn base elsewhere)
+        stays <- mapM entryThere [folder, recordIn base </> "state.json"]
+        -- The user takes the change back, so nothing keeps the record.
+        BS.writeFile (replacedIn base) "ours"
+        removed <- removePc base
+        gone <- uninstallAt RemoveStore (placesIn base elsewhere)
+        linked <- entryThere folder
+        pure $
+          assertEqual "set and removed" (Right (), Right ()) (switched, removed)
+            `andThen` assertEqual "ran" [Right Finished, Right Finished] (map (fmap snd) [kept, gone])
+            `andThen` assertEqual "said" True (saidIn "still there through it" kept)
+            `andThen` assertEqual "stays" [True, True] stays
+            `andThen` assertEqual "linked with no record" False linked,
+      runTestM "nova-nix's folder goes where the fetches are elsewhere" . onFolder "fetches-elsewhere" $ \base -> do
+        switched <- installWithSettings base
+        Dir.removeDirectoryRecursive (base </> "local\\nova-nix\\fetch")
+        let folders =
+              userFolders
+                (base </> "other\\nova-nix\\fetch")
+                (MadeInNix (base </> "local\\nix\\cache"))
+                (base </> "home")
+                (MadeInNix (base </> "local\\nix\\state"))
+        ran <- uninstallAt RemoveStore (placesIn base elsewhere) {placeFolders = pure (Right folders)}
+        left <- entryThere (base </> "local\\nova-nix")
+        pure $
+          assertEqual "switched" (Right ()) switched
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "gone" False left,
       runTestM "a store that another account may change is refused before anything goes" . onFolder "refused" $ \base -> do
         install base
         Proc.callProcess "icacls" [base </> "nix\\store\\abc-hello", "/grant", "*S-1-1-0:(W)", "/q"]

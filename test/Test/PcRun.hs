@@ -271,6 +271,22 @@ testPcCommands = do
                 (closing (commanded (byHand underSettings) (removed LeaveHandChanges)))
               `andThen` assertEqual "the rest" (Right (), ["given back: 1 of 1 settings"]) (closing (commanded partly (removed ReplaceHandChanges)))
               `andThen` assertEqual "as before, then" (foundOn mine) (foundOn (after partly (removed ReplaceHandChanges))),
+      runTest "a removal that lets hand changes stay names them, and fails on anything else that stays" $
+        let answered changes world = runOn NoTrouble world (Command.giveBackLeavingHandChanges worldSession changes)
+            blocked world = world {worldFiles = Map.delete file (worldFiles world), worldFolders = Set.insert file (worldFolders world)}
+            valuesChanged world =
+              let registry = worldRegistry world
+               in world {worldRegistry = registry {registryValues = textValue "theirs" <$ registryValues registry}}
+            failed = maybe False isLeft
+         in allFailures
+              [ assertEqual "none" (Just (Right [])) (fst (answered changes underSettings))
+                  `andThen` assertEqual "by hand" (Just (Right [namedByHand])) (fst (answered changes (byHand underSettings)))
+                  `andThen` assertEqual "cannot" True (failed (fst (answered changes (blocked underSettings))))
+                  `andThen` assertEqual "both" True (failed (fst (answered changes (blocked (valuesChanged underSettings)))))
+              | changes <- [MakeChanges, DryRun]
+              ]
+              `andThen` assertEqual "a dry run changes nothing" (viewOf underSettings) (viewOf (snd (answered DryRun underSettings)))
+              `andThen` assertEqual "a change under way" (Just (Right [])) (fst (answered DryRun (lastStop mine (switched settings worldSession)))),
       runTest "a folder that a program works in is named, and a later removal takes it" $
         let made = after mine (switched (Plan [FileSetting (recordedPath "d\\a") "2"]))
             inUse = made {worldInUse = Set.singleton (FolderContainer (recordedPath "d"))}

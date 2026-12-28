@@ -11,8 +11,9 @@
   A dry run has to change nothing, and so does an uninstall that nobody can be
   asked about. An uninstall that a file held open stops has to say so and leave
   an install that the next run removes. Without --remove-store the store stays,
-  and with it nothing of nova-nix does. No file of the program may be left
-  where the program deleted itself.
+  and with it nothing of nova-nix does. A setting that nova-nix pc holds is
+  given back. No file of the program may be left where the program deleted
+  itself.
 
 .PARAMETER Release
   The folder with the bin and share of the nova-nix to install.
@@ -37,6 +38,8 @@ $root = Join-Path $programs 'nova-nix'
 $program = Join-Path $root 'bin\nova-nix.exe'
 $app = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
 $work = Join-Path ([IO.Path]::GetTempPath()) 'nova-nix-check-uninstall'
+$key = 'HKCU:\Software\nova-nix-check-uninstall'
+$record = Join-Path $env:LOCALAPPDATA 'nova-nix\pc'
 
 # The installer runs as a user runs it, in Windows PowerShell.
 function Install-Release {
@@ -82,7 +85,7 @@ function Assert-NoLeftover {
   throw "left behind: $($left.FullName -join ', ')"
 }
 
-Assert-There @($root, $app, $work, 'C:\nix') $false
+Assert-There @($root, $app, $work, $key, $record, 'C:\nix') $false
 
 # The release as its archive holds it, with the list of hashes beside it.
 $unpacked = Join-Path $work $archive
@@ -119,10 +122,15 @@ Assert-There @($added) $true
 Assert-Equal 'the Path after the uninstall' $before (Get-PathValue)
 Assert-NoLeftover
 
-# Over the store that stayed.
+# Over the store that stayed, with a setting that nova-nix pc holds.
 Install-Release
-Assert-Uninstall 0 @('--yes', '--remove-store') @('nova-nix is uninstalled.')
-Assert-There @($root, $app, 'C:\nix') $false
+$plan = Join-Path $work 'pc.nix'
+[IO.File]::WriteAllText($plan, '{ form = "pc-1"; changes = [ { kind = "registry"; key = "HKCU\\Software\\nova-nix-check-uninstall"; name = "Setting"; type = "dword"; value = 1; } ]; }')
+& $program --store C:\nix\store pc switch $plan | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "pc switch exited $LASTEXITCODE" }
+Assert-There @($key, $record) $true
+Assert-Uninstall 0 @('--yes', '--remove-store') @('give back the settings nova-nix pc holds', 'nova-nix is uninstalled.')
+Assert-There @($root, $app, $key, $record, 'C:\nix') $false
 Assert-Equal 'the Path after the uninstall with the store' $before (Get-PathValue)
 Assert-NoLeftover
 Remove-Item -LiteralPath $work -Recurse -Force
