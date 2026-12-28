@@ -7,6 +7,7 @@
 module Nix.Cli.Release
   ( -- * Releases
     releaseName,
+    saidRelease,
     parseRelease,
     releaseOfTag,
     releaseFile,
@@ -35,6 +36,7 @@ module Nix.Cli.Release
 where
 
 import Control.Exception (IOException, displayException, try)
+import Control.Monad ((>=>))
 import Data.Bits (toIntegralSized)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -69,6 +71,10 @@ import Text.Read (readMaybe)
 -- | A release as @nova-nix --version@ prints it.
 releaseName :: Version -> Text
 releaseName version = novaNixVersionPrefix <> T.pack (showVersion version)
+
+-- | The version of the release that a name is of, as a service says its own.
+saidRelease :: Text -> Maybe Version
+saidRelease = T.stripPrefix novaNixVersionPrefix >=> parseRelease
 
 -- | The version a person names: numbers between dots, with or without the
 -- @v@ that a release's tag starts with.

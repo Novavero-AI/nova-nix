@@ -61,9 +61,16 @@ Expand-Archive nova-nix-windows-x64.zip -DestinationPath .
 .\nova-nix-windows-x64\bin\nova-nix.exe self install
 ```
 
-It says what it would do and asks first; with `--help` it says more. Open a new
-terminal afterwards. The unpacked folder and the two downloads can then be
-deleted.
+To install for every user of the machine, run it with `--daemon`, in a terminal
+started as an administrator:
+
+```powershell
+.\nova-nix-windows-x64\bin\nova-nix.exe self install --daemon
+```
+
+Either way it says what it would do and asks first; with `--help` it says more.
+Open a new terminal afterwards. The unpacked folder and the two downloads can
+then be deleted.
 
 ```console
 > nova-nix eval --expr '1 + 2'

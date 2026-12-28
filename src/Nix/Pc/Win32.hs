@@ -23,6 +23,7 @@ module Nix.Pc.Win32
     -- * Any registry
     Hive (..),
     keyThereIn,
+    makeKeyIn,
     readValueIn,
     peekValueIn,
     writeValueIn,
@@ -117,8 +118,12 @@ removeKeyTreeIn hive path = do
 
 -- | Make a key in one that is there.
 makeKey :: String -> IO ()
-makeKey path = withCWString path $ \cPath -> alloca $ \keyOut -> do
-  failUnlessSuccess "RegCreateKeyExW" (c_RegCreateKeyExW currentUser cPath 0 nullPtr 0 kEY_QUERY_VALUE nullPtr keyOut nullPtr)
+makeKey = makeKeyIn UserHive
+
+-- | 'makeKey' below any root.
+makeKeyIn :: Hive -> String -> IO ()
+makeKeyIn hive path = withCWString path $ \cPath -> alloca $ \keyOut -> do
+  failUnlessSuccess "RegCreateKeyExW" (c_RegCreateKeyExW (hiveHandle hive) cPath 0 nullPtr 0 kEY_QUERY_VALUE nullPtr keyOut nullPtr)
   peek keyOut >>= closeKey
 
 -- | Remove a key, if it is there and has no key and no value in it.
