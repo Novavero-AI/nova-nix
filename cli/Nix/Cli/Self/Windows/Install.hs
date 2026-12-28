@@ -49,7 +49,7 @@ import Nix.Cli.Self.Windows.InstallPlan
     ownStoreText,
     symlinkWarning,
   )
-import Nix.Cli.Self.Windows.Plan (Place (..), binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
+import Nix.Cli.Self.Windows.Plan (Audience (..), Place (..), binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
 import Nix.Pc.PathList (Variables)
 import Nix.Pc.Registry (dwordValue, expandingValue, valueText)
 import Nix.Pc.Win32 (Hive (..), makeKey, peekValueIn, readValue, tellSettingsChanged, writeValue)
@@ -88,7 +88,7 @@ thisMachine :: Scope -> Version -> (Text -> IO ()) -> IO (Either Text (Machine (
 thisMachine scope version say = runExceptT $ do
   found <- case scope of
     StoreOnly -> pure Nothing
-    WholeInstall -> Just <$> ExceptT findInstall
+    WholeInstall -> Just <$> ExceptT (findInstall OneUser)
   variables <- liftIO userPathVariables
   liftIO . machineAt say $
     Places
@@ -186,7 +186,7 @@ lookInstall places (root, running) = do
   path <- readValue (placeEnvironmentKey places) "Path"
   let wanted = [profilePathEntry, binPathEntry root]
       lacking text = filter (`notElem` pathEntriesIn (placeVariables places) wanted text) wanted
-  listed <- listedFolder (placeUninstallKey places)
+  listed <- listedFolder UserHive (placeUninstallKey places)
   elsewhere <- maybe (pure Nothing) (installBeside root) listed
   pure
     InstallFolder

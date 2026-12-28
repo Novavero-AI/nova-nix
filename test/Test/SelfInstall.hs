@@ -42,6 +42,7 @@ import Nix.Cli.Self.Windows.InstallPlan
     refusalText,
   )
 import qualified Nix.Cli.Self.Windows.Plan as Uninstall
+import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Pc.Registry (dwordValue, textValue)
 import Nix.Profile.Generation (Changes (..))
 import Nix.Store.Access (OwnStorePart (..), OwnStoreRefusal (..))
@@ -203,13 +204,14 @@ installedIn from world = either (const world) (foldl' applied world . planSteps)
 
 -- | An uninstall with the store, over the same machine.
 uninstalledIn :: World -> World
-uninstalledIn world = either (const world) (foldl' removed world . Uninstall.planSteps) (Uninstall.uninstallPlan Uninstall.RemoveStore found)
+uninstalledIn world = either (const world) (foldl' removed world . Uninstall.planSteps) (Uninstall.uninstallPlan Uninstall.OneUser Uninstall.RemoveStore found)
   where
     found =
       Uninstall.Found
         { Uninstall.foundRoot = installFolder,
           Uninstall.foundOwn = maybe Uninstall.NoFolder (const Uninstall.HoldsInstall) (worldFiles world),
-          Uninstall.foundEveryUser = NoEveryUser,
+          Uninstall.foundOtherInstall = False,
+          Uninstall.foundService = Right (Described [] []),
           Uninstall.foundStoreDir = store,
           Uninstall.foundStore = if worldStore world == NoRoot then Uninstall.NoStoreRoot else Uninstall.RootWithoutStore,
           Uninstall.foundPath = Uninstall.PathEntries (filter (`elem` worldPath world) [profileEntry, binEntry]),
@@ -219,9 +221,10 @@ uninstalledIn world = either (const world) (foldl' removed world . Uninstall.pla
         }
     removed now = \case
       Uninstall.GiveSettingsBack -> now
+      Uninstall.TakeDownService -> now
       Uninstall.RemoveStoreTree _ -> now {worldStore = NoRoot}
       Uninstall.RemoveUserState -> now
-      Uninstall.EditPath entries -> now {worldPath = filter (`notElem` NE.toList entries) (worldPath now)}
+      Uninstall.EditPath _ entries -> now {worldPath = filter (`notElem` NE.toList entries) (worldPath now)}
       Uninstall.RemoveFiles _ -> now
       Uninstall.UnlistApp -> now {worldListing = Nothing}
       Uninstall.RemoveProgram _ -> now {worldFiles = Nothing, worldScript = False}
@@ -376,7 +379,7 @@ testSelfInstall = do
             said nothingLines RootProtected ["C:\\nix already has the access list of your store; nothing was changed."],
             assertEqual
               "every user"
-              "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with install.ps1 of https://github.com/Novavero-AI/install-nova-nix with -Uninstall -Daemon, from an elevated PowerShell, before setting up a store of your own"
+              "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon, from a terminal started as an administrator, before setting up a store of your own"
               (refusalText InstalledForEveryUser)
           ],
       runTest "a question that takes nothing away takes Enter for yes" $
@@ -454,7 +457,7 @@ run places = do
   case planned found of
     Left refusals -> pure (Left (T.intercalate "\n" (map refusalText (NE.toList refusals))))
     Right plan -> do
-      held <- holdUnchanged machine () planned (Right plan)
+      held <- holdUnchanged machine () (fmap planSteps . planned) (planSteps plan)
       case held of
         Left why -> pure (Left why)
         Right () -> do

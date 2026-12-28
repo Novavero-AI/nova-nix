@@ -29,17 +29,17 @@ data Machine asked found step = Machine
     machineLetGo :: !(IO ())
   }
 
--- | Hold the machine and look at it again, and answer why the plan that was
--- shown is not to be carried out: the machine cannot be held, or a look at it
--- as it is held plans something else.
-holdUnchanged :: (Eq plan) => Machine asked found step -> asked -> (found -> plan) -> plan -> IO (Either Text ())
+-- | Hold the machine and look at it again, and answer why the steps of the
+-- plan that was shown are not to be carried out: the machine cannot be held,
+-- or a look at it as it is held plans other steps or refuses.
+holdUnchanged :: (Eq step) => Machine asked found step -> asked -> (found -> Either refusal [step]) -> [step] -> IO (Either Text ())
 holdUnchanged machine asked planned shown =
   machineHold machine >>= \case
     Left why -> pure (Left why)
     Right () -> do
       found <- machineLook machine asked
       pure $
-        if planned found == shown
+        if either (const False) (== shown) (planned found)
           then Right ()
           else Left "something changed meanwhile, and nothing was changed; run the command again"
 

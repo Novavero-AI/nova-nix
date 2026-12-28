@@ -1,14 +1,16 @@
 <#
 .SYNOPSIS
-  Fails unless nova-nix self uninstall removes an install for one user, what it
-  was asked to remove alone, and nova-nix self install installs the release it
-  is part of, over nothing and over an install that the installer made.
+  Fails unless nova-nix self uninstall removes an install for one user, or for
+  every user, what it was asked to remove alone, and nova-nix self install
+  installs the release it is part of, over nothing and over an install that the
+  installer made.
 
 .DESCRIPTION
   Installs a nova-nix for the account that runs the script, with the installer
-  and with the program itself, and removes it with the program. Both set up
-  C:\nix, which the script removes at the end, so it is for a machine that is
-  thrown away.
+  and with the program itself, and one for every user with the installer, and
+  removes each with the program. They set up C:\nix, which the script removes
+  at the end, so it is for a machine that is thrown away, and the process has
+  to be elevated.
 
   A dry run of the uninstall has to change nothing, and so does an uninstall
   that nobody can be asked about. An uninstall that a file held open stops has
@@ -22,6 +24,12 @@
   from inside it that has nothing to do. The entry's own command line removes
   it. An install over one of the installer's takes away what its release has
   no more.
+
+  An uninstall of the install for every user has to leave nothing of the
+  service, its build accounts and groups, the folder in Program Files, the
+  machine's two Path entries or the entry in Installed apps. Without
+  --remove-store the store stays and is the account's own, and with it C:\nix
+  goes.
 
 .PARAMETER Release
   The folder with the bin and share of the nova-nix to install.
@@ -45,6 +53,10 @@ $programs = Join-Path $env:LOCALAPPDATA 'Programs'
 $root = Join-Path $programs 'nova-nix'
 $program = Join-Path $root 'bin\nova-nix.exe'
 $app = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+$sharedRoot = Join-Path $env:ProgramW6432 'nova-nix'
+$sharedProgram = Join-Path $sharedRoot 'bin\nova-nix.exe'
+$sharedApp = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+$settings = Join-Path $env:ProgramData 'nix'
 $work = Join-Path ([IO.Path]::GetTempPath()) 'nova-nix-check-self'
 $key = 'HKCU:\Software\nova-nix-check-self'
 $record = Join-Path $env:LOCALAPPDATA 'nova-nix\pc'
@@ -61,14 +73,26 @@ function Compress-Release([string]$From) {
 }
 
 # The installer runs as a user runs it, in Windows PowerShell.
-function Install-Release([string]$From = $work) {
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Convert-Path -LiteralPath $Installer) -From $From | Out-Host
+function Install-Release([string]$From = $work, [switch]$EveryUser) {
+  $scope = @(if ($EveryUser) { '-Daemon' })
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Convert-Path -LiteralPath $Installer) -From $From @scope | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "the installer exited $LASTEXITCODE" }
 }
 
-# The user's Path, as it is written.
-function Get-PathValue {
-  (Get-Item -LiteralPath 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+# The Path of the user, or of the machine, as it is written.
+function Get-PathValue([string]$Key = 'HKCU:\Environment') {
+  (Get-Item -LiteralPath $Key).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+}
+
+function Get-MachinePathValue {
+  Get-PathValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+}
+
+# The services, build accounts and groups of an install for every user.
+function Get-ServiceParts {
+  @(Get-Service -Name 'nova-nix*' | ForEach-Object Name) +
+  @(Get-LocalUser | Where-Object Name -Match '^nix(bld|fod)\d+$' | ForEach-Object Name) +
+  @(Get-LocalGroup | Where-Object Name -In 'nixbld', 'nixfod' | ForEach-Object Name)
 }
 
 # Run a self command and hold it to its exit code and to texts it has to print.
@@ -94,10 +118,10 @@ function Assert-There([string[]]$Paths, [bool]$There) {
 
 # The copy that deletes the program, and the program it renamed, go a moment
 # after the command ends.
-function Assert-NoLeftover {
+function Assert-NoLeftover([string]$Folder = $programs) {
   $deadline = (Get-Date).AddSeconds(30)
   do {
-    $left = @(Get-ChildItem -LiteralPath $programs -Filter '.nova-nix-removed-*' -Force)
+    $left = @(Get-ChildItem -LiteralPath $Folder -Filter '.nova-nix-removed-*' -Force)
     if ($left.Count -eq 0) { return }
     Start-Sleep -Milliseconds 100
   } while ((Get-Date) -lt $deadline)
@@ -127,7 +151,7 @@ function Assert-Installed([string]$Version) {
   Assert-Equal 'the nova-nix that a new session finds' $program $found
 }
 
-Assert-There @($root, $app, $work, $key, $record, 'C:\nix') $false
+Assert-There @($root, $app, $sharedRoot, $sharedApp, $settings, $work, $key, $record, 'C:\nix') $false
 
 # The release as its archive holds it. The publish workflow makes the notices
 # from its build's plan, so a file stands in for them here.
@@ -143,6 +167,7 @@ Compress-Release $work
 $before = Get-PathValue
 Install-Release
 $installed = Get-PathValue
+Assert-Self 1 @('uninstall', '--daemon', '--yes') @('nova-nix self uninstall removes the one for you')
 [IO.File]::WriteAllText((Join-Path $work 'added'), 'kept in the store')
 $added = "$(& $program store add --store C:\nix\store (Join-Path $work 'added'))".Trim()
 if ($LASTEXITCODE -ne 0) { throw "store add exited $LASTEXITCODE" }
@@ -209,4 +234,37 @@ Assert-Installed $version
 Assert-Self 0 @('uninstall', '--yes', '--remove-store') @('nova-nix is uninstalled.')
 Assert-There @($root, $app, 'C:\nix') $false
 Assert-NoLeftover
+
+# For every user, over an install of the installer's.
+$machinePath = Get-MachinePathValue
+Install-Release -EveryUser
+$sharedPath = Get-MachinePathValue
+$running = "$((Get-Service -Name nova-nix).Status)"
+$added = "$(& $sharedProgram store add --store daemon (Join-Path $work 'added'))".Trim()
+if ($LASTEXITCODE -ne 0) { throw "store add exited $LASTEXITCODE" }
+
+Assert-Self 1 @('uninstall', '--yes') @('nova-nix self uninstall --daemon') $sharedProgram
+Assert-Self 0 @('uninstall', '--daemon', '--dry-run', '--remove-store') @('Nothing was changed.', 'take down the service nova-nix', 'stopping the service nova-nix', 'remove the store in C:\nix\store', 'once the service has handed it back') $sharedProgram
+Assert-There @($sharedProgram, $sharedApp, $added) $true
+Assert-Equal 'the service after the dry run' $running "$((Get-Service -Name nova-nix).Status)"
+Assert-Equal "the machine's Path after what changes nothing" $sharedPath (Get-MachinePathValue)
+
+Assert-Self 0 @('uninstall', '--daemon', '--yes') @('nova-nix is uninstalled.', 'The store in C:\nix\store is kept') $sharedProgram
+Assert-Equal 'the services, accounts and groups after the uninstall' '' ((Get-ServiceParts) -join ' ')
+Assert-There @($sharedRoot, $sharedApp) $false
+Assert-There @($added) $true
+Assert-Equal "the machine's Path after the uninstall" $machinePath (Get-MachinePathValue)
+Assert-NoLeftover $env:ProgramW6432
+# It takes the store only where that is this account's alone.
+Assert-Self 0 @('install', '--store-only', '--yes') @() $unpackedProgram
+
+# Over the store that stayed, and then with the store.
+Install-Release -EveryUser
+Assert-Self 0 @('uninstall', '--daemon', '--yes', '--remove-store') @('nova-nix is uninstalled.') $sharedProgram
+Assert-Equal 'the services, accounts and groups after the uninstall with the store' '' ((Get-ServiceParts) -join ' ')
+Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
+Assert-Equal "the machine's Path after the uninstall with the store" $machinePath (Get-MachinePathValue)
+Assert-NoLeftover $env:ProgramW6432
+
+Remove-Item -LiteralPath $settings -Recurse -Force
 Remove-Item -LiteralPath $work -Recurse -Force
