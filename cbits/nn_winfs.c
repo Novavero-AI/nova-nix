@@ -500,6 +500,20 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
   return error;
 }
 
+unsigned long nn_node_set_tree_dacl(void *node, void *descriptor,
+                                    const char **failed) {
+  PSID owner = NULL;
+  PACL dacl = NULL;
+  DWORD error;
+
+  *failed = NULL;
+  error = descriptor_parts(descriptor, &owner, &dacl, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  return write_owner_dacl(node, NULL, dacl, NULL, failed);
+}
+
 unsigned long nn_job_die_on_unhandled_exception(void *job, const char **failed) {
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
 

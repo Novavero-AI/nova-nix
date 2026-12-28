@@ -53,7 +53,8 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Cli.Self.Windows.Plan (Confirmation (..), StoreFate (..))
+import Nix.Cli.Self.Plan (Confirmation (..))
+import Nix.Cli.Self.Windows.Plan (StoreFate (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))
@@ -273,6 +274,9 @@ data Command
     -- release, the one named, as the command line spells it, or the newest.
     -- With @--dry-run@ it says what it would change.
     CmdSelfUpgrade !(Maybe String) !Changes
+  | -- | @self install --store-only [--yes] [--dry-run]@: set up the store
+    -- and nothing else, asking first unless @--yes@ is given.
+    CmdSelfInstall !Confirmation !Changes
   | -- | @self uninstall [--remove-store] [--yes] [--dry-run]@: remove the
     -- install for one user, asking first unless @--yes@ is given.
     CmdSelfUninstall !StoreFate !Confirmation !Changes
@@ -350,6 +354,7 @@ storeFlagOf (CmdInit {}) = ValueFlag
 storeFlagOf (CmdPc {}) = ValueFlag
 storeFlagOf (CmdSelfUpgrade {}) = ValueFlag
 storeFlagOf (CmdSelfUninstall {}) = ValueFlag
+storeFlagOf (CmdSelfInstall {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -1152,11 +1157,23 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       Nothing -> goInit opts initArgs {iaFolder = Just arg} rest
       Just _ -> Left ("init: unexpected argument '" ++ arg ++ "'")
     -- Sub-parser for the commands on nova-nix itself.
-    goSelf _ [] = Left "self: expected a subcommand (upgrade, uninstall)"
+    goSelf _ [] = Left "self: expected a subcommand (install, upgrade, uninstall)"
     goSelf opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelf opts ("upgrade" : rest) = goSelfUpgrade opts Nothing MakeChanges rest
+    goSelf opts ("install" : rest) = goSelfInstall opts rest AskFirst MakeChanges rest
     goSelf opts ("uninstall" : rest) = goSelfUninstall opts KeepStore AskFirst MakeChanges rest
-    goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: upgrade, uninstall)")
+    goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: install, upgrade, uninstall)")
+    -- What is not built yet is every install but the store's, so the flag
+    -- that asks for that one is looked for among all that was given.
+    goSelfInstall opts given confirmation changes [] =
+      if "--store-only" `elem` given
+        then Right opts {optCommand = CmdSelfInstall confirmation changes}
+        else Left "self install: give --store-only, which sets up the store and installs nothing; the installer's script installs nova-nix"
+    goSelfInstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goSelfInstall opts given confirmation changes ("--store-only" : rest) = goSelfInstall opts given confirmation changes rest
+    goSelfInstall opts given _ changes ("--yes" : rest) = goSelfInstall opts given AssumeYes changes rest
+    goSelfInstall opts given confirmation _ ("--dry-run" : rest) = goSelfInstall opts given confirmation DryRun rest
+    goSelfInstall _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
     goSelfUninstall opts store confirmation changes [] = Right opts {optCommand = CmdSelfUninstall store confirmation changes}
     goSelfUninstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelfUninstall opts _ confirmation changes ("--remove-store" : rest) = goSelfUninstall opts RemoveStore confirmation changes rest

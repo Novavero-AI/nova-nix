@@ -21,11 +21,10 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Nix.Cli.Args as Cli
+import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), EveryUser (..), agreed, everyUserOf, stoppedWith)
 import Nix.Cli.Self.Run (Ended (..), runSteps)
 import Nix.Cli.Self.Windows.Plan
-  ( Confirmation (..),
-    EveryUser (..),
-    Folder (..),
+  ( Folder (..),
     Found (..),
     Kept (..),
     PathFound (..),
@@ -38,11 +37,9 @@ import Nix.Cli.Self.Windows.Plan
     StoreFate (..),
     StoreFound (..),
     UserFolders (..),
-    agreed,
     binPathEntry,
     describeStep,
     emptiedFolders,
-    everyUserOf,
     finishedLines,
     insideFolder,
     linkHop,
@@ -55,7 +52,6 @@ import Nix.Cli.Self.Windows.Plan
     questionLines,
     refusalText,
     refusedLines,
-    stoppedLines,
     uninstallPlan,
     userFolders,
   )
@@ -289,8 +285,8 @@ testSelfUninstall = do
       runTest "the question shows every step, and takes only a yes" $
         allFailures
           [ assertEqual "lines" True (all (\step -> ("  " <> describeStep step) `elem` questionsOf installed) programSteps),
-            assertEqual "yes" [True, True, True] (map agreed ["y", "YES", " y\r"]),
-            assertEqual "no" [False, False, False, False] (map agreed ["", "n", "yess", "sure"])
+            assertEqual "yes" [True, True, True] (map (agreed OnlyOnYes) ["y", "YES", " y\r"]),
+            assertEqual "no" [False, False, False, False] (map (agreed OnlyOnYes) ["", "n", "yess", "sure"])
           ],
       runTest "a refusal names every reason" $
         assertEqual
@@ -308,7 +304,7 @@ testSelfUninstall = do
             "  remove the program and the folder C:\\x",
             "To carry on, run: again"
           ]
-          (stoppedLines (Just "again") (Stopped [RemoveUserState] UnlistApp "why" [RemoveProgram "C:\\x"])),
+          (stoppedWith describeStep (Just "again") (Stopped [RemoveUserState] UnlistApp "why" [RemoveProgram "C:\\x"])),
       runTestM "a step that fails ends the run" $ do
         let step number = Right (if number == (2 :: Int) then Left "no" else Right ())
         pure $ case (runSteps step [1, 2, 3], runSteps step [1, 3]) of

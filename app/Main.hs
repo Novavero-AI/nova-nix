@@ -150,20 +150,19 @@ import Nix.Cli.Release
     parseRelease,
     releaseName,
   )
+import Nix.Cli.Self.Install (installMachine)
+import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), agreed, questionPrompt, refusedWith, stoppedWith)
 import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
 import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallMachine)
+import qualified Nix.Cli.Self.Windows.InstallPlan as InstallPlan
 import Nix.Cli.Self.Windows.Plan
-  ( Confirmation (..),
-    StoreFate (..),
-    agreed,
+  ( StoreFate (..),
     describeStep,
     finishedLines,
     planNotes,
     planSteps,
     questionLines,
-    questionPrompt,
     refusedLines,
-    stoppedLines,
     uninstallPlan,
   )
 import Nix.Config (NixConfig (..))
@@ -784,15 +783,17 @@ runCommand = withUtf8Console $ \console -> do
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
     CmdSelfUninstall fate confirmation changes -> selfUninstallCommand fate confirmation changes
+    CmdSelfInstall confirmation changes -> selfInstallCommand confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
 
 -- | The settings of the configuration files a command runs under.  The
--- removal of nova-nix reads none, so that a nix.conf that does not parse does
--- not stand in its way.
+-- setup of nova-nix's store and the removal of nova-nix read none, so that a
+-- nix.conf that does not parse does not stand in their way.
 commandSettings :: CliOpts -> IO (NixConfig, Config.AssignedSettings)
 commandSettings opts = case optCommand opts of
+  CmdSelfInstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfUninstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   _ -> loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
 
@@ -986,53 +987,110 @@ selfUpgradeCommand config named changes = do
     say = toStdout . mapM_ TIO.putStrLn
     sayLine = say . (: [])
 
--- | Remove the install for one user ("Nix.Cli.Self.Windows"): look, plan,
--- show the plan and ask, and carry it out.  Every refusal is named before
--- anything changes.
+-- | @self install --store-only@: set up the store of one user of a Windows
+-- machine ("Nix.Cli.Self.Windows.InstallPlan").
+selfInstallCommand :: Confirmation -> Changes -> IO ()
+selfInstallCommand confirmation changes = do
+  machine <- either (failWith . ("error: " <>)) pure installMachine
+  let planned = first (refusedWith InstallPlan.refusalText) . InstallPlan.installPlan
+      shown plan =
+        SelfPlan
+          { selfVerb = "install",
+            selfSteps = InstallPlan.planSteps plan,
+            selfDescribe = InstallPlan.describeStep,
+            selfNothing = InstallPlan.nothingLines plan,
+            selfNotes = [],
+            selfConsent = UnlessNo,
+            selfQuestion = InstallPlan.questionLines plan,
+            selfFinished = InstallPlan.finishedLines plan,
+            selfFlags = " --store-only"
+          }
+  selfCommand confirmation changes machine () planned shown
+
+-- | @self uninstall@: remove the install for one user of a Windows machine
+-- ("Nix.Cli.Self.Windows.Plan").
 selfUninstallCommand :: StoreFate -> Confirmation -> Changes -> IO ()
 selfUninstallCommand fate confirmation changes = do
-  machine <- uninstallMachine (say . (: [])) >>= orStop
-  -- Read before the program is renamed.
+  machine <- uninstallMachine (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
+  let planned = first refusedLines . uninstallPlan fate
+      shown plan =
+        SelfPlan
+          { selfVerb = "uninstall",
+            selfSteps = planSteps plan,
+            selfDescribe = describeStep,
+            selfNothing = "nova-nix is not installed for you; nothing was changed." : planNotes plan,
+            selfNotes = planNotes plan,
+            selfConsent = OnlyOnYes,
+            selfQuestion = questionLines plan,
+            selfFinished = finishedLines plan,
+            selfFlags = if fate == RemoveStore then " --remove-store" else ""
+          }
+  selfCommand confirmation changes machine fate planned shown
+
+-- | What a @self@ command that shows its plan and asks says of a plan, and
+-- the steps it has.
+data SelfPlan step = SelfPlan
+  { -- | The command after @self@.
+    selfVerb :: !T.Text,
+    selfSteps :: ![step],
+    selfDescribe :: !(step -> T.Text),
+    -- | What is said where there is no step.
+    selfNothing :: ![T.Text],
+    -- | What a dry run says after the steps.
+    selfNotes :: ![T.Text],
+    selfConsent :: !Consent,
+    selfQuestion :: ![T.Text],
+    selfFinished :: ![T.Text],
+    -- | The flags the command that carries on takes.
+    selfFlags :: !T.Text
+  }
+
+-- | Look, plan, ask, hold, look again and carry the plan out, given what is
+-- asked, the plan or the words of its refusal, and what is said of a plan.
+selfCommand :: (Eq plan) => Confirmation -> Changes -> Machine asked found step -> asked -> (found -> Either T.Text plan) -> (plan -> SelfPlan step) -> IO ()
+selfCommand confirmation changes machine asked planned shown = do
+  -- Read before an uninstall renames the program.
   program <- getExecutablePath
-  found <- machineLook machine fate
-  plan <- either (failWith . ("error: " <>) . refusedLines) pure (uninstallPlan fate found)
-  let steps = planSteps plan
+  found <- machineLook machine asked
+  plan <- either (failWith . ("error: " <>)) pure (planned found)
+  let wording = shown plan
+      steps = selfSteps wording
+      name = "nova-nix self " <> selfVerb wording
   if null steps
-    then say ("nova-nix is not installed for you; nothing was changed." : planNotes plan)
+    then say (selfNothing wording)
     else case changes of
       DryRun -> do
-        dryRunReport "uninstall" (map describeStep steps) []
-        say (planNotes plan)
+        dryRunReport (selfVerb wording) (map (selfDescribe wording) steps) []
+        say (selfNotes wording)
       MakeChanges -> do
-        when (confirmation == AskFirst) (ask plan)
-        let step one = say [describeStep one <> "."] >> machinePerform machine one
+        when (confirmation == AskFirst) (ask name wording)
+        let step one = say [selfDescribe wording one <> "."] >> machinePerform machine one
             -- The program that carries on, while it is where this one read it.
             again = do
               there <- doesFileExist program
-              pure (if there then Just (carryOn program) else Nothing)
+              pure (if there then Just (carryOn program wording) else Nothing)
             interrupted = again >>= mapM_ (TIO.hPutStrLn stderr . ("To carry on, run: " <>))
-            held = holdUnchanged machine fate (uninstallPlan fate) (Right plan) >>= orStop
+            held = holdUnchanged machine asked planned (Right plan) >>= either (failWith . ("error: " <>)) pure
         ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
         case ended of
-          Finished -> say (finishedLines plan)
+          Finished -> say (selfFinished wording)
           Stopped {} -> do
             command <- again
-            failWith ("error: " <> T.intercalate "\n" (stoppedLines command ended))
+            failWith ("error: " <> T.intercalate "\n" (stoppedWith (selfDescribe wording) command ended))
   where
-    ask plan = do
+    ask name wording = do
       terminal <- hIsTerminalDevice stdin
       unless terminal . failWith $
-        "error: nova-nix self uninstall asks before it removes anything, and there is no terminal to ask in; give --yes to remove without being asked, or --dry-run to see what would be removed"
-      say (questionLines plan)
-      TIO.putStr questionPrompt
+        "error: " <> name <> " asks before it changes anything, and there is no terminal to ask in; give --yes to go on without being asked, or --dry-run to see what it would do"
+      say (selfQuestion wording)
+      TIO.putStr (questionPrompt (selfConsent wording))
       hFlush stdout
+      -- An input that ends is no answer, which Enter is not.
       ended <- isEOF
-      answer <- if ended then pure "" else TIO.getLine
-      unless (agreed answer) (failWith "nothing was changed")
+      consented <- if ended then pure False else agreed (selfConsent wording) <$> TIO.getLine
+      unless consented (failWith "nothing was changed")
     -- The command that carries on, as PowerShell runs it.
-    carryOn program = "& '" <> T.replace "'" "''" (T.pack program) <> "' self uninstall" <> (if fate == RemoveStore then " --remove-store" else "")
-    orStop :: Either T.Text a -> IO a
-    orStop = either (failWith . ("error: " <>)) pure
+    carryOn program wording = "& '" <> T.replace "'" "''" (T.pack program) <> "' self " <> selfVerb wording <> selfFlags wording
     say = toStdout . mapM_ TIO.putStrLn
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish

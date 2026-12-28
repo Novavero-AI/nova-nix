@@ -5311,6 +5311,7 @@ cliOperands name flagName = case name of
   Ref.PcRemoveCommand -> []
   Ref.SelfUpgradeCommand -> []
   Ref.SelfUninstallCommand -> []
+  Ref.SelfInstallCommand -> ["--store-only" | flagName /= Ref.StoreOnlyFlag]
   where
     expression = concat [["--expr", "1"] | flagName /= Ref.ExprFlag]
 
@@ -5350,6 +5351,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.PcRemoveCommand, Cli.CmdPc (Cli.PcRemove {})) -> True
   (Ref.SelfUpgradeCommand, Cli.CmdSelfUpgrade _ _) -> True
   (Ref.SelfUninstallCommand, Cli.CmdSelfUninstall {}) -> True
+  (Ref.SelfInstallCommand, Cli.CmdSelfInstall {}) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what

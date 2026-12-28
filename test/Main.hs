@@ -463,6 +463,7 @@ import Test.Push
 import Test.Realise (testDepGraph, testRealise)
 import Test.Release (testRelease)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
+import Test.SelfInstall (testSelfInstall, testSelfInstallIO)
 import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
 import Test.SlotWait (testSlotWait)
 import Test.Store
@@ -994,7 +995,9 @@ runSuite = do
           testRelease,
           testExchange,
           testExchangeIO,
+          testSelfInstall,
           testSelfUninstall,
+          testSelfInstallIO,
           testSelfUninstallIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,

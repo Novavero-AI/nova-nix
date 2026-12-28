@@ -6,17 +6,14 @@
 module Nix.Cli.Self.Windows.Plan
   ( -- * What is asked
     StoreFate (..),
-    Confirmation (..),
 
     -- * What was found
     Found (..),
     Place (..),
-    EveryUser (..),
     StoreFound (..),
     SettingsFound (..),
     ProgramAt (..),
     PathFound (..),
-    everyUserOf,
 
     -- * The plan
     Step (..),
@@ -31,9 +28,6 @@ module Nix.Cli.Self.Windows.Plan
     refusalText,
     refusedLines,
     questionLines,
-    questionPrompt,
-    agreed,
-    stoppedLines,
     finishedLines,
 
     -- * The user's Path
@@ -64,7 +58,7 @@ import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Cli.Exchange (binFolder)
-import Nix.Cli.Self.Run (Ended (..))
+import Nix.Cli.Self.Plan (EveryUser (..), refusedWith, scriptUninstall)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.PathList (Variables, hasEntry, recordedEntry, removeEntry)
 import qualified System.FilePath.Windows as Windows
@@ -75,10 +69,6 @@ import qualified System.FilePath.Windows as Windows
 
 -- | What becomes of the store and of what nova-nix keeps for the user.
 data StoreFate = KeepStore | RemoveStore
-  deriving (Eq, Show)
-
--- | Whether the plan is shown and agreed to before it is carried out.
-data Confirmation = AskFirst | AssumeYes
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
@@ -94,12 +84,6 @@ data Place
     HoldsInstall
   | -- | Anything else: a file, a link, or a folder of something else.
     HoldsSomethingElse
-  deriving (Eq, Show)
-
--- | Whether the machine has any mark of an install for every user: its
--- service, its folder, its entry in Installed apps, or a store handed to the
--- service.
-data EveryUser = NoEveryUser | HasEveryUser
   deriving (Eq, Show)
 
 -- | What there is of the store.  Whose it is, is looked at only where it is
@@ -137,11 +121,6 @@ data PathFound
   | -- | It is no text, so nothing in it is looked for.
     PathNoText
   deriving (Eq, Show)
-
--- | Whether there is an install for every user, given a look for each mark of
--- one.  The looks are taken in order, up to the first that finds its mark.
-everyUserOf :: (Monad m) => [m Bool] -> m EveryUser
-everyUserOf = foldr (\look rest -> look >>= \marked -> if marked then pure HasEveryUser else rest) (pure NoEveryUser)
 
 -- | What a look at the machine found.
 data Found = Found
@@ -287,10 +266,6 @@ describeStep = \case
   UnlistApp -> "remove nova-nix from Installed apps"
   RemoveProgram root -> "remove the program and the folder " <> T.pack root
 
--- | The install script's uninstall, for what this program does not do.
-scriptUninstall :: Text
-scriptUninstall = "install.ps1 of https://github.com/Novavero-AI/install-nova-nix with -Uninstall"
-
 -- | Why an uninstall is refused.
 refusalText :: Refusal -> Text
 refusalText = \case
@@ -308,7 +283,7 @@ refusalText = \case
 
 -- | What a refused uninstall says, every reason on a line of its own.
 refusedLines :: NonEmpty Refusal -> Text
-refusedLines refusals = T.intercalate "\n" ("nothing was changed:" : map (("  " <>) . refusalText) (toList refusals))
+refusedLines = refusedWith refusalText
 
 -- | The plan as it is shown before it is carried out.
 questionLines :: Plan -> [Text]
@@ -324,29 +299,6 @@ finishedLines plan = done <> planNotes plan
     done
       | plannedInstall plan = ["nova-nix is uninstalled."]
       | otherwise = "Done:" : map (("  " <>) . describeStep) (planSteps plan)
-
--- | The question after 'questionLines'.
-questionPrompt :: Text
-questionPrompt = "Continue? [y/N] "
-
--- | Whether an answer to 'questionPrompt' is yes.  Anything else, and no
--- answer at all, is no.
-agreed :: Text -> Bool
-agreed answer = T.toLower (T.strip answer) `elem` ["y", "yes"]
-
--- | What a run that stopped says, given the command that carries on, if one
--- can be named.
-stoppedLines :: Maybe Text -> Ended Step -> [Text]
-stoppedLines again = \case
-  Finished -> []
-  Stopped done failed why left ->
-    ["could not " <> describeStep failed <> ": " <> why]
-      <> listed "Done:" done
-      <> listed "Not done:" (failed : left)
-      <> ["To carry on, run: " <> command | Just command <- [again]]
-  where
-    listed _ [] = []
-    listed title steps = title : map (("  " <>) . describeStep) steps
 
 -- ---------------------------------------------------------------------------
 -- The user's Path
