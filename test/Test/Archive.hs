@@ -198,6 +198,10 @@ withChecksum block = BS.take 148 block <> checksum <> BS.drop 156 block
     checksum = BC.pack (replicate (6 - length digits) '0' <> digits) <> "\0 "
     digits = showOct (BS.foldl' (\total byte -> total + fromIntegral byte) (0 :: Int) block) ""
 
+-- | A header block with another mode field, of 8 bytes.
+withModeField :: ByteString -> ByteString -> ByteString
+withModeField mode block = withChecksum (BS.take 100 block <> mode <> BS.take 40 (BS.drop 108 block) <> BC.replicate 8 ' ' <> BS.drop 156 block)
+
 -- | A body padded to whole blocks.
 blocks :: ByteString -> ByteString
 blocks body = body <> BS.replicate (negate (BS.length body) `mod` 512) 0
@@ -367,6 +371,17 @@ testTarReader = do
           "tree"
           (Right (dir [("d", dir [("f", TreeFile False "x")]), ("g", TreeFile False "y")]))
           (treeOf (archiveOf [(file "d/" "") {TarEntry.entryTarPath = "d/"}, file "d/f" "x", file "g" "y"])),
+      runTest "an entry that continues a file of an earlier volume is what its mode says" $
+        let continued mode name body = withModeField mode (headerBlock MagicGnu 'M' name (BS.length body) "") <> blocks body
+            unpacked mode name = treeOfRaw (continued mode name "rest" <> member MagicGnu '0' "g" "" "y" <> endMark)
+            besides entry = Right (dir (entry : [("g", TreeFile False "y")]))
+         in allFailures
+              [ assertEqual "no type" (Left "file 'f' in tarball has unsupported file type 0") (unpacked "0000644\0" "f"),
+                assertEqual "a regular file" (besides ("f", TreeFile False "rest")) (unpacked "0100644\0" "f"),
+                assertEqual "an executable" (besides ("f", TreeFile True "rest")) (unpacked "0100755\0" "f"),
+                assertEqual "a directory" (besides ("d", dir [])) (unpacked "0040755\0" "d"),
+                assertEqual "a symlink, which has no target" (Left "file 's' in tarball has unsupported file type 40960") (unpacked "0120777\0" "s")
+              ],
       runTest "an empty input is an empty archive" $
         assertEqual "unpacked" ([], Right (dir [])) (unpackBytes BL.empty),
       runTest "bytes that are not an archive are refused as libarchive refuses them" $
