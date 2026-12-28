@@ -36,6 +36,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word8)
+import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Daemon.BuildAccounts
   ( AccountPool (..),
     AccountsRemoval (..),
@@ -91,7 +92,7 @@ import Nix.Daemon.BuildAccounts
     fileStateOf,
     groupComment,
     groupKeptReason,
-    handBackDropped,
+    handBackDirection,
     handBackRemoved,
     installPlan,
     keptPoolSizes,
@@ -161,6 +162,8 @@ import Nix.Store.Access
     ConfigFound (..),
     DirSecurity (..),
     DroppedGroup (..),
+    EndedBuilds (..),
+    HandoverDirection (..),
     SavedSecurity,
     Sid,
     StoreMaking (..),
@@ -198,7 +201,7 @@ import qualified Nix.Daemon.BuildAccounts as Accounts
 import DirDacl (Dacl, entryDacl, entryOwner, processUserSid)
 import Nix.Daemon.ServiceInstall (describeInstall)
 import Nix.Daemon.ServiceInstall.Internal (InstallPlan (..), ServiceState (..))
-import Nix.Store.Access (DirAccess (..), GiveBack (..), Given (..), GivenKind (..), Handed (..), HandoverDirection (..), HandoverPlan, RootListing (..), checkHandover, checkHandoverAfterRemoving, checkHandoverGivingBack, daclProtected, handStore, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planGivenBack, planMaking, planNodes, storeRootListing)
+import Nix.Store.Access (DirAccess (..), GiveBack (..), Given (..), GivenKind (..), Handed (..), HandoverPlan, RootListing (..), checkHandover, checkHandoverAfterRemoving, checkHandoverGivingBack, daclProtected, handStore, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planGivenBack, planMaking, planNodes, storeRootListing)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (quarantineSuffix)
 import Foreign.C.String (CString, CWString, withCWString)
@@ -442,7 +445,17 @@ uninstalling survey = uninstallPlan placed
 -- and takes these actions of the pools, and then deletes the groups of
 -- these pools.  It takes nothing of the service's account.
 uninstallNamed :: [Action] -> [Action] -> [AccountPool] -> Uninstall ()
-uninstallNamed files pools groups = Uninstall [] pools (GroupsDeleted (StoreHandBack storeDirectory files [] [(pool, groupSidOf pool) | pool <- groups] ()))
+uninstallNamed files pools groups = Uninstall [] pools (GroupsDeleted (StoreHandBack storeDirectory files [] [(pool, groupSidOf pool) | pool <- groups] (accountsDeletedBy pools) ()))
+
+-- | The SIDs of the accounts the actions delete.
+accountsDeletedBy :: [Action] -> [Sid]
+accountsDeletedBy actions = [sid | DeleteAccount _ sid <- actions]
+
+-- | The SIDs of the groups the hand back of a store is given to drop.
+droppedBy :: StoreHandBack preview -> [Sid]
+droppedBy store = case handBackDirection store of
+  FromService ended -> map droppedSid (endedGroups ended)
+  ToService -> []
 
 -- | An uninstall that names no store, takes these actions of the pools and
 -- keeps the groups of these pools.  It takes nothing of the service's
@@ -1428,7 +1441,7 @@ planTests =
       let bothGroups = [groupSid, fixedOutputGroupSid]
           both = installedBothSurvey [1] [1]
           removals = poolRemovals OrdinaryPool [1] <> poolRemovals FixedOutputPool [1]
-          handingBack first groups = Right (Uninstall serviceRevoked removals (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] first groups ())))
+          handingBack first groups = Right (Uninstall serviceRevoked removals (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] first groups (accountsDeletedBy removals) ())))
           bothHandedBack first = handingBack first [(OrdinaryPool, groupSid), (FixedOutputPool, fixedOutputGroupSid)]
           directoryAs found = uninstallPlan (withStore found both)
           withoutCapability (DirSecurity owner dacl) = DirSecurity owner (filter (not . capabilityEntry) <$> dacl)
@@ -1438,7 +1451,7 @@ planTests =
        in assertEqual "both groups' entries, the owner and the label" (bothHandedBack [HandBackStoreDirectory storeDirectory bothGroups]) (directoryAs (Just bothGroupsStore))
             `andThen` assertEqual "those without the capability's entry, as a store handed over without that grant has them" (bothHandedBack [HandBackStoreDirectory storeDirectory bothGroups]) (directoryAs (Just (withoutCapability (fst bothGroupsStore), True)))
             `andThen` assertEqual "the capability's entry is there to take" True (withoutCapability (fst bothGroupsStore) /= fst bothGroupsStore)
-            `andThen` assertEqual "the ordinary pool alone, whose entry the store has" (Right (Uninstall serviceRevoked (poolRemovals OrdinaryPool [1]) (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] [HandBackStoreDirectory storeDirectory [groupSid]] [(OrdinaryPool, groupSid)] ())))) (uninstallPlan (withStore (Just nixbldOnlyStore) (installedPools [(OrdinaryPool, [1])])))
+            `andThen` assertEqual "the ordinary pool alone, whose entry the store has" (Right (Uninstall serviceRevoked (poolRemovals OrdinaryPool [1]) (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] [HandBackStoreDirectory storeDirectory [groupSid]] [(OrdinaryPool, groupSid)] [accountSid 1] ())))) (uninstallPlan (withStore (Just nixbldOnlyStore) (installedPools [(OrdinaryPool, [1])])))
             `andThen` assertEqual "nixbld's entries alone where both groups are there: the directory is left to the walk, which takes both groups' entries off" (bothHandedBack []) (directoryAs (Just nixbldOnlyStore))
             `andThen` assertEqual "no label" (bothHandedBack []) (directoryAs (Just (fst bothGroupsStore, False)))
             `andThen` assertEqual "a store whose owner, list and label are another's" (bothHandedBack []) (directoryAs (Just previousStore))
@@ -1446,6 +1459,13 @@ planTests =
             `andThen` assertEqual "a directory that is not there or cannot be read is refused, and plans nothing" True (isLeft (directoryAs Nothing))
             `andThen` assertEqual "a group that is not nova-nix's has no entry of ours" (Right (uninstallNamed [] [] [])) (uninstallPlan (withStore (Just bothGroupsStore) (onPool OrdinaryPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) emptySurvey)))
             `andThen` assertEqual "a domain controller's store is handed back for no group, after its files" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [] [])) (uninstallPlan (withStore (Just bothGroupsStore) both) {svDomain = DomainController}),
+    runTest "the plan of an uninstall names to the hand back of the store the accounts it deletes, the groups and the directory of build directories, and names none on a domain controller" $
+      let survey = withStore (Just bothGroupsStore) (installedBothSurvey [1, 2] [1])
+          direction surveyed = fmap (fmap handBackDirection . storeOf) (uninstallPlan surveyed)
+          groups = [DroppedGroup "nixbld" groupSid, DroppedGroup "nixfod" fixedOutputGroupSid]
+          accounts = [accountSid 1, accountSid 2, accountSidOf (Slot FixedOutputPool 1)]
+       in assertEqual "the groups and the accounts" (Right (Just (FromService (EndedBuilds groups accounts (Just buildsDirName))))) (direction survey)
+            `andThen` assertEqual "neither" (Right (Just (FromService (EndedBuilds [] [] (Just buildsDirName))))) (direction survey {svDomain = DomainController}),
     runTest "an uninstall keeps a group, with none of its accounts, rights or entries, where no store is named, and deletes it wherever a store is named, whatever its directory holds" $
       let both = installedBothSurvey [1, 2] [1]
           listed entries = withStore (Just (DirSecurity (Just administratorsSid) (Just entries), True)) both
@@ -1502,7 +1522,7 @@ planTests =
             `andThen` assertEqual "and does everything else: the file, the hand back, the pool and the group" (map Performed files <> [HandedBack [groupSid]] <> map Performed (poolRemovals OrdinaryPool [1]) <> [Deleted OrdinaryPool groupSid]) entryTrace,
     runTest "the preview of a hand back is made of the store an uninstall names, and of no other: an uninstall that names none is as it was, and a preview that fails fails the uninstall" $
       let plan = uninstallNamed [DeletePasswordFile storedPasswordFile] [] [OrdinaryPool, FixedOutputPool]
-          previewedGroups = previewing (Just . map droppedSid . handBackDropped) plan
+          previewedGroups = previewing (Just . droppedBy) plan
        in assertEqual "what the preview holds is the preview's" (Just (Just [groupSid, fixedOutputGroupSid])) (fmap (fmap handBackPreview . storeOf) previewedGroups)
             `andThen` assertEqual "an uninstall that names no store has none to preview" (Just (uninstallKept [] [OrdinaryPool])) (previewing (const Nothing :: StoreHandBack () -> Maybe ()) (uninstallKept [] [OrdinaryPool]))
             `andThen` assertEqual "a preview that fails" Nothing (previewing (const (Nothing :: Maybe ())) plan)
@@ -1690,7 +1710,7 @@ planTests =
             `andThen` assertEqual "and the group it keeps is said as a note, with why, which is no change" ["keeping the group nixbld: " <> groupKeptReason] (describedNotes (describeRemoval rewriting kept)),
     runTest "the entries a hand back removes first are the password file and what is staged beside it, which a preview of the walk leaves out" $
       let staged = storedPasswordFile <> ".new"
-          handBackOf files = StoreHandBack storeDirectory files [] [] ()
+          handBackOf files = StoreHandBack storeDirectory files [] [] [] ()
        in assertEqual "a staged file, a staged link or directory, and the password file" [staged, staged, storedPasswordFile] (handBackRemoved (handBackOf [DeleteStagedFile storedPasswordFile stagedIdentity, DeleteStagedEntry storedPasswordFile, DeletePasswordFile storedPasswordFile]))
             `andThen` assertEqual "a hand back that removes none" [] (handBackRemoved (handBackOf [])),
     runTestM "what an uninstall is described as doing is what the run does, in its order, the hand back of the store after the files, the service's rights and the store's directory, and a group is kept as often as it is described as kept" $
@@ -2041,7 +2061,7 @@ traceUninstall failing handFailing plan = (result, reverse events)
     act (Take action) = modify' (Performed action :) >> pure (maybe (Right ()) Left (failing action))
     act (DeleteGroup pool sid) = modify' (Deleted pool sid :) >> pure (Right ())
     hand :: StoreHandBack () -> State [Event] (Either Text Int)
-    hand store = modify' (HandedBack (map droppedSid (handBackDropped store)) :) >> pure (maybe (Right 3) Left handFailing)
+    hand store = modify' (HandedBack (droppedBy store) :) >> pure (maybe (Right 3) Left handFailing)
 
 -- | Carry an uninstall out on the model of the machine: each action changes
 -- the survey as 'applyAction' says, the hand back of the store takes the
@@ -2064,7 +2084,7 @@ modelUninstall plan survey = (result, after, reverse events)
     hand :: StoreHandBack () -> State (Survey, [Event]) (Either Text Int)
     hand store = do
       (current, done) <- get
-      let dropped = map droppedSid (handBackDropped store)
+      let dropped = droppedBy store
       modify' (const (current {svStore = withoutGroupEntries dropped (svStore current)}, HandedBack dropped : done))
       pure (Right 1)
     namesGroup current sid = case svStore current of
@@ -3304,8 +3324,8 @@ belowChecks root = do
   -- not.
   BS.writeFile passwords madeFileContents
   BS.writeFile staged madeFileContents
-  backAll <- checkHandover (FromService []) state
-  backWithout <- checkHandoverAfterRemoving (FromService []) [passwords, staged] state
+  backAll <- checkHandover (FromService (EndedBuilds [] [] Nothing)) state
+  backWithout <- checkHandoverAfterRemoving (FromService (EndedBuilds [] [] Nothing)) [passwords, staged] state
   mapM_ removeFile [passwords, staged]
   createDirectoryIfMissing True pool
   BS.writeFile aside madeFileContents

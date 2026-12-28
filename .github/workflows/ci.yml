@@ -3858,6 +3858,33 @@ jobs:
             # password file, so it is written again for the uninstall below to
             # remove.
             [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
+            # An output that a cut-off build did not register, which its
+            # account owns.
+            $unregistered = Join-Path $store '00000000000000000000000000000000-unregistered'
+            Set-Content -LiteralPath $unregistered -Value 'made by a build'
+            icacls $unregistered /setowner "$($pools[0].Group)1" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed with $LASTEXITCODE" }
+            # A build directory as a build that was cut off leaves it: the
+            # service's, open to the logon session and the container of a build
+            # that are gone.
+            $cutOff = Join-Path $state 'builds\cut-off-build'
+            New-Item -ItemType Directory -Path $cutOff | Out-Null
+            icacls $cutOff /setintegritylevel '(OI)(CI)L' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /setintegritylevel failed with $LASTEXITCODE" }
+            # A file the build made in it, which its account owns.
+            $made = Join-Path $cutOff 'made'
+            Set-Content -LiteralPath $made -Value 'made by a build'
+            icacls $made /setowner "$($pools[0].Group)1" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed with $LASTEXITCODE" }
+            # Its list is set by itself, so that closing the directory below,
+            # which takes this account's access away, has nothing to pass on
+            # to it.
+            icacls $made /inheritance:r /grant:r "*${serviceSid}:F" '*S-1-5-5-0-4242:F' '*S-1-15-2-1-2-3-4-5-6-7:F' '*S-1-3-4:(RC)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $cutOff /setowner "*$serviceSid" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed with $LASTEXITCODE" }
+            icacls $cutOff /inheritance:r /grant:r "*${serviceSid}:(OI)(CI)F" '*S-1-5-5-0-4242:(OI)(CI)F' '*S-1-15-2-1-2-3-4-5-6-7:(OI)(CI)F' '*S-1-3-4:(OI)(CI)(RC)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             $removed = Invoke-Native $installed @('daemon', 'uninstall')
             if ($removed.ExitCode -ne 0) { throw "daemon uninstall failed with $($removed.ExitCode)" }
             Assert-Match 'the uninstall removes the service' $removed.Output '^Removed the service nova-nix'
@@ -3888,6 +3915,17 @@ jobs:
               if ((Get-Allowed $path) -contains $storeCapability) { throw "$path still grants the capability every build's container holds" }
             }
             foreach ($path in $paths) { Assert-Owner $path $path $runner }
+            Assert-Owner 'the directory of a cut-off build after the uninstall' $cutOff $runner
+            Assert-Grants 'the directory of a cut-off build after the uninstall' $cutOff @((New-Grant $runner $fullControl))
+            Assert-Owner 'the file of a cut-off build after the uninstall' $made $runner
+            Assert-Grants 'the file of a cut-off build after the uninstall' $made @((New-Grant $runner $fullControl))
+            Assert-Owner 'an unregistered output after the uninstall' $unregistered $runner
+            Assert-Grants 'an unregistered output after the uninstall' $unregistered @((New-Grant $runner $fullControl))
+            foreach ($node in @($cutOff, $made)) {
+              $labels = (icacls.exe $node) -join "`n"
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              if ($labels -match 'Mandatory Label') { throw "$node keeps its mandatory label after the uninstall: $labels" }
+            }
             "ok    the store names the runner again, and no path grants the capability every build's container holds"
             Assert-ClosedTree 'the uninstall' @($unrelated)
             Assert-NamesNoBuildGroup 'the uninstall' @(Get-Nodes $parent)
@@ -3898,6 +3936,11 @@ jobs:
             $nothing = Invoke-Native $installed @('daemon', 'uninstall')
             if ($nothing.ExitCode -ne 0) { throw "the second daemon uninstall failed with $($nothing.ExitCode)" }
             Assert-Match 'a second uninstall finds nothing to remove' $nothing.Output 'is not installed'
+            $handedDry = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store, '--dry-run')
+            if ($handedDry.ExitCode -ne 0) { throw "daemon uninstall --store --dry-run of a store handed back failed with $($handedDry.ExitCode): $($handedDry.Error)" }
+            if ($handedDry.Output -cmatch '(?m)^  handing back ') { throw "a store handed back has entries to hand back again: $($handedDry.Output)" }
+            'ok    a store handed back has nothing to hand back'
+            Remove-Item -LiteralPath $unregistered -Force
             # A dry run of an uninstall of a machine with nothing installed
             # says no change: no service to stop or delete, no source to
             # remove and no node to hand back.

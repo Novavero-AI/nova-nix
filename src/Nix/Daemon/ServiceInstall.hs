@@ -192,7 +192,9 @@
 -- uninstall in the access list, and in the owner too where the service owns
 -- the node, and the entries of the build accounts' groups are taken off, so
 -- that no node names a group the uninstall then deletes; a node another
--- account owns keeps its owner.  The store goes to the user who runs
+-- account owns keeps its owner.  What a build left, which is what the build
+-- accounts own and what is in the build directories, becomes that user's
+-- alone.  The store goes to the user who runs
 -- it, and not to whoever installed the service, because nothing records who
 -- that was.  The build accounts are removed after that, each only where
 -- nova-nix made it, and the groups last ("Nix.Daemon.BuildAccounts" says what
@@ -297,7 +299,7 @@ import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Devices (Device, DeviceFailure (..), allDevices, exitText, holdsCapabilityEntry, readDeviceAccess, revokeDevices)
 import Nix.Builder.Quarantine (quarantineSuffix)
-import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, failureText, handBackDirection, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
 import Nix.Store.Access (DirSecurity, GiveBack (..), Handed (..), HandoverDirection (..), HandoverLayout (..), ListingWay (..), changeContainerListing, checkHandoverAfterRemoving, checkHandoverGivingBack, containerListedAbove, containerListedInside, containerListingChanges, handStore, longStorePath, mountedVolumeAt, novaNixServiceSid)
 import System.FilePath ((</>))
@@ -876,7 +878,7 @@ carryOutUninstall (UninstallPlan existing _ target _ previewed listed devices _)
 -- hand back does not meet, and the entries of the groups the hand back takes
 -- off, checked to be ones a hand back can carry.  Nothing is written.
 previewHandBack :: StoreHandBack () -> ExceptT Text IO HandoverPlan
-previewHandBack store = handover (checkHandoverAfterRemoving (FromService (handBackDropped store)) (handBackRemoved store) (stateDirectory (handBackStore store)))
+previewHandBack store = handover (checkHandoverAfterRemoving (handBackDirection store) (handBackRemoved store) (stateDirectory (handBackStore store)))
 
 -- | The directories the way given would change the list of, as a check of an
 -- install or an uninstall, a refusal as the text of one.

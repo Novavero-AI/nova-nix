@@ -222,7 +222,8 @@
 -- uninstall removes what an install that stopped left at the new password
 -- file's name, a file, a link or a directory, each as itself, then the file,
 -- then hands the store back where one is named, which takes the entries of
--- the groups off every node of it, and then removes, for each pool in turn,
+-- the groups off every node of it and gives the user who runs it alone what
+-- builds left there, and then removes, for each pool in turn,
 -- the entries, the accounts, for the ordinary pool the network rule, and the
 -- rights, and last the groups, each already gone being
 -- no failure, so that a run again carries on from where one stopped.  A file
@@ -340,7 +341,7 @@ module Nix.Daemon.BuildAccounts
     stepUndo,
     uninstallPlan,
     groupKeptReason,
-    handBackDropped,
+    handBackDirection,
     handBackRemoved,
     uninstallStoreDirectory,
     previewing,
@@ -399,8 +400,9 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
+import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Daemon.NetworkRule (RuleAddition (..), RuleParts, RuleSurvey, isNoAddition, isNoParts, presentParts, ruleAddition, ruleRefusals)
-import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, StoreMaking (..), administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, installedStoreDirectory, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), EndedBuilds (..), HandoverDirection (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, StoreMaking (..), administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, installedStoreDirectory, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -422,7 +424,7 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
-import Nix.Store.Access (Handed (..), HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, mountedVolumeAt, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
+import Nix.Store.Access (Handed (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, mountedVolumeAt, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.Win32.Info (getFullPathName)
@@ -1338,16 +1340,22 @@ data StoreHandBack preview = StoreHandBack
     -- of 'allPools': the walk takes their entries off every node, and the
     -- uninstall deletes them.
     handBackGroups :: ![(AccountPool, Sid)],
+    -- | The accounts the uninstall deletes.
+    handBackAccounts :: ![Sid],
     -- | What the hand back holds to, which a preview of it made: the plan
     -- @checkHandover@ of "Nix.Store.Access" found, for the walk that writes.
     handBackPreview :: !preview
   }
   deriving (Eq, Show)
 
--- | The groups a hand back of the store takes the entries of, each by the
--- name of its pool, which a refusal says it by, and its SID.
-handBackDropped :: StoreHandBack preview -> [DroppedGroup]
-handBackDropped store = [DroppedGroup (T.unpack (poolName pool)) sid | (pool, sid) <- handBackGroups store]
+-- | The direction of the hand back of the store, which its preview and the
+-- walk that writes are both made with.  It says what the uninstall ends of
+-- the builds: the groups, each by the name of its pool, which a refusal says
+-- it by, and its SID, the accounts, and the directory of build directories,
+-- in which no build of the stopped service runs.
+handBackDirection :: StoreHandBack preview -> HandoverDirection
+handBackDirection store =
+  FromService (EndedBuilds [DroppedGroup (T.unpack (poolName pool)) sid | (pool, sid) <- handBackGroups store] (handBackAccounts store) (Just buildsDirName))
 
 -- | The paths of the entries the hand back of the store removes before it
 -- walks the store: the password file, and what an install that stopped left
@@ -1733,16 +1741,17 @@ uninstallPlan survey = maybe (Right (planned survey)) Left (removalRefusal surve
 -- | The uninstall of a machine that is not refused.
 planned :: Survey -> Uninstall ()
 planned survey
-  | svDomain survey == DomainController = Uninstall [] [] (ending files [])
+  | svDomain survey == DomainController = Uninstall [] [] (ending files [] [])
   | otherwise =
       Uninstall
         { uninstallServiceRights = [RevokeServiceRights | svServiceRights survey > 0],
-          uninstallPools = concatMap poolRemoval allPools,
-          uninstallGroups = ending files groups
+          uninstallPools = removals,
+          uninstallGroups = ending files groups removals
         }
   where
-    ending removed owned = case svStore survey of
-      StoreAt dir found -> GroupsDeleted (StoreHandBack dir removed (directoryHandBack dir found owned) owned ())
+    removals = concatMap poolRemoval allPools
+    ending removed owned taken = case svStore survey of
+      StoreAt dir found -> GroupsDeleted (StoreHandBack dir removed (directoryHandBack dir found owned) owned [sid | DeleteAccount _ sid <- taken] ())
       StoreUnplaced -> GroupsKept owned
     files = case svStore survey of
       StoreAt dir _ ->
@@ -2296,7 +2305,7 @@ planRemoval store = do
 
 removeBuildAccounts = runUninstall performChangeSafely handingBack
   where
-    handingBack store = either Left (fmap handedNodes . first T.pack) <$> attempt (handStore (handBackPreview store) (FromService (handBackDropped store)) (stateDirectory (handBackStore store)))
+    handingBack store = either Left (fmap handedNodes . first T.pack) <$> attempt (handStore (handBackPreview store) (handBackDirection store) (stateDirectory (handBackStore store)))
 
 denyDirectory target = alloca $ \pathOut -> alloca $ \failedOut -> do
   code <- c_directory (directoryNumber target) pathOut failedOut
