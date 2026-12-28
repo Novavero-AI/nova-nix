@@ -7,6 +7,13 @@ one you run. It works on an install for you alone, which the installer of the
 user of a Windows machine. The store, your profiles and `nix.conf` stay as they
 are.
 
+On Windows the new release installs itself, with its
+[`self install`](install-by-hand.md#windows), so an upgrade does what an
+install does. It also adds nova-nix to your `Path` or to Installed apps where
+that is missing, puts right the access list of `C:\nix` for one user, and turns
+Windows' long path setting on for every user. An upgrade to the release you run
+does the same without a download.
+
 ## Go to the newest release
 
 `--dry-run` says what an upgrade would change, and changes nothing:
@@ -27,15 +34,15 @@ with the old release, as they do with the installer.
 
 Run the same commands in a terminal started as an administrator.
 
-The upgrade stops the service `nova-nix`, which ends the builds it is running,
-so choose a time when nobody builds. The new release then sets the service up
-for the same store, with as many build accounts as there are, and starts it.
-If the service does not start, or is not the new release, the upgrade brings
-the old release and its service back and says why.
+The upgrade stops the service `nova-nix` if it runs, which ends the builds it
+is running, so choose a time when nobody builds. The new release then sets the
+service up for the same store, with as many build accounts as there are, and
+starts it. If the service does not start, or is not the new release, the
+upgrade brings the old release and its service back and says why.
 
-The upgrade does not start a service that was stopped, and one that Windows was to
-start meanwhile stays stopped too. The next command that needs it starts it with
-the new release. To start it now:
+The upgrade does not start a service that was stopped, and one that Windows was
+to start meanwhile stays stopped too. The next command that needs it starts it
+with the new release. To start it now:
 
 ```powershell
 Start-Service nova-nix
@@ -49,14 +56,14 @@ Name one of the [releases](https://github.com/Novavero-AI/nova-nix/releases).
 It can be an older one:
 
 ```sh
-nova-nix self upgrade 0.22.0.0
+nova-nix self upgrade VERSION
 ```
 
-0.25.0.0 and the releases before it have no `self upgrade` command. To come
-back from one of them, run the installer again, with `-Daemon` for an install
-for every user. They have no `self uninstall` either, so an install that
-`nova-nix self install` made does not go to one of them. The message says what
-to do instead.
+On Windows a release has to have `self install`, which 0.25.0.0 and the
+releases before it do not. To go to one of them, run the installer with
+`-Version`, and with `-Daemon` for an install for every user. On Linux and
+macOS, `self upgrade` goes to them, but they have no `self upgrade` command of
+their own: to come back, run the installer again.
 
 ## When an upgrade stops
 
@@ -67,10 +74,9 @@ program or the terminal, and run the command again.
 
 If the machine goes off or the terminal is closed during an upgrade, run
 `nova-nix self upgrade` again. It puts a whole release in, even one of the
-version that is installed. If `nova-nix` no longer runs, or has no
-`self upgrade` command, run the installer, with `-Daemon` for an install for
-every user. The service of such an install may be disabled until then, and
-stopped afterwards: start it as above.
+version that is installed. If `nova-nix` no longer runs, run the installer,
+with `-Daemon` for an install for every user. The service of such an install
+may be disabled until then.
 
 ## The old release on Windows
 

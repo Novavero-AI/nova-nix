@@ -6307,15 +6307,15 @@ jobs:
 
       # Before the steps that use C:\nix, which the installer sets up and the
       # uninstall at the end removes.
-      - name: nova-nix self upgrade exchanges an install of the installer's for another release
+      - name: nova-nix self install exchanges an install of the installer's, and self upgrade refuses an old release
         timeout-minutes: 10
         shell: pwsh
-        run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -To 0.20.0.0
+        run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -Refused 0.20.0.0
 
-      - name: nova-nix self upgrade exchanges an install for every user, and its service, for another release
+      - name: The same of an install for every user, and its service
         timeout-minutes: 15
         shell: pwsh
-        run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -To 0.20.0.0 -EveryUser
+        run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -Refused 0.20.0.0 -EveryUser
 
       - name: nova-nix self uninstall and self install, over installs of the installer's and over nothing
         timeout-minutes: 15

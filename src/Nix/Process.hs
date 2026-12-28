@@ -36,17 +36,23 @@
 -- On Windows a start is the process library's, as given: upstream's start
 -- there inherits every inheritable handle, and the library closes none
 -- when the standard handles are redirected.
+--
+-- 'runOnConsole' runs a program that takes this one's place at the console
+-- until it ends.
 module Nix.Process
   ( createProcess,
     withCreateProcess,
     readCreateProcessWithExitCode,
+    runOnConsole,
   )
 where
 
 import System.Exit (ExitCode)
 import qualified System.Process as Proc
 #if defined(mingw32_HOST_OS)
-import System.IO (Handle)
+import Control.Exception (bracket_)
+import System.IO (Handle, hFlush, stderr, stdout)
+import System.Win32.Types (ErrCode, failUnlessSuccess)
 #else
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import qualified Control.Exception as E
@@ -70,12 +76,50 @@ import GHC.IO.Handle.FD (mkHandleFromFD)
 import GHC.IO.Handle.Internals (withHandle)
 import GHC.IO.Handle.Types (Handle__ (..))
 import System.Environment (lookupEnv)
-import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hGetContents', hPutStr, stderr, stdin, stdout)
+import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, hGetContents', hPutStr, stderr, stdin, stdout)
 import System.IO.Error (illegalOperationErrorType, ioeSetErrorString, mkIOError)
 import System.Posix.IO (closeFd)
 import System.Posix.Internals (withFilePath)
 import System.Posix.Types (Fd (..))
 import System.Process.Internals (ignoreSigPipe, mkProcessHandle, withCEnvironment, withFilePathException, withForkWait)
+#endif
+
+-- | The standard handles flushed, then a program started as a child that
+-- inherits the console and its standard handles, and waited for.  On Windows
+-- Ctrl+C and Ctrl+Break are held from before the child exists until it has
+-- ended: every process on the console receives them, the child answers them
+-- as it chooses, and this process ignores them to outlive it and to give its
+-- exit status.  The hold is a console handler, which a child does not
+-- inherit, so the child answers both as it would without this process.  An
+-- exception that ends the wait terminates the process started, and only it.
+runOnConsole :: Proc.CreateProcess -> IO ExitCode
+runOnConsole spec = do
+  hFlush stdout
+  hFlush stderr
+  held $ withCreateProcess spec $ \_ _ _ process -> Proc.waitForProcess process
+  where
+#if defined(mingw32_HOST_OS)
+    held = bracket_ holdInterrupts c_console_release_interrupts
+#else
+    held = id
+#endif
+
+#if defined(mingw32_HOST_OS)
+-- | Hold Ctrl+C and Ctrl+Break ('c_console_hold_interrupts'), failing with
+-- the system's message for the error when they cannot be held: this process
+-- would otherwise end while the one it started went on.
+holdInterrupts :: IO ()
+holdInterrupts = failUnlessSuccess "nn_console_hold_interrupts" c_console_hold_interrupts
+
+-- | Answer Ctrl+C and Ctrl+Break in this process, leaving it running, and
+-- give 0 or the Win32 error that stopped it.  The handler is C, for it
+-- runs on a thread of Windows' making.
+foreign import ccall unsafe "nn_console.h nn_console_hold_interrupts"
+  c_console_hold_interrupts :: IO ErrCode
+
+-- | Undo 'c_console_hold_interrupts'.
+foreign import ccall unsafe "nn_console.h nn_console_release_interrupts"
+  c_console_release_interrupts :: IO ()
 #endif
 
 -- | The process library's 'Proc.createProcess', with every descriptor of

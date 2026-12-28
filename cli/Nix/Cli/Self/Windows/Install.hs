@@ -5,7 +5,7 @@
 -- | @nova-nix self install@ on a Windows machine: the look at it, which
 -- answers what "Nix.Cli.Self.Windows.InstallPlan" plans by, and the doing of
 -- each step, for one user or for every user.  A release goes into an install
--- that has a service by the exchange of @self upgrade@ ("Nix.Cli.Exchange").
+-- that has a service by the exchange of "Nix.Cli.Exchange".
 module Nix.Cli.Self.Windows.Install
   ( thisMachine,
     hostWarnings,
@@ -21,18 +21,19 @@ import Control.Exception (IOException, catch, displayException, throwIO, try)
 import Control.Monad (filterM, unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
+import Data.Bifunctor (first)
 import Data.Bits (toIntegralSized)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_, toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Traversable (for)
 import Data.Version (Version)
 import Data.Word (Word32)
 import GHC.Clock (getMonotonicTimeNSec)
-import Nix.Cli.Exchange (FoundService (..), Install (..), InstallState (..), Service (..), Steps (..), WhenFound (..), checkRelease, findService, installState, patiently, replaceRelease, saying, serviceSteps, uninstallerName)
+import Nix.Cli.Exchange (FoundService (..), Install (..), InstallState (..), Service (..), Steps (..), WhenFound (..), checkRelease, findService, installState, patiently, putWholeAgain, replaceRelease, saying, serviceSteps, uninstallerName)
 import Nix.Cli.Release (binFolder, releaseContents, releaseRequired, saidRelease)
 import Nix.Cli.Self.Plan (EveryUser)
 import Nix.Cli.Self.Run (Machine (..))
@@ -150,20 +151,9 @@ thisMachine scope version say = runExceptT $ do
           daemonRegistered = registeredCommand,
           daemonServes = \root -> (>>= maybe (Left "the service is gone; run this again") Right) <$> findService (SharedInstall root) root,
           daemonSteps = \root from found ->
-            (serviceSteps say root from version found)
-              { -- The plan and its end say it.
-                sayStopped = pure (),
-                wholeAgain = releaseAgain EveryUser
-              },
+            serviceSteps say (putWholeAgain (SharedInstall root)) root from version found,
           daemonLongPathKey = longPathKey
         }
-
--- | How an install that could not be moved back becomes whole.
-releaseAgain :: Audience -> Text
-releaseAgain audience =
-  "Run nova-nix self install"
-    <> (case audience of OneUser -> ""; EveryUser -> " --daemon")
-    <> " of the new release again to put a whole release there."
 
 -- | The key, of the machine's registry, of Windows' long path setting, and the
 -- name of its value.
@@ -248,11 +238,11 @@ machineAt say places = do
 
 look :: Places -> IO Found
 look places = do
-  keeper <- case (placeDaemon places, placeInstall places) of
-    (Just daemon, Just (folder, _)) -> KeptByService <$> lookDaemon places daemon folder
-    _ -> KeptByUser <$> placeEveryUser places <*> lookRoot
+  (keeper, served) <- case (placeDaemon places, placeInstall places) of
+    (Just daemon, Just (folder, _)) -> first KeptByService <$> lookDaemon places daemon folder
+    _ -> (,Nothing) <$> (KeptByUser <$> placeEveryUser places <*> lookRoot)
   install <- traverse (lookInstall places) (placeInstall places)
-  pure Found {foundStoreDir = storeDir, foundKeeper = keeper, foundInstall = install}
+  pure Found {foundStoreDir = fromMaybe storeDir served, foundKeeper = keeper, foundInstall = install}
   where
     storeDir = placeStoreDir places
     lookRoot =
@@ -263,27 +253,29 @@ look places = do
           protected <- ownStoreRootProtected storeDir
           if protected then pure RootProtected else RootOpen <$> mountedVolumeAt (takeDirectory storeDir)
 
-lookDaemon :: Places -> DaemonPlaces -> FilePath -> IO DaemonFound
+lookDaemon :: Places -> DaemonPlaces -> FilePath -> IO (DaemonFound, Maybe FilePath)
 lookDaemon places daemon root = do
   canonical <- Dir.canonicalizePath root
-  service <-
+  -- The store is the one the service serves, wherever it is.
+  (service, served) <-
     daemonRegistered daemon >>= \case
-      Nothing -> pure NoService
-      Just command -> case anotherService canonical (placeStoreDir places) command of
-        Just why -> pure (ServiceOfAnother why)
-        Nothing -> either ServiceOfAnother running <$> daemonServes daemon canonical
+      Nothing -> pure (NoService, Nothing)
+      Just command -> case anotherService canonical Nothing command of
+        Just why -> pure (ServiceOfAnother why, Nothing)
+        Nothing -> either (\why -> (ServiceOfAnother why, Nothing)) (\found -> (running found, Just (foundStore found))) <$> daemonServes daemon canonical
   state <- installState root
   listed <- listedFolder (placeHive places) (placeUninstallKey places)
   listedHere <- maybe (pure False) (samePlace root) listed
   long <- peekValueIn (placeHive places) (daemonLongPathKey daemon) longPathName
   own <- daemonOwnInstall daemon
-  pure
-    DaemonFound
-      { daemonService = service,
-        daemonRun = if listedHere then state else CutShort,
-        daemonLongPaths = isOn long,
-        daemonOneUser = own
-      }
+  let found =
+        DaemonFound
+          { daemonService = service,
+            daemonRun = if listedHere then state else CutShort,
+            daemonLongPaths = isOn long,
+            daemonOneUser = own
+          }
+  pure (found, served)
   where
     running found = case foundDoing found of
       NotRunning -> StoppedService
@@ -416,7 +408,7 @@ perform say places = \case
             -- Before the folder that tells of a release in part goes, the
             -- entry's absence takes over from it.
             finishUpgrade = when (served == ServedUnfinished) unlist,
-            runAgain = releaseAgain (audienceOf places)
+            runAgain = putWholeAgain (maybe (OwnInstall root) (const (SharedInstall root)) (placeDaemon places))
           }
         root
   -- The install is good without it, and the warnings at its end tell how to

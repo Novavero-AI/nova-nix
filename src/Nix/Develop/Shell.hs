@@ -70,23 +70,23 @@ import Nix.Host (Host (..))
 import Nix.Store.Path (StoreDir (..), defaultStoreDirText)
 import System.Exit (ExitCode)
 #if defined(mingw32_HOST_OS)
-import Control.Exception (bracket, bracket_, tryJust)
+import Control.Exception (bracket, tryJust)
 import Control.Monad (guard, replicateM)
 import qualified Data.Char as Char
 import Data.Either (lefts, rights)
 import Data.Word (Word32)
 import Nix.Environment (argumentBytes)
 import Nix.HostPath (asciiPath, hostPathBytes)
+import Nix.Process (runOnConsole)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getEnvironment)
-import System.IO (hClose, hFlush, stderr, stdout)
+import System.IO (hClose)
 import System.IO.Error (isAlreadyExistsError)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Random (randomIO, randomRIO)
 import System.Win32.Process (getCurrentProcessId)
-import System.Win32.Types (ErrCode, failUnlessSuccess)
 #else
 import Control.Exception (bracket, catchJust, try, tryJust)
 import Control.Monad (guard)
@@ -484,40 +484,14 @@ windowsEnvironment = do
         (Nothing, _) -> Left (UnreadableVariable Nothing (refusal name "name"))
     refusal name what = "the " <> what <> " of environment variable '" <> T.pack name <> "' holds an unpaired UTF-16 surrogate, which has no UTF-8 form"
 
--- | 'runShell': the standard handles flushed, then the shell started as a
--- child that inherits the console and its standard handles, and waited for.
--- Ctrl+C and Ctrl+Break are held from before the child exists until it has
--- ended: every process on the console receives them, the shell answers them
--- as it chooses, and nova-nix ignores them to outlive it, to give its exit
--- status and to remove the files it used.  The hold is a console handler,
--- which a child does not inherit, so the child answers both as it would
--- without nova-nix.  An exception that ends the wait terminates the process
--- nova-nix started, and only it: what a launcher such as Git's @bash.exe@
--- started goes on running.
+-- | 'runShell': the shell run on the console ('runOnConsole'), so nova-nix
+-- outlives a Ctrl+C that the shell answers, to give its exit status and to
+-- remove the files it used.  What a launcher such as Git's @bash.exe@ started
+-- goes on running where an exception ends the wait.
 windowsRun :: ByteString -> [ByteString] -> Map ByteString ByteString -> IO ExitCode
 windowsRun program arguments variables = do
   (name, args, environment) <- either (ioError . userError . T.unpack) pure (windowsStart program arguments variables)
-  hFlush stdout
-  hFlush stderr
-  bracket_ holdInterrupts c_console_release_interrupts $
-    Proc.withCreateProcess (Proc.proc name args) {Proc.env = Just environment} $ \_ _ _ process ->
-      Proc.waitForProcess process
-
--- | Hold Ctrl+C and Ctrl+Break ('c_console_hold_interrupts'), failing with
--- the system's message for the error when they cannot be held: nova-nix
--- would otherwise end while the shell it started went on.
-holdInterrupts :: IO ()
-holdInterrupts = failUnlessSuccess "nn_console_hold_interrupts" c_console_hold_interrupts
-
--- | Answer Ctrl+C and Ctrl+Break in this process, leaving it running, and
--- give 0 or the Win32 error that stopped it.  The handler is C, for it
--- runs on a thread of Windows' making.
-foreign import ccall unsafe "nn_console.h nn_console_hold_interrupts"
-  c_console_hold_interrupts :: IO ErrCode
-
--- | Undo 'c_console_hold_interrupts'.
-foreign import ccall unsafe "nn_console.h nn_console_release_interrupts"
-  c_console_release_interrupts :: IO ()
+  runOnConsole (Proc.proc name args) {Proc.env = Just environment}
 #else
 developHost = DevelopHost posixTemporaryDirectory posixRcfile posixEnvironment posixReplace
 

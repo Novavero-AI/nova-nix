@@ -359,27 +359,28 @@ serviceAt places = case placeService places of
     judged service = do
       root <- Dir.canonicalizePath (placeRoot places)
       registered <- serviceRegistered service
-      case registered >>= anotherService root storeDir of
+      case registered >>= anotherService root (Just storeDir) of
         Just why -> pure (Left why)
         Nothing -> serviceChanges service storeDir
 
 -- | Why the service is another install's, where it is, given the canonical
--- folder of an install, its store and the command line the service is
--- registered with.
-anotherService :: FilePath -> FilePath -> String -> Maybe Text
-anotherService root storeDir command
-  | either (const True) (not . sameDirectory storeDir) (servedStore root (Just command)) =
+-- folder of an install, the store the service has to serve where one is asked
+-- for, and the command line the service is registered with.
+anotherService :: FilePath -> Maybe FilePath -> String -> Maybe Text
+anotherService root wanted command
+  | either (const True) elsewhere (servedStore root (Just command)) =
       Just $
         "the service "
           <> serviceName
           <> " is registered as '"
           <> T.pack command
-          <> "', which does not run "
-          <> T.pack (programIn root)
-          <> " for the store "
-          <> T.pack storeDir
+          <> "', which does not "
+          <> maybe ("serve a store with " <> program) (\storeDir -> "run " <> program <> " for the store " <> T.pack storeDir) wanted
           <> "; remove that service with its own nova-nix daemon uninstall, then run this again"
   | otherwise = Nothing
+  where
+    program = T.pack (programIn root)
+    elsewhere served = not (all (`sameDirectory` served) wanted)
 
 -- | The install at the places given.  The lock that
 -- 'machineHold' takes is kept in a cell, since the step that removes the
