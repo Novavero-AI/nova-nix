@@ -222,12 +222,24 @@ installsItself WindowsHost install to
   | to <= lastWithoutSelf =
       Left
         ( releaseName to
-            <> " has no self install command, so nova-nix self upgrade cannot install it. To install it, give -Version "
+            <> " has no self install command, so nova-nix self upgrade cannot install it. To install it, run in "
+            <> shell
+            <> ": & ([scriptblock]::Create((irm "
+            <> scriptWithoutSelf
+            <> "))) -Version "
             <> T.pack (showVersion to)
-            <> " to the installer's script"
-            <> installerFor install
+            <> daemonFlag
         )
+  where
+    (shell, daemonFlag) = case install of
+      SharedInstall _ -> ("an elevated PowerShell", " -Daemon")
+      _ -> ("PowerShell", "")
 installsItself _ _ _ = Right ()
+
+-- | The last script of the installer that puts a release in place itself on
+-- Windows.  Those after it run the release's @self install@.
+scriptWithoutSelf :: Text
+scriptWithoutSelf = "https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.ps1"
 
 -- | Refuse an install whose folder is a link.  A release is unpacked and
 -- started beside the folder, which for a link is beside where it leads, where
