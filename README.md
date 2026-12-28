@@ -34,7 +34,8 @@ and downloads from binary caches. Its commands are its own: `nova-nix eval`,
 
 ## Install
 
-Windows, in PowerShell:
+Windows, in PowerShell, with Developer Mode on (Settings, For developers) or as
+administrator:
 
 ```powershell
 irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex
