@@ -165,11 +165,10 @@ was not there:
 nova-nix pc remove
 ```
 
-`nova-nix self uninstall` does this itself, as its first step, and leaves what
-you changed by hand as it is. It names that before it asks. To have back what
-was there before in place of your change, run `nova-nix pc remove --force`
-first. Removing nova-nix from Settings leaves what `pc` changed as it is, so run
-`pc remove` before you remove it there.
+`nova-nix self uninstall`, which Uninstall in Settings runs too, does this
+itself, as its first step, and leaves what you changed by hand as it is. It
+names that before it asks. To have back what was there before in place of your
+change, run `nova-nix pc remove --force` first.
 
 The packages of a generation are kept in the store for a rollback until then.
 Once everything is given back, `nova-nix store gc` deletes those that nothing

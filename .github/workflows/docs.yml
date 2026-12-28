@@ -1,9 +1,9 @@
 name: Docs
 
 # Runs the console sessions the documentation pages show, each page on the
-# operating system it is written for, as a reader would type them: a
-# page's own install command installs the latest release, so this checks
-# the pages against what a reader gets, not against this commit's build.
+# operating system it is written for, as a reader would type them, with the
+# latest release installed as the page says, so this checks the pages
+# against what a reader gets, not against this commit's build.
 # That makes it depend on the network and on the latest release, so it is
 # not one of CI's required checks: it runs on a pull request that changes
 # a page it runs or this check, every night to catch drift from a release,
@@ -53,6 +53,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The Windows installer asks before it installs, and nobody can answer
+      # here, so its page shows the command in a block that is not run and
+      # this gives the answer.
+      - name: Install nova-nix as the Windows page says
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Yes'
 
       - uses: ./.github/actions/docs-page
         with:

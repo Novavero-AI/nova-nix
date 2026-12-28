@@ -18,14 +18,15 @@ rather than building on your machine.
 
 In PowerShell, as yourself:
 
-```console
-> irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex
+```powershell
+irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex
 ```
 
-The installer checks the release against its published checksums, puts
-nova-nix in `%LOCALAPPDATA%\Programs\nova-nix`, creates the store in
-`C:\nix` and adds nova-nix to your user `Path`. Open a new terminal, so it
-sees the new `Path`, and check that it runs:
+This checks the release against its published checksums and runs it. nova-nix
+says what it will do and asks before it does it: it puts itself in
+`%LOCALAPPDATA%\Programs\nova-nix`, creates the store in `C:\nix`, adds an
+entry to Installed apps and adds its folder to your user `Path`. Check that it
+runs:
 
 ```console
 > nova-nix eval --expr '1 + 2'
@@ -86,9 +87,9 @@ nova-nix self uninstall --remove-store
 ```
 
 `nova-nix self uninstall --help` says what each removes and what it leaves.
-Removing nova-nix from Settings, Apps, Installed apps (Apps & features on
-Windows 10) keeps the store too, and leaves what `pc` changed as it is, so run
-`nova-nix pc remove` before you remove it there.
+Uninstall in Settings, Apps, Installed apps (Apps & features on Windows 10)
+runs `nova-nix self uninstall` in a window of its own, so it keeps the store
+too.
 
 After `--remove-store`, the `result` link the build left in the current folder
 leads into a store that is gone. This removes the link alone:
