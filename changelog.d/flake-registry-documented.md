@@ -1,1 +1,0 @@
-- **The command-line reference and `--help` name the setting `flake-registry`, and the reference's summary of exit statuses names 101.** nova-nix read the setting, which names the global flake registry, and no page said so. The summary left out the status of a build whose builder is killed at `timeout` or `max-silent-time`.

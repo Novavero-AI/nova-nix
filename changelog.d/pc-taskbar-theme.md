@@ -1,2 +1,0 @@
-- **The taskbar follows `theme.dark` when `nova-nix pc` changes the user's variables too.** Windows was told of the variables before the theme, and the taskbar then took the new theme's text colour and kept the old background, so its clock and icons could hardly be read. The variables are announced last now, in `pc switch`, `pc rollback` and `pc remove`.
-- **Library API:** `announce` of `Nix.Pc.Run`'s `Machine` takes the areas as a list, in the order to announce them, where it took a set.
