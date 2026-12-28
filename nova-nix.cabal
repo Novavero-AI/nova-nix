@@ -373,7 +373,7 @@ library
   -- (Nix.Store.PosixTree), a develop shell's temporary files,
   -- environment and exec on POSIX, and on Windows its start as a child
   -- with Ctrl+C and Ctrl+Break held meanwhile
-  -- (Nix.Develop.Shell; cbits/nn_console.c), a build user's lookup, lock
+  -- (Nix.Process; cbits/nn_console.c), a build user's lookup, lock
   -- file and files (Nix.Builder.BuildUser), and on Windows the daemon's
   -- named pipe and the accounts its clients are named by
   -- (Nix.Daemon.Pipe), its run as a service (Nix.Daemon.Service), and its

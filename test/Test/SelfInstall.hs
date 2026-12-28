@@ -65,7 +65,7 @@ import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
 import Nix.Cli.Exchange (FoundService (..), Service (..), WhenFound (..))
 import Nix.Cli.Self.Windows.Install (DaemonPlaces (..), Places (..), machineAt)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
-import Nix.Daemon.ServiceInstall (ServiceState (..), serviceCommandLine)
+import Nix.Daemon.ServiceInstall (ServiceState (..), installedStore, serviceCommandLine)
 import Nix.Cli.Self.Windows.InstallPlan (absentRootText)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Registry (expandingValue)
@@ -1045,13 +1045,15 @@ forEveryUserAt base places service =
           DaemonPlaces
             { daemonOwnInstall = pure False,
               daemonRegistered = readIORef (registeredAs service),
-              daemonServes = const (Right . found <$> readIORef (runningAs service)),
+              daemonServes = const $ do
+                named <- (>>= installedStore) <$> readIORef (registeredAs service)
+                Right . found named <$> readIORef (runningAs service),
               daemonSteps = \root _ _ -> stepsIn root,
               daemonLongPathKey = testKey <> "\\long"
             }
     }
   where
-    found running = FoundService (maybe NotRunning Answering running) (placeStoreDir places) defaultPoolSizes
+    found named running = FoundService (maybe NotRunning Answering running) (fromMaybe (placeStoreDir places) named) defaultPoolSizes
     stepsIn root =
       Service
         { disableIt = pure (Right (pure (Right ()))),
@@ -1065,7 +1067,6 @@ forEveryUserAt base places service =
             pure (Right ()),
           startOld = start root,
           startNew = start root,
-          sayStopped = pure (),
           byHand = "",
           wholeAgain = ""
         }
@@ -1218,8 +1219,18 @@ testDaemonInstall =
         ran <- run places
         made <- Dir.doesPathExist (base </> "install")
         pure $
-          assertEqual "refused" True (either ("does not run" `T.isInfixOf`) (const False) ran)
-            `andThen` assertEqual "made" False made
+          assertEqual "refused" True (either ("does not serve a store with" `T.isInfixOf`) (const False) ran)
+            `andThen` assertEqual "made" False made,
+      runTestM "a service that serves a store elsewhere is installed over, and set up for that store" . onService "daemon-elsewhere" $ \base places service -> do
+        let root = base </> "install"
+            elsewhere = base </> "elsewhere\\store"
+        olderServed base places service False
+        writeIORef (registeredAs service) (Just (serviceCommandLine (root </> "bin\\nova-nix.exe") elsewhere))
+        Dir.createDirectory (root </> "next")
+        ran <- run places
+        pure $
+          assertEqual "set up for" (Right [elsewhere]) (fmap (\(steps, _) -> [dir | SetUpService _ _ dir <- steps]) ran)
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
     ]
   where
     stoppedSaying text = \case

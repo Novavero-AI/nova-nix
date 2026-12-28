@@ -2,9 +2,9 @@
 {-# LANGUAGE TupleSections #-}
 
 -- | @nova-nix self upgrade@ ("Nix.Cli.Exchange"): the releases it goes to, the
--- installs it works on, and the exchange of a release for another, on a model
--- of a folder, with and without a service that runs from it, and on folders of
--- its own.
+-- installs it works on, the exchange of a release for another, on a model of
+-- a folder, with and without a service that runs from it, and on folders of its
+-- own, and a release that installs itself.
 module Test.Exchange
   ( testExchange,
     testExchangeIO,
@@ -39,7 +39,6 @@ import Nix.Cli.Exchange
     InstallState (..),
     Move (..),
     RefusedMove (..),
-    Remover (..),
     Service (..),
     Steps (..),
     Wanted (..),
@@ -47,35 +46,44 @@ import Nix.Cli.Exchange
     describeUpgrade,
     exchangeMoves,
     exchangeServed,
+    goingBack,
     installOf,
     installRelease,
     installState,
-    keptRemovable,
+    installsItself,
     nothingToDo,
-    ownAgain,
     patiently,
-    recordIn,
-    removerOf,
+    putWholeAgain,
     runMoves,
+    runToEnd,
     saying,
     servedStore,
     serviceSays,
     serviceSteps,
     setUpArguments,
+    stagingPrefix,
+    stateWarnings,
     undone,
+    unlinkedFolder,
     unpackRelease,
     upgradable,
+    upgradeAgain,
+    upgradeByInstall,
     upgradedLines,
   )
-import Nix.Cli.Release (Offer (..))
+import Nix.Cli.Release (Offer (..), releaseFile)
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), keptPoolSizes)
 import Nix.Daemon.ServiceInstall (ServiceState (..))
+import Nix.Hash (sha256Digest)
 import Nix.Host (Host (..), currentHost)
 import Nix.Profile.Generation (Changes (..))
 import qualified System.Directory as Dir
-import System.FileLock (SharedExclusive (Exclusive), withFileLock)
+import System.Exit (ExitCode (..))
+import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
 import System.FilePath (isPathSeparator, makeRelative, takeDirectory, (<.>), (</>))
+import System.IO (IOMode (ReadMode), hClose, openBinaryFile)
 import System.IO.Error (mkIOError, permissionErrorType)
+import qualified System.Process as Proc
 import Test.Harness (allFailures, andThen, assertEqual, assertLeft, forceRemoveIfExists, quickly, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
@@ -132,19 +140,36 @@ testExchange = do
             assertEqual "to one without, for every user" ["nova-nix 0.25.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.25.0.0 has no self upgrade command. To come back, run the installer with -Daemon: https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md"] (upgradedLines (SharedInstall "shared") running (makeVersion [0, 25, 0, 0])),
             assertEqual "to the same one" ["nova-nix 0.23.0.0 is installed again, whole."] (upgradedLines own running running)
           ],
-      runTestM "the list of installed apps shows a release where it has this install, and nowhere else" $ do
-        folder <- Dir.getTemporaryDirectory >>= Dir.canonicalizePath
-        let written location = do
-              entry <- newIORef (Map.fromList (("DisplayVersion", "0.23.0.0") : [("InstallLocation", T.pack path) | Just path <- [location]]))
-              recordIn (\name -> Map.lookup name <$> readIORef entry) (\name text -> modifyIORef' entry (Map.insert name text)) folder newer
-              Map.lookup "DisplayVersion" <$> readIORef entry
-        this <- written (Just folder)
-        another <- written (Just (folder </> "another"))
-        none <- written Nothing
-        pure $
-          assertEqual "this install" (Just "0.24.0.0") this
-            `andThen` assertEqual "one in another folder" (Just "0.23.0.0") another
-            `andThen` assertEqual "none" (Just "0.23.0.0") none,
+      runTest "on Windows a release with no self install is refused, naming the installer" $
+        let to host install = installsItself host install . makeVersion
+            refusedSaying parts = first (\why -> all (`T.isInfixOf` why) parts)
+         in allFailures
+              [ assertEqual "up to the last without" (Left True) (refusedSaying ["no self install command", "-Version 0.25.0.0 to the installer's script: https"] (to WindowsHost own [0, 25, 0, 0])),
+                assertEqual "for every user" (Left True) (refusedSaying ["-Version 0.20.0.0 to the installer's script with -Daemon: https"] (to WindowsHost (SharedInstall "shared") [0, 20, 0, 0])),
+                assertEqual "a later one" (Right ()) (to WindowsHost own [0, 26, 0, 0]),
+                assertEqual "on POSIX" (Right ()) (to PosixHost own [0, 20, 0, 0])
+              ],
+      runTest "after a release has installed itself, the way back is said where the old one can be gone to" $
+        allFailures
+          [ assertEqual "another release" ["To go back, run: nova-nix self upgrade 0.26.0.0"] (goingBack (makeVersion [0, 26, 0, 0]) (makeVersion [0, 27, 0, 0])),
+            assertEqual "the same one" [] (goingBack (makeVersion [0, 26, 0, 0]) (makeVersion [0, 26, 0, 0]))
+          ],
+      runTest "an install that is not whole is told of the installer for its audience" $
+        allFailures
+          [ assertEqual "for one user" True ("the installer (https" `T.isInfixOf` putWholeAgain own),
+            assertEqual "for every user" True ("the installer with -Daemon (https" `T.isInfixOf` putWholeAgain (SharedInstall "shared"))
+          ],
+      runTest "a program that an upgrade unpacked carries on by the upgrade, since it does not stay" $
+        allFailures
+          [ assertEqual "unpacked" (Just "nova-nix self upgrade 0.24.0.0") (upgradeAgain newer ("Programs" </> (stagingPrefix <> "1f") </> "release" </> program)),
+            assertEqual "installed" Nothing (upgradeAgain newer ("Programs" </> "nova-nix" </> program)),
+            assertEqual "unpacked by hand" Nothing (upgradeAgain newer ("Downloads" </> "nova-nix-windows-x64" </> program))
+          ],
+      runTest "an install that was cut short is warned of" $
+        allFailures
+          [ assertEqual "cut short" ["an earlier upgrade was cut short, and may have left parts of two releases"] (stateWarnings CutShort),
+            assertEqual "whole" [] (stateWarnings Whole)
+          ],
       runTest "an install is known by where its program is" $
         let folders = InstallFolders (Just ("home" </> "own")) (Just ("machine" </> "shared"))
             other = "elsewhere" </> program
@@ -177,21 +202,19 @@ testExchange = do
                 ([], [])
               ]
           ],
-      runTest "a dry run says what becomes of the service" $
-        let described found = drop 1 (describeUpgrade "root" running (Offer newer "a.zip" "") ((\doing -> FoundService doing "store" (keptPoolSizes [])) <$> found))
-            stopping = "stopping the service nova-nix, which ends any build it runs"
-            putting = "putting nova-nix 0.24.0.0 in the place of 0.23.0.0 in root"
-            setting = "setting up the service nova-nix again for the store store, and "
+      runTest "a dry run says who puts the release in place, and what becomes of a service" $
+        let described host install = drop 1 (describeUpgrade host install "root" running (Offer newer "a.zip" ""))
+            installing = "having nova-nix 0.24.0.0 install itself in root, in the place of 0.23.0.0"
          in allFailures
-              [ assertEqual "none" [putting] (described Nothing),
-                assertEqual "one that runs" [stopping, putting, setting <> "starting it"] (described (Just Silent)),
-                assertEqual "one that is stopped" [putting, "setting up the service nova-nix again for the store store, without starting it"] (described (Just NotRunning))
+              [ assertEqual "POSIX" ["putting nova-nix 0.24.0.0 in the place of 0.23.0.0 in root"] (described PosixHost own),
+                assertEqual "Windows, for one user" [installing] (described WindowsHost own),
+                assertEqual "Windows, for every user" [installing, "which stops the service nova-nix if it runs, ending any build it runs, and sets it up with the new release"] (described WindowsHost (SharedInstall "shared"))
               ],
       runTest "the commands to start the service by hand quote a store with a space" $
         assertEqual
           "the commands"
           "nova-nix daemon install --store \"D:\\my nix\\store\" --build-accounts 3; Start-Service nova-nix"
-          (byHand (serviceSteps (const (pure ())) "root" (Just running) newer (FoundService (Answering "nova-nix 0.23.0.0") "D:\\my nix\\store" (keptPoolSizes [Slot OrdinaryPool 3])))),
+          (byHand (serviceSteps (const (pure ())) "" "root" (Just running) newer (FoundService (Answering "nova-nix 0.23.0.0") "D:\\my nix\\store" (keptPoolSizes [Slot OrdinaryPool 3])))),
       runTestM "a line that cannot be written stops neither a step nor a wait" $ do
         let full = const (throwIO refusal)
             held = userError "held"
@@ -234,7 +257,7 @@ testExchange = do
       runTestM "a service that cannot be disabled is left alone, and nothing is said of it" $ do
         let untouched :: IO a
             untouched = throwIO (userError "touched")
-            service = Service {disableIt = pure (Left "refused"), stopIt = untouched, setItUp = untouched, startOld = untouched, startNew = untouched, sayStopped = untouched, byHand = "", wholeAgain = ""}
+            service = Service {disableIt = pure (Left "refused"), stopIt = untouched, setItUp = untouched, startOld = untouched, startNew = untouched, byHand = "", wholeAgain = ""}
         assertEqual "the outcome" (Left (Whole, "refused. Nothing was changed.")) <$> exchangeServed service Whole untouched untouched untouched,
       runTestM "an exchange puts every entry of the new release in place, or none, wherever it stops" $
         quickly exchangeIsWhole,
@@ -423,7 +446,6 @@ onMachine (Before startType state) ran (Exchange moves before _) run = do
                 setItUp = step (pure ()) setUp,
                 startOld = start "old",
                 startNew = start "new",
-                sayStopped = pure (),
                 byHand = "the commands",
                 wholeAgain = "the way back"
               }
@@ -557,14 +579,14 @@ testExchangeIO = do
       inRoot = bracket_ (forceRemoveIfExists root *> writeFiles root oldRelease) (forceRemoveIfExists root)
       -- What an upgrade that was cut short leaves.
       cutShort = writeFiles root [("LICENSE", "new"), ("next" </> "release" </> "bin" </> "half", "half")]
-      stepsFor archive = Steps {fillRelease = fill (pure archive), checkProgram = isNew, sayWaiting = const (pure ()), servedBy = Nothing, finishUpgrade = pure (), runAgain = ownAgain}
+      stepsFor archive = Steps {fillRelease = fill (pure archive), checkProgram = isNew, sayWaiting = const (pure ()), servedBy = Nothing, finishUpgrade = pure (), runAgain = putWholeAgain (OwnInstall root)}
       fill = unpackRelease (const (pure ()))
       toNew = stepsFor (Right (archiveOf newRelease))
       upgradeTo archive = installRelease (stepsFor archive) root
       isNew path = (\bytes -> if bytes == "new program" then Right () else Left "not the new program") <$> BS.readFile path
       isInstalled = assertEqual "the files" (sort (("uninstall.ps1", "the installer's") : newRelease)) <$> filesIn root
       unchanged = andThen . assertEqual "the state" Whole <$> installState root <*> (assertEqual "the files" oldRelease <$> filesIn root)
-  sequence
+  sequence $
     [ runTestM "a release takes the place of another whole, and what the installer put beside it stays" $
         inRoot $ do
           -- An old release whose program has ended.
@@ -591,26 +613,6 @@ testExchangeIO = do
               `andThen` assertLeft "an archive with a link" linked
               `andThen` assertEqual "a program that is another release's" (Left "not the new program") other
               `andThen` files,
-      runTestM "a release with no self uninstall is refused where nothing else removes the install" $
-        inRoot $ do
-          own <- removerOf root
-          Dir.removeFile (root </> "uninstall.ps1")
-          none <- removerOf root
-          let to older = keptRemovable WindowsHost (OwnInstall root) none (makeVersion older)
-          pure $
-            assertEqual "what removes it" [ScriptRemoves, ProgramRemoves] [own, none]
-              `andThen` assertLeft "up to the last without" (to [0, 25, 0, 0])
-              `andThen` assertEqual "a later one" (Right ()) (to [0, 26, 0, 0])
-              `andThen` assertEqual
-                "where the script removes it, or it is another install"
-                [Right (), Right (), Right ()]
-                [ keptRemovable host install runs (makeVersion [0, 20, 0, 0])
-                | (host, install, runs) <- [(WindowsHost, OwnInstall root, own), (PosixHost, OwnInstall root, none), (WindowsHost, SharedInstall root, own)]
-                ]
-              `andThen` assertEqual
-                "one for every user is removed by the program too"
-                (Left True)
-                (first (\why -> all (`T.isInfixOf` why) ["self uninstall --daemon", "with -Daemon"]) (keptRemovable WindowsHost (SharedInstall root) none (makeVersion [0, 25, 0, 0]))),
       runTestM "a release without its program is refused" $
         inRoot $ do
           outcome <- installRelease (stepsFor (Right (archiveOf (filter ((/= program) . fst) newRelease)))) {checkProgram = const (pure (Right ()))} root
@@ -656,7 +658,7 @@ testExchangeIO = do
       runTestM "an install with a service gets the release that its service works with, and keeps the old one otherwise" $
         inRoot $ do
           let works = pure (Right ())
-              served start = toNew {servedBy = Just Service {disableIt = pure (Right works), stopIt = pure (Right ServiceRunning), setItUp = works, startOld = works, startNew = start, sayStopped = pure (), byHand = "", wholeAgain = ""}}
+              served start = toNew {servedBy = Just Service {disableIt = pure (Right works), stopIt = pure (Right ServiceRunning), setItUp = works, startOld = works, startNew = start, byHand = "", wholeAgain = ""}}
           refused <- installRelease (served (pure (Left "no answer"))) root
           files <- unchanged
           outcome <- installRelease (served works) root
@@ -671,6 +673,119 @@ testExchangeIO = do
           outcome <- withFileLock (root </> "upgrade.lock") Exclusive (const (installRelease toNew root))
           andThen (assertLeft "a second upgrade" outcome) <$> unchanged
     ]
+      <> upgradeByInstallTests (tmpBase </> "nova-nix-test-self-upgrade")
+
+-- | A release that is downloaded to install itself, in folders of the test's
+-- own, with a download and a start of its own.
+upgradeByInstallTests :: FilePath -> [IO Bool]
+upgradeByInstallTests base =
+  [ runTestM "the release is started from a folder of its own, which goes when it has ended, however it ended" $
+      fmap allFailures . for audiences $ \(install, flags) ->
+        fmap allFailures . for [Right ExitSuccess, Right (ExitFailure 3), Left refusal] $ \ending ->
+          onInstall $ do
+            started <- newIORef []
+            outcome <- try . upgrade install archive $ \ran arguments -> do
+              held <- BS.readFile ran
+              free <- lockFree root
+              kept <- not <$> lockFree (takeDirectory (takeDirectory (takeDirectory ran)))
+              writeIORef started [(takeDirectory ran, held, arguments, free, kept)]
+              either throwIO pure ending
+            ran <- readIORef started
+            left <- staged
+            pure $
+              assertEqual "how it ended" (fmap Right ending) outcome
+                `andThen` assertEqual "what was started" [(True, "new program", ["self", "install"] <> flags <> ["--yes"], True, True)] [(isStaged folder, held, arguments, free, kept) | (folder, held, arguments, free, kept) <- ran]
+                `andThen` assertEqual "what is left" [] left,
+    runTestM "an archive that is not the listed one, or a program that does not run, starts nothing" $
+      onInstall $ do
+        let never _ _ = throwIO (userError "started")
+        altered <- upgradeListed own archive (archiveOf (("share" </> "more", "more") : newRelease)) never
+        other <- upgrade own (archiveOf oldRelease) never
+        left <- staged
+        pure $
+          assertLeft "another archive than the listed one" altered
+            `andThen` assertLeft "a program that does not run" other
+            `andThen` assertEqual "what is left" [] left,
+    runTestM "what a run that was cut short left goes with the next, and a link is not followed" $
+      onInstall $ do
+        writeFiles base [(stagingPrefix <> "old" </> "release" </> program, "old"), ("outside" </> "kept", "kept")]
+        link (base </> (stagingPrefix <> "link")) (base </> "outside")
+        outcome <- upgrade own archive (\_ _ -> pure ExitSuccess)
+        left <- staged
+        kept <- filesIn (base </> "outside")
+        pure $
+          assertEqual "the outcome" (Right ExitSuccess) outcome
+            `andThen` assertEqual "what is left" [] left
+            `andThen` assertEqual "where the link led" [("kept", "kept")] kept,
+    runTestM "a folder that another upgrade removes meanwhile is not waited for" $
+      onInstall $ do
+        let kept = base </> (stagingPrefix <> "a")
+            gone = base </> (stagingPrefix <> "b")
+        writeFiles kept [("held", "held")]
+        writeFiles gone [("file", "theirs")]
+        said <- newIORef []
+        -- Only Windows waits, for the folder that is kept, whose file is open
+        -- until then.  The other goes while it does.
+        handle <- openBinaryFile (kept </> "held") ReadMode
+        let say line = do
+              modifyIORef' said (line :)
+              when (T.pack kept `T.isInfixOf` line) (forceRemoveIfExists gone *> hClose handle)
+        outcome <- upgradeByInstall say own root (Offer version "a.tar" (sha256Digest archive)) (const (pure (Right archive))) isNew (\_ _ -> pure ExitSuccess)
+        hClose handle
+        heard <- readIORef said
+        pure $
+          assertEqual "the outcome" (Right ExitSuccess) outcome
+            `andThen` assertEqual "waited for the gone one" False (any (T.pack gone `T.isInfixOf`) heard)
+            `andThen` assertEqual "waited for the kept one" (currentHost == WindowsHost) (any (T.pack kept `T.isInfixOf`) heard),
+    runTestM "a run that another holds the install against takes and leaves nothing" $
+      onInstall $ do
+        writeFiles base [(stagingPrefix <> "theirs" </> "file", "theirs")]
+        outcome <- withFileLock (root </> "upgrade.lock") Exclusive (const (upgrade own archive (\_ _ -> pure ExitSuccess)))
+        left <- staged
+        pure (assertLeft "while another runs" outcome `andThen` assertEqual "what is there" [stagingPrefix <> "theirs"] left),
+    runTestM "the folder of an upgrade that is at work is left" $
+      onInstall $ do
+        let theirs = base </> (stagingPrefix <> "theirs")
+        writeFiles theirs [("file", "theirs")]
+        outcome <- withFileLock (theirs </> "upgrade.lock") Exclusive (const (upgrade own archive (\_ _ -> pure ExitSuccess)))
+        left <- staged
+        pure (assertEqual "the outcome" (Right ExitSuccess) outcome `andThen` assertEqual "what is there" [stagingPrefix <> "theirs"] left),
+    runTestM "a program is run to its end, and its status is the answer" $ do
+      -- Not cmd, which reads its own command line and not the arguments.
+      let (shell, flags) = case currentHost of
+            WindowsHost -> ("powershell", ["-NoProfile", "-NonInteractive", "-Command"])
+            PosixHost -> ("sh", ["-c"])
+      assertEqual "the status" (ExitFailure 3) <$> runToEnd shell (flags <> ["exit 3"]),
+    runTestM "an install folder that is a link is refused" $
+      onInstall $ do
+        link (base </> "linked") root
+        linked <- unlinkedFolder (base </> "linked")
+        plain <- unlinkedFolder root
+        pure (assertLeft "a link" linked `andThen` assertEqual "a folder" (Right ()) plain)
+  ]
+  where
+    root = base </> "nova-nix"
+    own = OwnInstall root
+    audiences = [(own, []), (SharedInstall root, ["--daemon"])]
+    onInstall = bracket_ (forceRemoveIfExists base *> writeFiles root oldRelease) (forceRemoveIfExists base)
+    archive = archiveOf newRelease
+    version = makeVersion [0, 24, 0, 0]
+    upgrade install served = upgradeListed install served served
+    -- An upgrade whose release lists the hash of one archive and serves
+    -- another.
+    upgradeListed install listed served =
+      upgradeByInstall (const (pure ())) install root (Offer version "a.tar" (sha256Digest listed)) download isNew
+      where
+        download url
+          | url == releaseFile version "a.tar" = pure (Right served)
+          | otherwise = pure (Left ("not asked for: " <> url))
+    isNew path = (\bytes -> if bytes == "new program" then Right () else Left "not the new program") <$> BS.readFile path
+    lockFree folder = isJust <$> withTryFileLock (folder </> "upgrade.lock") Exclusive (const (pure ()))
+    staged = filter (T.isPrefixOf (T.pack stagingPrefix) . T.pack) <$> Dir.listDirectory base
+    isStaged folder = takeDirectory (takeDirectory (takeDirectory folder)) == base
+    link from to = case currentHost of
+      WindowsHost -> Proc.callCommand ("mklink /J \"" <> from <> "\" \"" <> to <> "\" >nul")
+      PosixHost -> Dir.createDirectoryLink to from
 
 -- | Write files in a folder, with the folders they are in.
 writeFiles :: FilePath -> Files -> IO ()

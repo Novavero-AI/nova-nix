@@ -1,9 +1,9 @@
 /* The console's interrupt keys while a child program owns the terminal
- * (Nix.Develop.Shell): nova-nix waits for the shell it starts on Windows,
- * and Ctrl+C and Ctrl+Break reach every process on the console, so nova-nix
- * must outlive them while the shell answers them as it chooses.  The
- * handler is a function of this file's own, since Windows runs it on a
- * thread it makes, where no Haskell code may run.
+ * (Nix.Process): nova-nix waits for the program it runs on Windows, such as
+ * a develop shell, and Ctrl+C and Ctrl+Break reach every process on the
+ * console, so nova-nix must outlive them while the child answers them as it
+ * chooses.  The handler is a function of this file's own, since Windows runs
+ * it on a thread it makes, where no Haskell code may run.
  *
  * The cabal c-sources entry is unconditional and the C99 strict job lints
  * every C file under cbits on Linux, so every other platform compiles a

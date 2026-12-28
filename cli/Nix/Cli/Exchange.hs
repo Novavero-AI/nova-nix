@@ -35,6 +35,10 @@
 -- release, started, and asked which release it is.  Where one of these fails,
 -- the old release goes back in its place and sets its service up again.  A
 -- service that was stopped is set up and not started.
+--
+-- On Windows @nova-nix self upgrade@ makes no exchange of its own: it unpacks
+-- the release beside the install and has that release's program install
+-- itself.
 module Nix.Cli.Exchange
   ( -- * Going from one release to another
     Wanted (..),
@@ -83,22 +87,24 @@ module Nix.Cli.Exchange
 
     -- * An upgrade
     describeUpgrade,
+    installsItself,
+    goingBack,
+    unlinkedFolder,
+    upgradeAgain,
+    upgradeByInstall,
+    runToEnd,
+    stagingPrefix,
     Steps (..),
     installRelease,
     replaceRelease,
     unpackRelease,
-    ownAgain,
-    Remover (..),
-    removerOf,
-    keptRemovable,
+    putWholeAgain,
     checkRelease,
-    recordRelease,
-    recordIn,
   )
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, SomeException, allowInterrupt, bracket, catch, displayException, fromException, mask_, onException, throwIO, try, uninterruptibleMask_)
+import Control.Exception (IOException, SomeException, allowInterrupt, bracket, catch, displayException, finally, fromException, mask_, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (filterM, mfilter, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.Trans (lift)
@@ -106,16 +112,18 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (traverse_)
-import Data.List (partition)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (isPrefixOf, partition)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Version (Version, makeVersion, showVersion)
+import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOException (ioe_description))
 import Nix.Builder.Devices (devicesRunSeconds)
-import Nix.Cli.Release (Offer (..), binFolder, programEntry, readProgram, releaseFile, releaseName, saysRelease)
+import Nix.Cli.Release (Offer (..), binFolder, downloadRelease, programEntry, readProgram, releaseFile, releaseName, saysRelease)
 import Nix.Concurrent (overlapped)
 import Nix.Daemon.BuildAccounts (PoolSizes (..), madePoolSizes, unSlotCount)
 import Nix.Daemon.Client (ClientFailure (..), daemonInfo, offeredVersion, runClient)
@@ -127,16 +135,18 @@ import Nix.Daemon.ServiceInstall (ServiceState (..), disableService, installedSt
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchiveFile)
 import Nix.Fetch.Tree (Blob, Tree (..), blobFile)
 import Nix.Host (Host (..), currentHost)
+import Nix.Process (runOnConsole)
 import Nix.Profile.Generation (localAppDataFolder)
 import Nix.Store.EntryName (entryNamePath)
 import Nix.Store.Path (defaultStoreDir)
-import Nix.Store.Tree (flushFile)
-import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, doesFileExist, doesPathExist, getHomeDirectory, listDirectory, removePathForcibly, renamePath)
+import Nix.Store.Tree (flushFile, removeTree)
+import Numeric (showHex)
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesPathExist, getHomeDirectory, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
-import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
+import System.FileLock (SharedExclusive (Exclusive), tryLockFile, unlockFile, withTryFileLock)
 import System.FilePath (equalFilePath, takeDirectory, takeFileName, (</>))
-import System.IO.Error (isPermissionError)
+import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.OsPath (decodeFS)
 import System.Process (CreateProcess (create_group), proc)
 import System.Timeout (timeout)
@@ -144,8 +154,6 @@ import Text.Read (readMaybe)
 #if defined(mingw32_HOST_OS)
 import Foreign.Ptr (nullPtr)
 import Nix.Daemon.ServiceInstall (actAsAdministrators)
-import Nix.Pc.Registry (textValue, valueText)
-import Nix.Pc.Win32 (Hive (..), readValueIn, writeValueIn)
 import System.Win32.Shell (cSIDL_PROGRAM_FILES, sHGFP_TYPE_CURRENT, sHGetFolderPath)
 #else
 import System.Posix.Files (fileOwner, getFileStatus, setFileMode)
@@ -183,42 +191,9 @@ nothingToDo Whole running wanted = case wanted of
     | running == named -> Just (releaseName running <> " is installed already.")
   _ -> Nothing
 
--- | The newest release that has neither a @self upgrade@ nor a @self
--- uninstall@ command, so that nobody is left with a command that is not there.
-lastWithoutSelfUpgrade :: Version
-lastWithoutSelfUpgrade = makeVersion [0, 25, 0, 0]
-
--- | What an install on Windows has to remove it.
-data Remover
-  = -- | The installer's script, in the install's folder.
-    ScriptRemoves
-  | -- | The program's own @self uninstall@ alone.
-    ProgramRemoves
-  deriving (Eq, Show)
-
--- | What removes the install in a folder.
-removerOf :: FilePath -> IO Remover
-removerOf root = (\there -> if there then ScriptRemoves else ProgramRemoves) <$> doesFileExist (root </> uninstallerName)
-
--- | Why an upgrade does not go to a release, where only the program removes
--- the install and the release has no @self uninstall@.
-keptRemovable :: Host -> Install -> Remover -> Version -> Either Text ()
-keptRemovable WindowsHost install ProgramRemoves to
-  | to <= lastWithoutSelfUpgrade,
-    Just uninstall <- uninstallOf install =
-      Left
-        ( releaseName to
-            <> " has no self uninstall command, and this install has nothing else to remove it with. To go to that release, run nova-nix "
-            <> uninstall
-            <> ", which keeps the store, then install it with the installer's script"
-            <> installerFor install
-        )
-  where
-    uninstallOf = \case
-      OwnInstall _ -> Just "self uninstall"
-      SharedInstall _ -> Just "self uninstall --daemon"
-      OtherInstall _ -> Nothing
-keptRemovable _ _ _ _ = Right ()
+-- | The newest release that has none of the @self@ commands.
+lastWithoutSelf :: Version
+lastWithoutSelf = makeVersion [0, 25, 0, 0]
 
 -- | What a finished upgrade from one release to another says.  The two are
 -- the same where an install that was not whole is so again.
@@ -227,10 +202,51 @@ upgradedLines install from to
   | from == to = [releaseName to <> " is installed again, whole."]
   | otherwise =
       [ releaseName to <> " is installed in the place of " <> T.pack (showVersion from) <> ".",
-        if to > lastWithoutSelfUpgrade
-          then "To go back, run: nova-nix self upgrade " <> T.pack (showVersion from)
+        if to > lastWithoutSelf
+          then goBackLine from
           else releaseName to <> " has no self upgrade command. To come back, run the installer" <> installerFor install
       ]
+
+-- | How an upgrade from a release is taken back.
+goBackLine :: Version -> Text
+goBackLine from = "To go back, run: nova-nix self upgrade " <> T.pack (showVersion from)
+
+-- | What an upgrade on Windows says once the new release has installed itself,
+-- besides what that release said.
+goingBack :: Version -> Version -> [Text]
+goingBack from to = [goBackLine from | from /= to]
+
+-- | Why an upgrade does not go to a release: on Windows the release installs
+-- itself, so it has to have a @self install@.
+installsItself :: Host -> Install -> Version -> Either Text ()
+installsItself WindowsHost install to
+  | to <= lastWithoutSelf =
+      Left
+        ( releaseName to
+            <> " has no self install command, so nova-nix self upgrade cannot install it. To install it, give -Version "
+            <> T.pack (showVersion to)
+            <> " to the installer's script"
+            <> installerFor install
+        )
+installsItself _ _ _ = Right ()
+
+-- | The command that carries on for the program at a path, where an upgrade
+-- unpacked it, given its release: that program is removed once it has ended.
+upgradeAgain :: Version -> FilePath -> Maybe Text
+upgradeAgain release program
+  | stagingPrefix `isPrefixOf` takeFileName (takeDirectory (takeDirectory (takeDirectory program))) =
+      Just ("nova-nix self upgrade " <> T.pack (showVersion release))
+  | otherwise = Nothing
+
+-- | Refuse an install whose folder is a link.  A release is unpacked and
+-- started beside the folder, which for a link is beside where it leads, where
+-- others may be able to write.
+unlinkedFolder :: FilePath -> IO (Either Text ())
+unlinkedFolder folder = verdict <$> pathIsSymbolicLink folder
+  where
+    verdict linked
+      | linked = Left (T.pack folder <> " is a link, so nothing was changed. Make it a folder that holds the install, then run this again.")
+      | otherwise = Right ()
 
 -- | How the installer is named for an install, after the words for it.  It
 -- refuses to put an install for one user beside one for every user, so it is
@@ -487,12 +503,12 @@ stoppedAt refused = "cannot move " <> T.pack (moveFrom (refusedMove refused)) <>
   where
     reason = maybe "interrupted" (T.dropWhileEnd (== '.') . T.pack . ioe_description) (refusedFor refused)
 
--- | How an install for one user that is not whole becomes so, and one for every
--- user.  The release that a service is brought back from may have no
--- @self upgrade@, so the installer is named for the second, which always works.
-ownAgain, servedAgain :: Text
-ownAgain = "Run the upgrade again to put a whole release there, or, where nova-nix does not run, the installer (" <> installerUrl <> ")."
-servedAgain = "Run the installer again with -Daemon to put a whole release there (" <> multiUserUrl <> ")."
+-- | How an install that is not whole becomes so.
+putWholeAgain :: Install -> Text
+putWholeAgain install =
+  "Run the command again to put a whole release there, or, where nova-nix does not run, the installer" <> case install of
+    SharedInstall _ -> " with -Daemon (" <> multiUserUrl <> ")."
+    _ -> " (" <> installerUrl <> ")."
 
 -- | The state that an exchange which stopped leaves an install in, given the
 -- one before it.
@@ -626,8 +642,6 @@ data Service = Service
     startOld :: !(IO (Either Text ())),
     -- | Starts it, and checks that it is the release upgraded to.
     startNew :: !(IO (Either Text ())),
-    -- | Says that it was stopped and is not started.
-    sayStopped :: !(IO ()),
     -- | The commands that set it up and start it.
     byHand :: !Text,
     -- | How an install that could not be moved back becomes whole.
@@ -635,19 +649,19 @@ data Service = Service
   }
 
 -- | The steps for the service of the install in a folder, given what says what
--- they do and the versions upgraded from and to.  Where which release it is
--- upgraded from is not known, any answer of the service is taken for it.
-serviceSteps :: (Text -> IO ()) -> FilePath -> Maybe Version -> Version -> FoundService -> Service
-serviceSteps say root from to found =
+-- they do, how an install that could not be moved back becomes whole, and the
+-- versions upgraded from and to.  Where which release it is upgraded from is
+-- not known, any answer of the service is taken for it.
+serviceSteps :: (Text -> IO ()) -> Text -> FilePath -> Maybe Version -> Version -> FoundService -> Service
+serviceSteps say whole root from to found =
   Service
     { disableIt = fmap tried <$> tried (Right . fmap Right <$> disableService),
       stopIt = step ("Stopping the service " <> serviceName <> ", which ends any build it runs.") stopService,
       setItUp = step ("Setting up the service " <> serviceName <> ". This can take a while on a large store: do not close this window.") (runInstalled (root </> programEntry) arguments),
       startOld = startAs from,
       startNew = startAs (Just to),
-      sayStopped = saying say (wasStopped <> " " <> toStartIt),
       byHand = "nova-nix " <> T.pack (unwords (map quoteArgument arguments)) <> "; Start-Service " <> serviceName,
-      wholeAgain = servedAgain
+      wholeAgain = whole
     }
   where
     arguments = setUpArguments found
@@ -687,13 +701,13 @@ exchangeServed service before there back finish =
           Right (Left refused)
             | null (refusedLeft refused) -> stoppedWith giveBack ran (refusedText (wholeAgain service) refused)
             | otherwise -> pure (Left (CutShort, refusedText (wholeAgain service) refused <> staysDisabled))
-          Right (Right ()) -> uninterruptibleMask_ (runExceptT (ExceptT (setItUp service) *> ExceptT (startIf ran (sayStopped service) (startNew service)) *> ExceptT (asFound giveBack)) >>= either (goBack giveBack ran) (const (Right <$> finish)))
+          Right (Right ()) -> uninterruptibleMask_ (runExceptT (ExceptT (setItUp service) *> ExceptT (startIf ran (startNew service)) *> ExceptT (asFound giveBack)) >>= either (goBack giveBack ran) (const (Right <$> finish)))
   where
     whileDisabled rest = uninterruptibleMask_ (disableIt service) >>= either (\why -> pure (Left (before, why <> ". Nothing was changed."))) rest
     stoppedWith giveBack ran why = resume giveBack ran >>= answer ran why
     answer ran why outcome = pure (Left (before, why <> serviceNow ran outcome))
-    startIf ran otherwiseDo start = case ran of
-      ServiceNotRunning -> Right () <$ otherwiseDo
+    startIf ran start = case ran of
+      ServiceNotRunning -> pure (Right ())
       ServiceRunning -> start
     -- A set-up has Windows start the service by itself from then on, so it
     -- gets its start type back, and a disabled or manual one stays so.  That is
@@ -702,7 +716,7 @@ exchangeServed service before there back finish =
     asFound giveBack = case before of
       Whole -> giveBack
       CutShort -> pure (Right ())
-    resume giveBack ran = uninterruptibleMask_ (runExceptT (ExceptT giveBack *> ExceptT (startIf ran (pure ()) (startOld service))))
+    resume giveBack ran = uninterruptibleMask_ (runExceptT (ExceptT giveBack *> ExceptT (startIf ran (startOld service))))
     staysDisabled = " The service " <> serviceName <> " is disabled until then."
     goBack giveBack ran why = do
       let failed = "the service does not work with the new release."
@@ -716,15 +730,11 @@ exchangeServed service before there back finish =
         Right () -> runExceptT (ExceptT (setItUp service) *> ExceptT (resume (pure (Right ())) ran) *> ExceptT (asFound giveBack)) >>= \outcome -> pure (Left (before, failed <> " The old one is back in its place." <> serviceNow ran outcome <> saidThen))
     serviceNow ran = \case
       Right () -> case ran of
-        ServiceNotRunning -> " " <> wasStopped
+        -- Windows may still start it later: one that failed a moment before,
+        -- that starts late after a boot or that a client asks for.
+        ServiceNotRunning -> " The service " <> serviceName <> " was stopped, and was not started."
         ServiceRunning -> " The service " <> serviceName <> " runs again."
       Left why -> " The service " <> serviceName <> " is not as it was before, and may be disabled (" <> why <> "). To set it up and start it, run: " <> byHand service
-
--- | What is said of a service that was stopped.  Windows may still start it
--- after the upgrade, one that failed a moment before, that starts late after a
--- boot or that a client asks for.
-wasStopped :: Text
-wasStopped = "The service " <> serviceName <> " was stopped, and was not started."
 
 -- | How a service that is stopped is started.  Windows refuses to start a
 -- disabled one.
@@ -739,13 +749,18 @@ tried step = step `catch` \(failure :: IOException) -> pure (Left (T.pack (displ
 -- An upgrade
 -- ---------------------------------------------------------------------------
 
--- | What an upgrade of the install in a folder changes, a line each.
-describeUpgrade :: FilePath -> Version -> Offer -> Maybe FoundService -> [Text]
-describeUpgrade root from offer found =
-  ["downloading " <> releaseFile (offerRelease offer) (offerArchive offer)]
-    <> ["stopping the service " <> serviceName <> ", which ends any build it runs" | Just doing <- [foundDoing <$> found], doing /= NotRunning]
-    <> ["putting " <> releaseName (offerRelease offer) <> " in the place of " <> T.pack (showVersion from) <> " in " <> T.pack root]
-    <> ["setting up the service " <> serviceName <> " again for the store " <> T.pack (foundStore service) <> (if foundDoing service == NotRunning then ", without starting it" else ", and starting it") | Just service <- [found]]
+-- | What an upgrade of the install in a folder changes, a line each.  On
+-- Windows the new release installs itself, and what it does is its own to say.
+describeUpgrade :: Host -> Install -> FilePath -> Version -> Offer -> [Text]
+describeUpgrade host install root from offer =
+  ("downloading " <> releaseFile to (offerArchive offer)) : case host of
+    PosixHost -> ["putting " <> releaseName to <> " in the place of " <> old <> " in " <> T.pack root]
+    WindowsHost ->
+      ("having " <> releaseName to <> " install itself in " <> T.pack root <> ", in the place of " <> old)
+        : ["which stops the service " <> serviceName <> " if it runs, ending any build it runs, and sets it up with the new release" | SharedInstall _ <- [install]]
+  where
+    to = offerRelease offer
+    old = T.pack (showVersion from)
 
 -- | How a release is put in an install's folder.
 data Steps = Steps
@@ -771,9 +786,70 @@ data Steps = Steps
 -- refusal leaves the install as it was, unless it says otherwise, and so does
 -- an upgrade of the same install that is running already.
 installRelease :: Steps -> FilePath -> IO (Either Text ())
-installRelease steps root =
-  fromMaybe (Left ("another upgrade of the nova-nix in " <> T.pack root <> " is running"))
-    <$> withTryFileLock (root </> lockName) Exclusive (const (replaceRelease steps root))
+installRelease steps root = holding root (replaceRelease steps root)
+
+-- | Do a thing with the lock of an install, or say that it is taken.
+holding :: FilePath -> IO (Either Text a) -> IO (Either Text a)
+holding root act =
+  fromMaybe (Left ("another run that changes the nova-nix in " <> T.pack root <> " is at work"))
+    <$> withTryFileLock (root </> lockName) Exclusive (const act)
+
+-- | What the name of a folder that a release is unpacked in, beside an
+-- install's folder, begins with.
+stagingPrefix :: FilePath
+stagingPrefix = ".nova-nix-upgrade-"
+
+-- | Have the release of an offer install itself over the install in a folder,
+-- as @self upgrade@ does on Windows, and answer how its program ended.  It is
+-- downloaded, checked, and unpacked in a folder of its own beside the install,
+-- where only who may change the install may write, and is removed once the
+-- program has ended.  A lock in that folder keeps another run from removing it
+-- meanwhile.  The lock of the install is let go before the program starts,
+-- since that takes it.
+upgradeByInstall ::
+  (Text -> IO ()) ->
+  Install ->
+  FilePath ->
+  Offer ->
+  -- | Reads what is at a URL.
+  (Text -> IO (Either Text ByteString)) ->
+  -- | Checks the release's program.
+  (FilePath -> IO (Either Text ())) ->
+  -- | Runs a program to its end.
+  (FilePath -> [String] -> IO ExitCode) ->
+  IO (Either Text ExitCode)
+upgradeByInstall say install root offer download check start = do
+  time <- getMonotonicTimeNSec
+  own <- newIORef Nothing
+  let beside = takeDirectory root
+      staging = beside </> (stagingPrefix <> showHex time "")
+      release = staging </> "release"
+      program = release </> programEntry
+      -- A folder that a run holds is left, and a link is removed as itself.
+      sweep folder = tidy say folder $ do
+        -- Another upgrade removes its own folder with no lock of the install,
+        -- so one that has gone meanwhile is done.
+        let clear = do
+              linked <- pathIsSymbolicLink folder
+              free <- if linked then pure True else isJust <$> withTryFileLock (folder </> lockName) Exclusive (const (pure ()))
+              when free (removeTree folder)
+        clear `catch` \failure -> unless (isDoesNotExistError failure) (throwIO failure)
+      unpack = runExceptT $ do
+        lift $ do
+          left <- filter (stagingPrefix `isPrefixOf`) <$> listDirectory beside
+          traverse_ (sweep . (beside </>)) left
+          createDirectory staging
+          tryLockFile (staging </> lockName) Exclusive >>= writeIORef own
+        _ <- unpackRelease say (downloadRelease download offer) staging release
+        ExceptT (check program)
+      arguments = ["self", "install"] <> ["--daemon" | SharedInstall _ <- [install]] <> ["--yes"]
+      finished = do
+        readIORef own >>= traverse_ unlockFile
+        tidy say staging (removeTree staging)
+  ( holding root unpack
+      >>= traverse (const (start program arguments))
+    )
+    `finally` finished
 
 -- | Fill the folder of a release from its archive, which is read and unpacked
 -- in the folder the release arrives in, saying where that waits.
@@ -901,29 +977,7 @@ checkRelease version found program = runExceptT (ExceptT (saysRelease version pr
     setsUp service = first refused <$> runInstalled program (setUpArguments service <> ["--dry-run"])
     refused why = releaseName version <> " cannot set up the service " <> serviceName <> ": " <> why
 
--- | Have Windows' list of installed apps show the release that is now in an
--- install's folder, where the list has the install, and answer what to warn
--- of.  Other systems have no such list.
-recordRelease :: Install -> FilePath -> Version -> IO [Text]
-#if defined(mingw32_HOST_OS)
-recordRelease install root version = ([] <$ recordIn readText writeText root version) `catch` \(failure :: IOException) -> pure ["the list of installed apps does not show " <> releaseName version <> ": " <> T.pack (displayException failure)]
-  where
-    readText name = (>>= valueText) <$> readValueIn hive appKey name
-    writeText name = writeValueIn hive appKey name . textValue
-    hive = case install of
-      SharedInstall _ -> MachineHive
-      _ -> UserHive
-    -- The key the installer makes, for one user or for the machine.
-    appKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nova-nix"
-#else
-recordRelease _ _ _ = pure []
-#endif
-
--- | Write a release's version in the entry that the installer makes in the
--- list of installed apps, given what reads and what writes a text of the
--- entry.  An entry that is for an install in another folder is left alone.
-recordIn :: (String -> IO (Maybe Text)) -> (String -> Text -> IO ()) -> FilePath -> Version -> IO ()
-recordIn readText writeText root version = do
-  listed <- readText "InstallLocation"
-  folder <- traverse (canonicalizePath . T.unpack) listed
-  when (any (equalFilePath root) folder) (writeText "DisplayVersion" (T.pack (showVersion version)))
+-- | Run a program to its end on this process's console ('runOnConsole') and
+-- answer how it ended.
+runToEnd :: FilePath -> [String] -> IO ExitCode
+runToEnd program arguments = runOnConsole (proc program arguments)

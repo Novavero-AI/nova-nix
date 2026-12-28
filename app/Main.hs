@@ -118,24 +118,27 @@ import Nix.Cli.Args
   )
 import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
 import Nix.Cli.Exchange
-  ( Steps (..),
+  ( Install (..),
+    Steps (..),
     Wanted (..),
-    checkRelease,
     describeUpgrade,
-    findService,
+    everyUserFolder,
+    goingBack,
     installRelease,
     installState,
-    keptRemovable,
+    installsItself,
     mayUpgrade,
     nothingToDo,
-    ownAgain,
-    recordRelease,
-    removerOf,
+    oneUserFolder,
+    putWholeAgain,
+    runToEnd,
     runningInstall,
-    serviceSteps,
     stateWarnings,
+    unlinkedFolder,
     unpackRelease,
     upgradable,
+    upgradeAgain,
+    upgradeByInstall,
     upgradedLines,
     wantedRelease,
   )
@@ -155,6 +158,7 @@ import Nix.Cli.Release
     newestRelease,
     parseRelease,
     releaseName,
+    saysRelease,
   )
 import Nix.Cli.Self.Install (installMachine)
 import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), agreed, questionPrompt, refusedWith, stoppedWith)
@@ -942,13 +946,18 @@ pcCommand config opts chosenStore openings dataDir asked =
         else orStop (Left ("there is no file of settings at " <> T.pack file <> "; write one there, or name another after the command"))
 
 -- | Put another release in the place of the install this nova-nix runs from
--- ("Nix.Cli.Exchange"): the one that is named, or the newest.
+-- ("Nix.Cli.Exchange"): the one that is named, or the newest.  On Windows the
+-- release installs itself, and the command exits as that does.
 selfUpgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
 selfUpgradeCommand config named changes = do
   install <- runningInstall
   root <- orStop (upgradable currentHost install)
   mayUpgrade install root >>= orStop
-  service <- findService install root >>= orStop
+  when (currentHost == WindowsHost) $ do
+    standard <- case install of
+      SharedInstall _ -> everyUserFolder
+      _ -> oneUserFolder
+    orStop standard >>= unlinkedFolder >>= orStop
   archive <- orStop (maybe (Left "there is no release for this system") Right (archiveFor System.Info.os System.Info.arch))
   logger <- cliLogger
   let policy = settingsTransferPolicy config
@@ -958,31 +967,38 @@ selfUpgradeCommand config named changes = do
     Just given -> NamedRelease <$> orStop (maybe (Left ("'" <> given <> "' is no version, such as 0.22.0.0")) Right (parseRelease given))
   state <- installState root
   let release = wantedRelease wanted
+      audience = case install of
+        SharedInstall _ -> EveryUser
+        _ -> OneUser
   case nothingToDo state version wanted of
-    Just reason -> say [reason]
+    -- On Windows the release that runs finishes its own install.
+    Just reason
+      | currentHost == WindowsHost && release == version -> selfInstallCommand (InstallPlan.WholeInstall audience) AssumeYes changes
+      | otherwise -> say [reason]
     Nothing -> do
-      remover <- removerOf root
-      orStop (keptRemovable currentHost install remover release)
+      orStop (installsItself currentHost install release)
       offer <- findRelease download archive release >>= orStop
       case changes of
-        DryRun -> dryRunReport "upgrade" (describeUpgrade root version offer service) (stateWarnings state)
+        DryRun -> dryRunReport "upgrade" (describeUpgrade currentHost install root version offer) (stateWarnings state)
         MakeChanges -> do
           reportWarnings (stateWarnings state)
           say ["Downloading " <> releaseName release <> "."]
-          let finish = do
-                notRecorded <- recordRelease install root release
-                say (upgradedLines install version release)
-                reportWarnings notRecorded
-              steps =
-                Steps
-                  { fillRelease = unpackRelease sayLine (downloadRelease download offer),
-                    checkProgram = checkRelease release service,
-                    sayWaiting = sayLine,
-                    servedBy = serviceSteps sayLine root (Just version) release <$> service,
-                    finishUpgrade = finish,
-                    runAgain = ownAgain
-                  }
-          installRelease steps root >>= orStop
+          case currentHost of
+            WindowsHost ->
+              upgradeByInstall sayLine install root offer download (saysRelease release) runToEnd >>= orStop >>= \case
+                ExitSuccess -> say (goingBack version release)
+                failure -> exitWith failure
+            PosixHost -> do
+              let steps =
+                    Steps
+                      { fillRelease = unpackRelease sayLine (downloadRelease download offer),
+                        checkProgram = saysRelease release,
+                        sayWaiting = sayLine,
+                        servedBy = Nothing,
+                        finishUpgrade = say (upgradedLines install version release),
+                        runAgain = putWholeAgain install
+                      }
+              installRelease steps root >>= orStop
   where
     orStop :: Either T.Text a -> IO a
     orStop = either (failWith . ("error: " <>)) pure
@@ -1087,9 +1103,11 @@ selfCommand confirmation changes machine asked planned shown = do
         when (confirmation == AskFirst) (ask name wording)
         let step one = say [selfDescribe wording one <> "."] >> machinePerform machine one
             -- The program that carries on, while it is where this one read it.
-            again = do
-              there <- doesFileExist program
-              pure (if there then Just (carryOn program wording) else Nothing)
+            again = case upgradeAgain version program of
+              Just command -> pure (Just command)
+              Nothing -> do
+                there <- doesFileExist program
+                pure (if there then Just (carryOn program wording) else Nothing)
             interrupted = again >>= mapM_ (TIO.hPutStrLn stderr . ("To carry on, run: " <>))
             held = holdUnchanged machine asked (fmap (selfSteps . shown) . planned) steps >>= either (failWith . ("error: " <>)) pure
         ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
