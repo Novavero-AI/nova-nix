@@ -298,7 +298,7 @@ if ($EveryUser) {
     $held.Dispose()
   }
   Assert-Equal 'the service after an upgrade that was cut short' 'Stopped Disabled' (Get-Service -Name nova-nix | ForEach-Object { "$($_.Status) $($_.StartupType)" })
-  Assert-Upgrade 0 @($To) @('an earlier upgrade was cut short', "nova-nix $To is installed", 'The service nova-nix was stopped, and the upgrade did not start it.')
+  Assert-Upgrade 0 @($To) @('an earlier upgrade was cut short', "nova-nix $To is installed", 'The service nova-nix was stopped, and was not started.')
   Assert-Equal 'the service that was stopped' 'Stopped' "$((Get-Service -Name nova-nix).Status)"
   Start-Service -Name nova-nix
   Assert-Service $To
