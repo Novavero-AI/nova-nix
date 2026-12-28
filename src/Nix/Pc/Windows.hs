@@ -37,6 +37,7 @@ module Nix.Pc.Windows
     Pc,
     withPc,
     pcMachine,
+    withPcSession,
 
     -- * What is recorded of it
     readRecord,
@@ -48,6 +49,9 @@ module Nix.Pc.Windows
     packagesAt,
     freePackages,
     keepsPackages,
+
+    -- * Removing what is recorded
+    removeRecord,
   )
 where
 
@@ -61,32 +65,34 @@ import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32)
 import Foreign.Ptr (nullPtr)
 import Nix.Hash (sha256Hex)
 import Nix.Json (Json, parseJsonBytes, renderJson)
+import Nix.Pc (Session (..))
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Plan (Plan)
 import Nix.Pc.ProfilePath (ProfilePath, pathNames)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
 import Nix.Pc.Registry (keyPath, mouseArea, mouseMotion, placeKey, placeName)
 import Nix.Pc.Run (KeptAs (..), Machine (..), Purpose (..))
-import Nix.Pc.State (Container (..), ContentHash (..), KeptName (..), State, emptyState)
+import Nix.Pc.State (Container (..), ContentHash (..), KeptName (..), State (..), emptyState, heldItems)
 import Nix.Pc.Win32 (flushUserRegistry, keyThere, makeKey, readValue, removeEmptyKey, removeValue, setMouse, tellSettingsChanged, writeValue)
-import Nix.Profile.Generation (GenerationNumber (..))
+import Nix.Profile.Generation (GenerationNumber (..), currentEpochSeconds)
 import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
 import Nix.Store.Node (Node (..), NodeFailure, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, accessWriteAttributes, accessWriteData, deleteNode, failNode, linkNode, nodeBytes, nodeChildren, nodeIdentity, nodeInfo, tryReplaceNode, withCreatedDirectory, withDurableEntry, withNewDurableFile, withNodeAtAs, writeNodeBytes)
 import Nix.Store.Path (StoreDir)
 import Nix.Store.TreeWalk (TreeKind (..), kindOfAttributes)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.Environment (getEnvironment, lookupEnv)
 import System.FileLock (SharedExclusive (..), withTryFileLock)
 import System.FilePath (equalFilePath, (</>))
 import System.IO.Error (isDoesNotExistError, tryIOError)
-import System.Win32.File (flushFileBuffers)
+import System.Win32.File (flushFileBuffers, getFileAttributes)
+import System.Win32.Info (getUserName)
 import System.Win32.Shell (cSIDL_LOCAL_APPDATA, cSIDL_PROFILE, sHGFP_TYPE_CURRENT, sHGetFolderPath)
 
 -- ---------------------------------------------------------------------------
@@ -138,7 +144,7 @@ data Pc = Pc
 -- none, no other run is.
 withPc :: Purpose -> PcPlaces -> (Pc -> IO a) -> IO (Maybe a)
 withPc purpose places action = do
-  begun <- doesDirectoryExist (recordFolder places)
+  begun <- isThere (recordFolder places)
   when (purpose == ToChange || purpose == ToGoBack && begun) $
     traverse_ (createDirectoryIfMissing True . (recordFolder places </>)) [originalsName, contentsName, plansName]
   let there = begun || purpose == ToChange
@@ -241,6 +247,29 @@ deleteAccess = accessDelete .|. accessReadAttributes
 linkAccess = accessWriteAttributes .|. accessReadAttributes
 removeAccess = accessListDirectory .|. accessDelete .|. accessReadAttributes .|. accessSynchronize
 
+-- | Run a command of @nova-nix pc@ on the settings at these places, given what
+-- it is for and how it says lines to the user, or answer why it cannot run.
+withPcSession :: Purpose -> PcPlaces -> ([Text] -> IO ()) -> (Session IO -> IO (Either Text a)) -> IO (Either Text a)
+withPcSession purpose places tell command = do
+  account <- T.pack <$> getUserName
+  fromMaybe (Left "another nova-nix pc is at work on these settings") <$> withPc purpose places (command . session account)
+  where
+    session account pc =
+      Session
+        { sessionMachine = pcMachine pc,
+          sessionAccount = account,
+          sessionState = readRecord pc,
+          sessionKeep = saveContents pc,
+          sessionSavePlan = savePlan pc,
+          sessionPlanOf = readSavedPlan pc,
+          sessionKeptAt = T.pack . keptAt pc,
+          sessionPackagesAt = packagesAt pc,
+          sessionFreePackages = freePackages pc,
+          sessionKeepsPackages = keepsPackages pc,
+          sessionTime = currentEpochSeconds,
+          sessionSay = tell
+        }
+
 -- ---------------------------------------------------------------------------
 -- What is recorded of it
 -- ---------------------------------------------------------------------------
@@ -321,6 +350,46 @@ freePackages pc = runExceptT . effect $ do
 keepsPackages :: Pc -> IO Bool
 keepsPackages pc = doesDirectoryExist (ownFolder pc packagesName)
 
+-- | Remove nova-nix's folder of a PC where nothing of the user's depends on
+-- it: the record holds no setting and no change under way, and no file of the
+-- user's is kept there.  Answers why the folder stays, if it does, and fails
+-- where another run is at work.  A removal that fails raises, and can be tried
+-- again.
+--
+-- The record goes after the rest, so that a run that is stopped here leaves a
+-- folder that still reads.  The lock goes once it is given back.
+removeRecord :: PcPlaces -> IO (Either Text (Maybe Text))
+removeRecord places = do
+  there <- isThere folder
+  if there
+    then withPc ToGoBack places emptyOut >>= maybe (pure (Left "another run of nova-nix pc is at work")) (fmap Right . maybe removeRest (pure . Just))
+    else pure (Right Nothing)
+  where
+    folder = recordFolder places
+    emptyOut pc =
+      readRecord pc >>= \case
+        Left why -> pure (Just why)
+        Right state
+          | not (null (heldItems (stateHeld state))) || isJust (statePending state) -> pure (Just "it records settings that nova-nix pc holds")
+          | otherwise -> do
+              kept <- listDirectory (ownFolder pc originalsName)
+              if null kept
+                then do
+                  traverse_ (removeDirectoryRecursive . ownFolder pc) [contentsName, plansName]
+                  packaged <- keepsPackages pc
+                  when packaged (removeDirectoryRecursive (ownFolder pc packagesName))
+                  removeDirectory (ownFolder pc originalsName)
+                  recorded <- doesFileExist (ownFolder pc recordName)
+                  when recorded (removeFile (ownFolder pc recordName))
+                  pure Nothing
+                else pure (Just ("its folder " <> T.pack originalsName <> " holds files of yours that nova-nix pc replaced"))
+    removeRest = do
+      removeFile (folder </> lockName)
+      others <- listDirectory folder
+      if null others
+        then Nothing <$ removeDirectory folder
+        else pure (Just "it holds more than nova-nix put there")
+
 -- | Read a file of nova-nix's own, if it is there, with what to do about one
 -- that holds something else.
 readJson :: FilePath -> FilePath -> (Json -> Maybe a) -> Text -> ExceptT Text IO (Maybe a)
@@ -349,6 +418,11 @@ withFolder = withNodeAtAs (accessListDirectory .|. accessReadAttributes .|. acce
 -- known by its whole path, since the user has not named it.
 onOwn :: FilePath -> FilePath -> Word32 -> (FilePath -> Node -> ExceptT Text IO a) -> ExceptT Text IO (Maybe a)
 onOwn path name access action = effect (ifThere (withFolder path (\folder -> runExceptT (onEntryKnownBy (path </> name) folder name access action)))) >>= maybe (pure Nothing) liftEither
+
+-- | Whether anything is at a path.  A failure to look raises, and is not
+-- taken for nothing there.
+isThere :: FilePath -> IO Bool
+isThere = fmap isJust . ifThere . getFileAttributes
 
 -- | The answer of an effect on a file or folder, if that is there.
 ifThere :: IO a -> IO (Maybe a)

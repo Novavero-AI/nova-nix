@@ -165,9 +165,11 @@ was not there:
 nova-nix pc remove
 ```
 
-Run it before you uninstall nova-nix: `nova-nix self uninstall` is refused
-while `pc` holds settings of yours, and removing nova-nix from Settings leaves
-what `pc` changed as it is.
+`nova-nix self uninstall` does this itself, as its first step, and leaves what
+you changed by hand as it is. It names that before it asks. To have back what
+was there before in place of your change, run `nova-nix pc remove --force`
+first. Removing nova-nix from Settings leaves what `pc` changed as it is, so run
+`pc remove` before you remove it there.
 
 The packages of a generation are kept in the store for a rollback until then.
 Once everything is given back, `nova-nix store gc` deletes those that nothing
@@ -182,9 +184,10 @@ back, and fetches a package that `store gc` has deleted. Where no cache has the
 package, the rollback is refused and changes nothing. A switch with the file as
 it was then builds it.
 
-Once `pc remove` has given everything back you can delete that folder. Look in
-its `originals` folder first: a file of yours that `--force` replaced may be
-there and nowhere else.
+`nova-nix self uninstall --remove-store` deletes that folder, unless it still
+holds a setting or a file of yours. Once `pc remove` has given everything back
+you can delete it yourself. Look in its `originals` folder first: a file of
+yours that `--force` replaced may be there and nowhere else.
 
 ## Where to go next
 
