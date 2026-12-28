@@ -1,7 +1,7 @@
 # Upgrade nova-nix
 
-`nova-nix upgrade` puts another release of nova-nix in the place of the one
-you run. It works on what the installer installed: for you alone, as the
+`nova-nix self upgrade` puts another release of nova-nix in the place of the
+one you run. It works on what the installer installed: for you alone, as the
 [Get started](../get-started/windows.md) pages do, or for every user of a
 Windows machine. The store, your profiles and `nix.conf` stay as they are.
 
@@ -10,8 +10,8 @@ Windows machine. The store, your profiles and `nix.conf` stay as they are.
 `--dry-run` says what an upgrade would change, and changes nothing:
 
 ```sh
-nova-nix upgrade --dry-run
-nova-nix upgrade
+nova-nix self upgrade --dry-run
+nova-nix self upgrade
 ```
 
 A nova-nix that is running does not stop the upgrade. A build that is running
@@ -47,11 +47,12 @@ Name one of the [releases](https://github.com/Novavero-AI/nova-nix/releases).
 It can be an older one:
 
 ```sh
-nova-nix upgrade 0.22.0.0
+nova-nix self upgrade 0.22.0.0
 ```
 
-0.22.0.0 and the releases before it have no `upgrade` command. To come back
-from one of them, run the installer again.
+0.25.0.0 and the releases before it have no `self upgrade` command. To come
+back from one of them, run the installer again, with `-Daemon` for an install
+for every user.
 
 ## When an upgrade stops
 
@@ -61,11 +62,11 @@ its folders other than `bin`. The message names the file or folder. Close the
 program or the terminal, and run the command again.
 
 If the machine goes off or the terminal is closed during an upgrade, run
-`nova-nix upgrade` again. It puts a whole release in, even one of the version
-that is installed. If `nova-nix` no longer runs, or has no `upgrade` command,
-run the installer, with `-Daemon` for an install for every user. The service of
-such an install may be disabled until then, and stopped afterwards: start it as
-above.
+`nova-nix self upgrade` again. It puts a whole release in, even one of the
+version that is installed. If `nova-nix` no longer runs, or has no
+`self upgrade` command, run the installer, with `-Daemon` for an install for
+every user. The service of such an install may be disabled until then, and
+stopped afterwards: start it as above.
 
 ## The old release on Windows
 

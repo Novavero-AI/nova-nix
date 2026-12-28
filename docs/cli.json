@@ -1496,40 +1496,43 @@
       "examples": [
         {
           "arguments": [
+            "self",
             "upgrade"
           ],
-          "command": "nova-nix upgrade",
+          "command": "nova-nix self upgrade",
           "description": "Upgrade to the newest release.",
           "output": []
         },
         {
           "arguments": [
+            "self",
             "upgrade",
             "--dry-run"
           ],
-          "command": "nova-nix upgrade --dry-run",
+          "command": "nova-nix self upgrade --dry-run",
           "description": "Say what that would change, without changing anything.",
           "output": []
         },
         {
           "arguments": [
+            "self",
             "upgrade",
             "0.22.0.0"
           ],
-          "command": "nova-nix upgrade 0.22.0.0",
+          "command": "nova-nix self upgrade 0.22.0.0",
           "description": "Go to a release by its version.",
           "output": []
         }
       ],
-      "name": "nova-nix upgrade",
+      "name": "nova-nix self upgrade",
       "synopsis": [
         {
           "summary": "Put the newest release of nova-nix in the place of the one that runs",
-          "usage": "nova-nix upgrade"
+          "usage": "nova-nix self upgrade"
         },
         {
           "summary": "Put another release in its place, an older one too",
-          "usage": "nova-nix upgrade VERSION"
+          "usage": "nova-nix self upgrade VERSION"
         }
       ]
     }
@@ -2781,7 +2784,7 @@
         "nova-nix pc switch",
         "nova-nix pc rollback",
         "nova-nix pc remove",
-        "nova-nix upgrade"
+        "nova-nix self upgrade"
       ],
       "description": "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete",
       "name": "--dry-run",

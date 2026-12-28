@@ -4,7 +4,7 @@
 -- @nova-nix daemon install@ and @nova-nix daemon uninstall@ do.  The
 -- service runs the daemon ("Nix.Daemon.Service") over one store, as the
 -- virtual account @NT SERVICE\\nova-nix@, and the commands change the
--- machine, so they run elevated and on Windows alone.  @nova-nix upgrade@
+-- machine, so they run elevated and on Windows alone.  @nova-nix self upgrade@
 -- stops and starts the service that is there around an install of another
 -- release's.
 --

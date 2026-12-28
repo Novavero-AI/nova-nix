@@ -1,8 +1,8 @@
 -- | The Windows calls that @nova-nix pc@ makes: on the registry of the user a
 -- process runs as, on the programs that run in the user's session, and on what
--- the process itself may do.  @nova-nix upgrade@ makes those on the registry
--- too, for the list of installed apps, which is the machine's where an install
--- is for every user.
+-- the process itself may do.  @nova-nix self upgrade@ makes those on the
+-- registry too, for the list of installed apps, which is the machine's where
+-- an install is for every user.
 --
 -- A key is named by its path below @HKEY_CURRENT_USER@, or below the t'Hive' a
 -- call is given, and each call opens it and closes it.  A call that Windows
