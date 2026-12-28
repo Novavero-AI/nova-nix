@@ -5310,6 +5310,7 @@ cliOperands name flagName = case name of
   Ref.PcHistoryCommand -> []
   Ref.PcRemoveCommand -> []
   Ref.SelfUpgradeCommand -> []
+  Ref.SelfUninstallCommand -> []
   where
     expression = concat [["--expr", "1"] | flagName /= Ref.ExprFlag]
 
@@ -5348,6 +5349,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.PcHistoryCommand, Cli.CmdPc Cli.PcHistory) -> True
   (Ref.PcRemoveCommand, Cli.CmdPc (Cli.PcRemove {})) -> True
   (Ref.SelfUpgradeCommand, Cli.CmdSelfUpgrade _ _) -> True
+  (Ref.SelfUninstallCommand, Cli.CmdSelfUninstall {}) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what

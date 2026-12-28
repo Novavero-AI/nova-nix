@@ -1,0 +1,642 @@
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
+
+-- | @nova-nix self uninstall@ on a Windows machine: the look at it, which
+-- answers what "Nix.Cli.Self.Windows.Plan" plans by, and the doing of each
+-- step.
+module Nix.Cli.Self.Windows
+  ( UninstallMachine,
+    thisMachine,
+    finishSelfDelete,
+
+    -- * A machine at places of its own
+    installAt,
+    Places (..),
+    machineAt,
+  )
+where
+
+import Control.Exception (IOException, catch, displayException, mask_, onException, throwIO, try)
+import Control.Monad (unless, when)
+import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.IO.Class (liftIO)
+import Data.Bits ((.&.))
+import qualified Data.ByteString as BS
+import Data.Foldable (for_, toList, traverse_)
+import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
+import qualified Data.List.NonEmpty as NE
+import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes, isNothing)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Traversable (for)
+import Foreign.C.String (CString, CWString, peekCString, withCWString)
+import Foreign.C.Types (CULong (..))
+import Foreign.Marshal.Utils (with)
+import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Storable (peek)
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.IO.Exception (IOErrorType (UnsatisfiedConstraints))
+import Nix.Cli.Exchange (binFolder, lockName, patiently, programEntry, uninstallerName)
+import Nix.Cli.Self.Run (Machine (..))
+import Nix.Cli.Self.Windows.Plan
+  ( EveryUser,
+    Folder (..),
+    Found (..),
+    Kept (..),
+    PathFound (..),
+    Place (..),
+    ProgramAt (..),
+    SettingsFound (..),
+    Step (..),
+    StoreFate (..),
+    StoreFound (..),
+    UserFolders (..),
+    binPathEntry,
+    emptiedFolders,
+    everyUserOf,
+    insideFolder,
+    linkHop,
+    offDriveFolders,
+    pathEntriesIn,
+    pathWithout,
+    profilePathEntry,
+    sameFolderPath,
+    userFolders,
+  )
+import Nix.Daemon.ServiceInstall (serviceInstalled)
+import Nix.Fetch.Cache (downloadCacheName)
+import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, readCacheHome)
+import Nix.Logger (Logger, plainLogger)
+import Nix.Pc.AnyCase (AnyCase (..))
+import Nix.Pc.PathList (Variables)
+import Nix.Pc.Registry (valueText, withText)
+import Nix.Pc.Run (Purpose (..))
+import Nix.Pc.State (State (..), heldItems)
+import Nix.Pc.Win32 (Hive (..), keyThereIn, readValue, removeKeyTree, removeValue, tellSettingsChanged, writeValue)
+import Nix.Pc.Windows (readRecord, userPlaces, withPc)
+import Nix.Profile.Generation (ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
+import qualified Nix.Profile.Generation as Profile
+import Nix.Store.Access (checkOwnStore, mountedVolumeAt, storeNamesService)
+import Nix.Store.Tree (removeTree)
+import Nix.Store.TreeWalk (TreeKind (..), attributeDirectory, kindOfAttributes)
+import Numeric (showHex)
+import qualified System.Directory as Dir
+import System.Environment (getExecutablePath, lookupEnv)
+import System.Exit (ExitCode (..))
+import System.FileLock (FileLock, SharedExclusive (..), tryLockFile, unlockFile)
+import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
+import System.IO (hPutStrLn, stderr)
+import System.IO.Error (ioeGetErrorType, isAlreadyInUseError, isDoesNotExistError, isPermissionError)
+import qualified System.OsPath as OP
+import System.Win32.File (getFileAttributes)
+import System.Win32.Info (getSystemDirectory)
+import System.Win32.Types (failWith)
+
+-- | A machine that an uninstall looks at and changes.
+type UninstallMachine = Machine StoreFate Found Step
+
+-- ---------------------------------------------------------------------------
+-- Where an install is
+-- ---------------------------------------------------------------------------
+
+-- | Where the parts of an install for one user are.
+data Places = Places
+  { -- | The folder of the install, as it is listed.
+    placeRoot :: !FilePath,
+    placeStoreDir :: !FilePath,
+    -- | The key, of the user's registry, of the entry in Installed apps.
+    placeUninstallKey :: !String,
+    -- | The key, of the user's registry, that holds the user's Path.
+    placeEnvironmentKey :: !String,
+    -- | The variables an entry of the user's Path may name a folder by.
+    placeVariables :: !Variables,
+    -- | Where the user's files are, read when they are to be removed, or why
+    -- that cannot be told.
+    placeFolders :: !(IO (Either Text UserFolders)),
+    -- | The program that runs.
+    placeProgram :: !FilePath,
+    -- | Whether the machine has a mark of an install for every user.  A
+    -- store root that cannot be read is no mark, and 'checkOwnStore' refuses
+    -- it where the store is to be removed.
+    placeEveryUser :: !(IO EveryUser),
+    placeSettings :: !(IO SettingsFound),
+    -- | Tell the running programs that the Path changed.
+    placeTellPath :: !(IO ())
+  }
+
+-- | The folder of the install for one user and the running program as the
+-- steps compare it, given the Local AppData folder, the folder the entry in
+-- Installed apps names, and the canonical path of the program.
+--
+-- The listed folder is the install, spelled as it is listed, where it leads to
+-- the place the installer uses or to the folder the program runs from.  The
+-- installer writes that spelling into the user's Path too.
+installAt :: FilePath -> Maybe FilePath -> FilePath -> IO (FilePath, FilePath)
+installAt localAppData listed program = do
+  root <- case listed of
+    Nothing -> pure standard
+    Just folder -> do
+      full <- dropTrailingPathSeparator <$> Dir.makeAbsolute folder
+      isStandard <- samePlace full standard
+      isOwn <- samePlace full (takeDirectory (takeDirectory program))
+      pure (if isStandard || isOwn then full else standard)
+  installed <- Dir.canonicalizePath (programIn root)
+  pure (root, if sameFolderPath installed program then programIn root else program)
+  where
+    standard = localAppData </> "Programs" </> "nova-nix"
+
+-- | Whether two paths lead to one place, through whatever links are on them.
+samePlace :: FilePath -> FilePath -> IO Bool
+samePlace left right = sameFolderPath <$> Dir.canonicalizePath left <*> Dir.canonicalizePath right
+
+-- | This machine, given where to say what a step passes over or leaves.
+thisMachine :: (Text -> IO ()) -> IO (Either Text UninstallMachine)
+thisMachine say = do
+  found <- localAppDataFolder
+  case found of
+    Left why -> pure (Left why)
+    Right localAppData -> do
+      program <- getExecutablePath >>= Dir.canonicalizePath
+      programFiles <- lookupEnv "ProgramW6432"
+      listed <- listedFolder uninstallKey
+      profile <- lookupEnv "USERPROFILE"
+      (root, running) <- installAt localAppData listed program
+      fmap Right . machineAt say $
+        Places
+          { placeRoot = root,
+            placeStoreDir = storeDirectory,
+            placeUninstallKey = uninstallKey,
+            placeEnvironmentKey = "Environment",
+            placeVariables = Map.fromList [(AnyCase "USERPROFILE", T.pack folder) | Just folder <- [profile]],
+            placeFolders = readUserFolders,
+            placeProgram = running,
+            placeEveryUser = everyUser ((</> "nova-nix") <$> programFiles),
+            placeSettings = pcSettings,
+            placeTellPath = tellSettingsChanged "Environment"
+          }
+  where
+    localAppDataFolder = Profile.localAppDataFolder >>= either (pure . Left) (fmap Right . OP.decodeFS)
+    everyUser folder =
+      everyUserOf
+        [ serviceInstalled,
+          maybe (pure False) Dir.doesDirectoryExist folder,
+          keyThereIn MachineHive uninstallKey,
+          storeNamesService storeDirectory `catch` \(_ :: IOException) -> pure False
+        ]
+
+-- | Where nova-nix keeps the user's files, as the commands that write them
+-- find those places.
+readUserFolders :: IO (Either Text UserFolders)
+readUserFolders = runExceptT $ do
+  cache <- ExceptT (readCacheHome (readHome quiet))
+  profile <- ExceptT (readProfileEnvironment quiet)
+  liftIO $ do
+    fetches <- fetchCacheDirectory
+    downloads <- OP.decodeFS (cacheDirectory cache)
+    home <- OP.decodeFS (peHome profile)
+    state <- OP.decodeFS (stateDirectory profile)
+    let keptCache = case cache of
+          NixCacheHome _ -> NamedByVariable
+          _ -> MadeInNix
+        keptState = case peStateHome profile of
+          NixStateHome _ -> NamedByVariable
+          _ -> MadeInNix
+    pure (userFolders fetches (keptCache downloads) home (keptState state))
+
+-- | The logger of a reading that warns of nothing on Windows.
+quiet :: Logger
+quiet = plainLogger (\_ _ -> pure ()) (\_ -> pure ())
+
+-- | The store directory the installer makes.
+storeDirectory :: FilePath
+storeDirectory = "C:\\nix\\store"
+
+-- | The key of the entry in Installed apps, in the user's registry and the
+-- machine's alike.
+uninstallKey :: String
+uninstallKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nova-nix"
+
+-- | What @nova-nix pc@ holds of this user's settings.
+pcSettings :: IO SettingsFound
+pcSettings =
+  userPlaces >>= \case
+    Left why -> pure (SettingsUnread why)
+    Right places ->
+      withPc ToLook places readRecord >>= \case
+        Nothing -> pure (SettingsUnread "another run of nova-nix pc is at work")
+        Just (Left why) -> pure (SettingsUnread why)
+        Just (Right state)
+          | null (heldItems (stateHeld state)), isNothing (statePending state) -> pure NoSettings
+          | otherwise -> pure HoldsSettings
+
+-- ---------------------------------------------------------------------------
+-- The machine
+-- ---------------------------------------------------------------------------
+
+-- | The install for one user at the places given.  The lock that
+-- 'machineHold' takes is kept in a cell, since the step that removes the
+-- install's folder has to give it back first.
+machineAt :: (Text -> IO ()) -> Places -> IO UninstallMachine
+machineAt say places = do
+  held <- newIORef Nothing
+  let letGo = atomicModifyIORef' held (Nothing,) >>= traverse_ unlockFile
+  pure
+    Machine
+      { machineLook = look places,
+        machineHold = hold places (writeIORef held . Just),
+        machinePerform = \step ->
+          try (perform say places letGo step) >>= \case
+            Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
+            Right () -> pure (Right ()),
+        machineLetGo = letGo
+      }
+
+programName :: FilePath
+programName = takeFileName programEntry
+
+programIn :: FilePath -> FilePath
+programIn root = root </> programEntry
+
+-- ---------------------------------------------------------------------------
+-- Looking
+-- ---------------------------------------------------------------------------
+
+-- | What is at a path, a link as itself, if anything is.
+kindAt :: FilePath -> IO (Maybe TreeKind)
+kindAt path =
+  (Just . kindOfAttributes <$> getFileAttributes path)
+    `catch` \failure -> if isDoesNotExistError failure then pure Nothing else throwIO failure
+
+look :: Places -> StoreFate -> IO Found
+look places fate = do
+  own <- placeAt root
+  everyUser <- placeEveryUser places
+  store <- storeAt (placeStoreDir places) fate
+  path <- readValue (placeEnvironmentKey places) "Path"
+  listed <- listedFolder (placeUninstallKey places)
+  -- The entry may spell the folder another way than the steps do.
+  listedAs <- for listed $ \folder -> do
+    here <- samePlace folder root
+    pure (if here then root else folder)
+  settings <- placeSettings places
+  running <- Dir.canonicalizePath (placeProgram places)
+  storeAsFound <- Dir.canonicalizePath (placeStoreDir places)
+  installed <- Dir.doesFileExist (programIn root)
+  pure
+    Found
+      { foundRoot = root,
+        foundOwn = own,
+        foundEveryUser = everyUser,
+        foundStoreDir = placeStoreDir places,
+        foundStore = store,
+        foundPath = case path of
+          Nothing -> PathEntries []
+          Just value -> maybe PathNoText (PathEntries . pathEntriesIn (placeVariables places) [profilePathEntry, binPathEntry root]) (valueText value),
+        foundListed = listedAs,
+        foundSettings = settings,
+        foundProgram =
+          if insideFolder storeAsFound running
+            then FromStore (if installed then Just (programIn root) else Nothing)
+            else FromElsewhere
+      }
+  where
+    root = placeRoot places
+
+listedFolder :: String -> IO (Maybe FilePath)
+listedFolder key = do
+  value <- readValue key "InstallLocation"
+  pure (value >>= valueText >>= nonEmptyText)
+  where
+    nonEmptyText text = if T.null text then Nothing else Just (T.unpack text)
+
+-- | What is where an install goes.  An install is a folder with the program,
+-- or with the script that installs it.  A folder with nothing but the lock
+-- and an empty @bin@ is what an uninstall that was cut short at its end
+-- leaves.
+placeAt :: FilePath -> IO Place
+placeAt root =
+  kindAt root >>= \case
+    Nothing -> pure NoFolder
+    Just TreeDirectory -> do
+      program <- Dir.doesFileExist (programIn root)
+      script <- scriptOfTheInstaller (root </> uninstallerName)
+      if program || script
+        then pure HoldsInstall
+        else do
+          names <- Dir.listDirectory root
+          leftovers <- traverse leftover names
+          pure (if and leftovers then EmptyFolder else HoldsSomethingElse)
+    Just _ -> pure HoldsSomethingElse
+  where
+    leftover name
+      | sameFolderPath name lockName = (== Just TreeFile) <$> kindAt (root </> name)
+      | sameFolderPath name binFolder =
+          kindAt (root </> name) >>= \case
+            Just TreeDirectory -> null <$> Dir.listDirectory (root </> name)
+            _ -> pure False
+      | otherwise = pure False
+    scriptOfTheInstaller script = do
+      there <- Dir.doesFileExist script
+      if there
+        then BS.isInfixOf "function Invoke-InstallerAction" <$> BS.readFile script
+        else pure False
+
+storeAt :: FilePath -> StoreFate -> IO StoreFound
+storeAt storeDir fate =
+  kindAt (takeDirectory storeDir) >>= \case
+    Nothing -> pure NoStoreRoot
+    Just _ -> case fate of
+      -- One that stays and cannot be looked at is there.
+      KeepStore -> present `catch` \(_ :: IOException) -> pure StoreThere
+      RemoveStore -> checkOwnStore storeDir >>= maybe present (pure . StoreNotOurs . T.pack)
+  where
+    present = maybe RootWithoutStore (const StoreThere) <$> kindAt storeDir
+
+-- ---------------------------------------------------------------------------
+-- Performing
+-- ---------------------------------------------------------------------------
+
+-- | Keep the lock of an install whose folder is there.
+hold :: Places -> (FileLock -> IO ()) -> IO (Either Text ())
+hold places keep = do
+  -- Windows removes no folder that a process is in, and the run may have
+  -- started in one that is to go.
+  getSystemDirectory >>= Dir.setCurrentDirectory
+  kindAt (placeRoot places) >>= \case
+    Just TreeDirectory ->
+      tryLockFile (placeRoot places </> lockName) Exclusive >>= \case
+        Nothing -> pure (Left "an upgrade or an uninstall of this install is at work; run the command again when it ends")
+        Just lock -> Right () <$ keep lock
+    _ -> pure (Right ())
+
+perform :: (Text -> IO ()) -> Places -> IO () -> Step -> IO ()
+perform say places letGo = \case
+  RemoveStoreTree storeDir -> removeStore say storeDir
+  RemoveUserState ->
+    placeFolders places >>= \case
+      Left why -> say ("Left your profiles, fetches and downloads in place: " <> why)
+      Right folders -> removeUserState say (placeStoreDir places) folders
+  EditPath entries -> do
+    let key = placeEnvironmentKey places
+    value <- readValue key "Path"
+    for_ value $ \old -> for_ (valueText old) $ \text -> do
+      let kept = pathWithout (placeVariables places) (toList entries) text
+      if T.null kept
+        then removeValue key "Path"
+        else when (kept /= text) (writeValue key "Path" (withText kept old))
+      placeTellPath places
+  RemoveFiles root -> removeFiles say root
+  UnlistApp -> do
+    -- The entry may have been written again since the plan was made.
+    let key = placeUninstallKey places
+    listed <- listedFolder key
+    for_ listed $ \folder -> do
+      here <- samePlace folder (placeRoot places)
+      if here
+        then removeKeyTree key
+        else say ("The entry in Installed apps now names " <> T.pack folder <> ", and it stays.")
+  RemoveProgram root -> do
+    letGo
+    removeProgram say (placeProgram places) root
+
+-- | Remove what is at a path, a folder with all it holds and a link as
+-- itself, waiting for a program that has a part of it open.
+removeWaiting :: (Text -> IO ()) -> FilePath -> IO ()
+removeWaiting say path = patiently say heldByAnother path (removeTree path)
+
+-- | Remove a folder that holds nothing, waiting likewise.
+removeEmptyWaiting :: (Text -> IO ()) -> FilePath -> IO ()
+removeEmptyWaiting say path = patiently say heldByAnother path (Dir.removeDirectory path)
+
+heldByAnother :: IOException -> Bool
+heldByAnother failure = isPermissionError failure || isAlreadyInUseError failure || ioeGetErrorType failure == UnsatisfiedConstraints
+
+removeStore :: (Text -> IO ()) -> FilePath -> IO ()
+removeStore say storeDir = do
+  removeWaiting say storeDir
+  there <- kindAt root
+  for_ there $ \_ -> do
+    mounted <- mountedVolumeAt root
+    empty <- null <$> Dir.listDirectory root
+    case mounted of
+      Just _ -> say ("Left " <> T.pack root <> " in place: a volume is mounted there.")
+      Nothing
+        | empty -> removeEmptyWaiting say root
+        | otherwise -> say ("Left " <> T.pack root <> " in place: it holds more than the store.")
+  where
+    root = takeDirectory storeDir
+
+-- | The most links a profile is followed through.
+linkHops :: Int
+linkHops = 40
+
+removeUserState :: (Text -> IO ()) -> FilePath -> UserFolders -> IO ()
+removeUserState say storeDir folders = do
+  for_ (offDriveFolders folders) $ \folder -> leftInPlace say folder "it is not on a drive."
+  for_ (onDrive (fetchCacheFolder folders)) $ \cache ->
+    try (kindAt cache) >>= \case
+      Left failure -> unopened cache failure
+      Right (Just TreeLink) -> removeWaiting say cache
+      Right _ -> removeOpened (cache </> "fetch")
+  for_ (onDrive (NE.head (downloadCacheFolders folders))) $ \cache -> removeOpened (cache </> downloadCacheName)
+  candidates <- profileLinks
+  -- Every chain is read before any link goes, since one profile may lead
+  -- through another.
+  judged <- for candidates $ \profile ->
+    try (kindAt profile) >>= \case
+      Left failure -> Nothing <$ unopened profile failure
+      Right Nothing -> pure Nothing
+      Right (Just TreeLink) -> Just . (profile,) <$> leadsIntoStore linkHops profile
+      Right (Just _) -> pure (Just (profile, False))
+  for_ (catMaybes judged) $ \(profile, ours) ->
+    if ours
+      then do
+        removeLink say profile
+        -- The lock nova-nix leaves beside a profile goes with its link.
+        lock <- kindAt (profile <> ".lock")
+        when (lock == Just TreeFile) $ removeWaiting say (profile <> ".lock")
+      else leftInPlace say profile ("it is not a link into " <> T.pack storeDir <> ".")
+  -- Each folder that holds nothing now, the innermost first.
+  for_ (emptiedFolders folders) $ \folder ->
+    namesIn folder >>= \case
+      Left failure -> unopened folder failure
+      Right Nothing -> pure ()
+      Right (Just []) -> removeEmptyWaiting say folder
+      Right (Just _) -> leftInPlace say folder "it holds more than --remove-store removes."
+  where
+    onDrive = \case
+      OnDrive path -> Just path
+      OffDrive _ -> Nothing
+    unopened path (failure :: IOException) = leftInPlace say path ("it cannot be opened: " <> T.pack (displayException failure))
+    -- Remove what is at a path, unless it is a folder that cannot be opened.
+    removeOpened path =
+      namesIn path >>= \case
+        Left failure -> unopened path failure
+        Right _ -> removeWaiting say path
+    profileLinks = do
+      entries <- case NE.head (stateFolders folders) of
+        OnDrive state -> do
+          let profiles = state </> "profiles"
+          -- One that cannot be opened is named with the emptied folders.
+          either (const []) (maybe [] (map (profiles </>))) <$> namesIn profiles
+        OffDrive _ -> pure []
+      pure $
+        [home </> ".nix-profile" | OnDrive home <- [homeFolder folders]]
+          <> [state </> "profile" | OnDrive state <- [NE.head (stateFolders folders)]]
+          <> filter (not . (".lock" `T.isSuffixOf`) . T.pack) entries
+    -- Whether a link leads into the store, by the text of its targets.
+    leadsIntoStore hops link
+      | hops <= 0 = pure False
+      | otherwise = do
+          target <- try (Dir.getSymbolicLinkTarget link)
+          case target of
+            Left (_ :: IOException) -> pure False
+            Right named -> case linkHop link named of
+              Nothing -> pure False
+              Just next
+                | insideFolder storeDir next -> pure True
+                | otherwise ->
+                    try (kindAt next) >>= \case
+                      Right (Just TreeLink) -> leadsIntoStore (hops - 1) next
+                      (_ :: Either IOException (Maybe TreeKind)) -> pure False
+
+leftInPlace :: (Text -> IO ()) -> FilePath -> Text -> IO ()
+leftInPlace say path why = say ("Left " <> T.pack path <> " in place: " <> why)
+
+-- | The names in a folder, 'Nothing' where there is no folder, or why it
+-- cannot be opened.
+namesIn :: FilePath -> IO (Either IOException (Maybe [FilePath]))
+namesIn folder =
+  try $
+    kindAt folder >>= \case
+      Just TreeDirectory -> Just <$> Dir.listDirectory folder
+      _ -> pure Nothing
+
+-- | Remove a link as the one entry it is: should a folder with something in it
+-- have taken its place, this fails and the folder stays.
+removeLink :: (Text -> IO ()) -> FilePath -> IO ()
+removeLink say link = do
+  attributes <- getFileAttributes link
+  let removal = if attributes .&. attributeDirectory == 0 then Dir.removeFile link else Dir.removeDirectoryLink link
+  patiently say heldByAnother link removal
+
+-- | Everything in the install's folder but the program, the script and the
+-- lock, which 'removeProgram' takes.
+removeFiles :: (Text -> IO ()) -> FilePath -> IO ()
+removeFiles say root = do
+  names <- Dir.listDirectory root
+  for_ (filter (not . keptFor [binFolder, uninstallerName, lockName]) names) $ \name ->
+    removeWaiting say (root </> name)
+  let bin = root </> binFolder
+  kindAt bin >>= \case
+    Just TreeDirectory -> do
+      inside <- Dir.listDirectory bin
+      for_ (filter (not . keptFor [programName]) inside) $ \name -> removeWaiting say (bin </> name)
+    -- A link is removed as itself and nothing is read through it.
+    Just _ -> removeWaiting say bin
+    Nothing -> pure ()
+  where
+    keptFor kept name = any (sameFolderPath name) kept
+
+-- | What the name of a file that is left to be deleted begins with.
+leftoverPrefix :: FilePath
+leftoverPrefix = ".nova-nix-removed-"
+
+-- | A name in a folder that nothing has.
+leftoverName :: FilePath -> IO FilePath
+leftoverName folder = do
+  time <- getMonotonicTimeNSec
+  let name = folder </> (leftoverPrefix <> showHex time ".exe")
+  there <- kindAt name
+  maybe (pure name) (const (leftoverName folder)) there
+
+-- | The program, the script and the folder.  A program that removes itself
+-- is renamed to beside the folder, and a copy of it deletes it once this one
+-- has ended.  Where the folder cannot be removed, the program goes back, so
+-- the next run finds it.  An interrupt waits for the end of this, except
+-- while it waits for another program.
+removeProgram :: (Text -> IO ()) -> FilePath -> FilePath -> IO ()
+removeProgram say running root = mask_ $ do
+  let program = programIn root
+      beside = takeDirectory root
+  self <- if running `sameFolderPath` program then Just <$> leftoverName beside else pure Nothing
+  case self of
+    Nothing -> do
+      there <- kindAt program
+      for_ there $ \_ -> removeWaiting say program
+      removeRest
+    Just aside -> do
+      let putBack = do
+            Dir.createDirectoryIfMissing True (root </> binFolder)
+            Dir.renameFile aside program
+          stranded (failure :: IOException) =
+            say ("nova-nix could not put its program back: " <> T.pack (displayException failure) <> ". It is now " <> T.pack aside <> "; move it back to " <> T.pack program <> " and run the command again.")
+      Dir.renameFile program aside
+      removeRest `onException` (putBack `catch` stranded)
+      deleteOnceEnded say aside beside
+  where
+    removeRest = do
+      for_ [uninstallerName, lockName] $ \name -> do
+        there <- kindAt (root </> name)
+        for_ there $ \_ -> removeWaiting say (root </> name)
+      for_ [root </> binFolder, root] $ \folder -> do
+        there <- kindAt folder
+        for_ there $ \_ -> removeEmptyWaiting say folder
+
+-- | Start the copy that deletes the program, which is in the folder, once this
+-- process has ended.  Where it cannot be started, the install is removed all
+-- the same, and the file is left.
+deleteOnceEnded :: (Text -> IO ()) -> FilePath -> FilePath -> IO ()
+deleteOnceEnded say program folder = do
+  copy <- leftoverName folder
+  started <-
+    try . withCWString program $ \cProgram ->
+      withCWString copy $ \cCopy ->
+        withCWString selfDeleteVerb $ \cVerb ->
+          withCWString folder $ \cFolder ->
+            checked (c_nn_self_delete_start cProgram cCopy cVerb cFolder)
+  case started of
+    Right () -> pure ()
+    Left (failure :: IOException) ->
+      say ("Delete " <> T.pack program <> " yourself: nova-nix could not arrange to: " <> T.pack (displayException failure))
+
+-- | Make a call of the C that answers an error code and names the call that
+-- failed, and throw its failure.
+checked :: (Ptr CString -> IO CULong) -> IO ()
+checked call =
+  with nullPtr $ \failed -> do
+    code <- call failed
+    unless (code == 0) $ do
+      name <- peek failed
+      called <- if name == nullPtr then pure "nn_self_delete" else peekCString name
+      failWith called (fromIntegral code)
+
+-- | The first argument of the command line of the copy.
+selfDeleteVerb :: String
+selfDeleteVerb = "self-delete-finish"
+
+-- | The work of the copy of the program that deletes the program an
+-- uninstall ran, for a command line that asks for it, and 'Nothing' for any
+-- other.  The command line is this program's own to write.
+finishSelfDelete :: [String] -> Maybe (IO ExitCode)
+finishSelfDelete = \case
+  [verb, program, caller, running] | verb == selfDeleteVerb -> Just $ do
+    finished <-
+      try . withCWString program $ \cProgram ->
+        withCWString caller $ \cCaller ->
+          withCWString running $ \cRunning ->
+            checked (c_nn_self_delete_finish cProgram cCaller cRunning)
+    case finished of
+      Right () -> pure ExitSuccess
+      Left (failure :: IOException) -> ExitFailure 1 <$ hPutStrLn stderr ("error: " <> displayException failure)
+  _ -> Nothing
+
+-- It waits until the copy runs.
+foreign import ccall safe "nn_self_delete_start"
+  c_nn_self_delete_start :: CWString -> CWString -> CWString -> CWString -> Ptr CString -> IO CULong
+
+-- It waits for another process.
+foreign import ccall safe "nn_self_delete_finish"
+  c_nn_self_delete_finish :: CWString -> CWString -> CWString -> Ptr CString -> IO CULong

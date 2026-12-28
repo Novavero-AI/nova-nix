@@ -15,6 +15,7 @@ module Nix.Fetch.CacheHome
     cacheDirectory,
     readCacheHome,
     lazyDownloadCache,
+    fetchCacheDirectory,
   )
 where
 
@@ -25,6 +26,7 @@ import Nix.Environment (readOnce)
 import Nix.Fetch.Cache (DownloadCache (..))
 import Nix.HostPath (asciiPath)
 import Nix.Logger (Logger, logWarning)
+import qualified System.Directory as Dir
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 #if defined(mingw32_HOST_OS)
@@ -97,3 +99,9 @@ lazyDownloadCache logger ttl home = readOnce open
         Right named -> do
           directory <- OP.decodeFS (cacheDirectory named)
           pure (Just (DownloadCache directory ttl))
+
+-- | The folder of what fetches record, @nova-nix\/fetch@ in the user cache
+-- folder: @XDG_CACHE_HOME@ where that is absolute, and otherwise
+-- @~\/.cache@, or the Local AppData folder on Windows.
+fetchCacheDirectory :: IO FilePath
+fetchCacheDirectory = Dir.getXdgDirectory Dir.XdgCache "nova-nix/fetch"

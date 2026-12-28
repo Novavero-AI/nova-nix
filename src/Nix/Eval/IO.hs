@@ -296,6 +296,7 @@ import Nix.Fetch.Cache
     recordEntry,
     withKeyUrl,
   )
+import Nix.Fetch.CacheHome (fetchCacheDirectory)
 import Nix.Fetch.Download
   ( DownloadSource (..),
     downloadBytes,
@@ -2712,7 +2713,7 @@ walkedHolds test walked = do
 -- purpose - it's a note about work already done, not a derivation input.
 fetchCacheFile :: Text -> IO FilePath
 fetchCacheFile key = do
-  dir <- Dir.getXdgDirectory Dir.XdgCache "nova-nix/fetch"
+  dir <- fetchCacheDirectory
   pure (dir </> T.unpack (bytesToHexText (sha256Digest (TE.encodeUtf8 key))))
 
 -- | Where a store path lives on this machine: this evaluation's store dir

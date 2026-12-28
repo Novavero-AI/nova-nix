@@ -53,6 +53,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Builder.Sandbox (SandboxMode (..))
+import Nix.Cli.Self.Windows.Plan (Confirmation (..), StoreFate (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))
@@ -272,6 +273,9 @@ data Command
     -- release, the one named, as the command line spells it, or the newest.
     -- With @--dry-run@ it says what it would change.
     CmdSelfUpgrade !(Maybe String) !Changes
+  | -- | @self uninstall [--remove-store] [--yes] [--dry-run]@: remove the
+    -- install for one user, asking first unless @--yes@ is given.
+    CmdSelfUninstall !StoreFate !Confirmation !Changes
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -345,6 +349,7 @@ storeFlagOf CmdDaemonGrantDevices = ValueFlag
 storeFlagOf (CmdInit {}) = ValueFlag
 storeFlagOf (CmdPc {}) = ValueFlag
 storeFlagOf (CmdSelfUpgrade {}) = ValueFlag
+storeFlagOf (CmdSelfUninstall {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -1147,10 +1152,17 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       Nothing -> goInit opts initArgs {iaFolder = Just arg} rest
       Just _ -> Left ("init: unexpected argument '" ++ arg ++ "'")
     -- Sub-parser for the commands on nova-nix itself.
-    goSelf _ [] = Left "self: expected a subcommand (upgrade)"
+    goSelf _ [] = Left "self: expected a subcommand (upgrade, uninstall)"
     goSelf opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelf opts ("upgrade" : rest) = goSelfUpgrade opts Nothing MakeChanges rest
-    goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: upgrade)")
+    goSelf opts ("uninstall" : rest) = goSelfUninstall opts KeepStore AskFirst MakeChanges rest
+    goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: upgrade, uninstall)")
+    goSelfUninstall opts store confirmation changes [] = Right opts {optCommand = CmdSelfUninstall store confirmation changes}
+    goSelfUninstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goSelfUninstall opts _ confirmation changes ("--remove-store" : rest) = goSelfUninstall opts RemoveStore confirmation changes rest
+    goSelfUninstall opts store _ changes ("--yes" : rest) = goSelfUninstall opts store AssumeYes changes rest
+    goSelfUninstall opts store confirmation _ ("--dry-run" : rest) = goSelfUninstall opts store confirmation DryRun rest
+    goSelfUninstall _ _ _ _ (arg : _) = Left ("unknown self uninstall argument: " ++ arg)
     -- The version is not read here, so that a wrong one is refused by the
     -- command with its own message.
     goSelfUpgrade opts named changes [] = Right opts {optCommand = CmdSelfUpgrade named changes}

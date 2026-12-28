@@ -93,12 +93,12 @@ testExchange = do
                 (["--force"], Left "unknown self upgrade flag: --force")
               ]
           ],
-      runTest "self takes upgrade, which is no command by itself" $
+      runTest "self takes upgrade or uninstall, and is no command by itself" $
         allFailures
           [ assertEqual (T.pack (unwords args)) (Left expected) (Cli.optCommand <$> Cli.parseArgs args)
           | (args, expected) <-
-              [ (["self"], "self: expected a subcommand (upgrade)"),
-                (["self", "update"], "unknown self subcommand: update (expected: upgrade)"),
+              [ (["self"], "self: expected a subcommand (upgrade, uninstall)"),
+                (["self", "update"], "unknown self subcommand: update (expected: upgrade, uninstall)"),
                 (["upgrade"], "unknown argument: upgrade (run nova-nix --help for usage)")
               ]
           ],

@@ -14,6 +14,7 @@ module Nix.Pc.Win32
     keyThere,
     makeKey,
     removeEmptyKey,
+    removeKeyTree,
     flushUserRegistry,
     readValue,
     writeValue,
@@ -21,6 +22,7 @@ module Nix.Pc.Win32
 
     -- * Any registry
     Hive (..),
+    keyThereIn,
     readValueIn,
     writeValueIn,
 
@@ -92,7 +94,19 @@ closeKey = failUnlessSuccess "RegCloseKey" . c_RegCloseKey
 
 -- | Whether there is a key.
 keyThere :: String -> IO Bool
-keyThere path = isJust <$> withKey kEY_QUERY_VALUE path (const (pure ()))
+keyThere = keyThereIn UserHive
+
+-- | 'keyThere' of a key below any root.  It is opened to be read alone, so a
+-- key the user may not write answers too.
+keyThereIn :: Hive -> String -> IO Bool
+keyThereIn hive path = isJust <$> withKeyIn hive kEY_QUERY_VALUE path (const (pure ()))
+
+-- | Remove a key with every key and value below it, if it is there.
+removeKeyTree :: String -> IO ()
+removeKeyTree path = do
+  there <- keyThere path
+  when there $
+    withCWString path (failUnlessSuccess "RegDeleteTreeW" . c_RegDeleteTreeW currentUser)
 
 -- | Make a key in one that is there.
 makeKey :: String -> IO ()
@@ -228,6 +242,9 @@ foreign import ccall unsafe "windows.h RegCloseKey"
 
 foreign import ccall unsafe "windows.h RegDeleteKeyW"
   c_RegDeleteKeyW :: HANDLE -> CWString -> IO ErrCode
+
+foreign import ccall unsafe "windows.h RegDeleteTreeW"
+  c_RegDeleteTreeW :: HANDLE -> CWString -> IO ErrCode
 
 foreign import ccall unsafe "windows.h RegQueryInfoKeyW"
   c_RegQueryInfoKeyW :: HANDLE -> CWString -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr () -> IO ErrCode

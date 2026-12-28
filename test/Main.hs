@@ -8,6 +8,7 @@ import Control.Concurrent (setNumCapabilities)
 import Control.Exception (finally)
 import qualified Data.ByteString as BS
 import qualified Nix.Cli.Reference as Ref
+import Nix.Cli.Self.Uninstall (selfDeleteFinish)
 import Nix.Store (useStoreFileMask)
 import System.Directory (getTemporaryDirectory)
 import qualified System.Directory as Dir
@@ -462,6 +463,7 @@ import Test.Push
 import Test.Realise (testDepGraph, testRealise)
 import Test.Release (testRelease)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
+import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
 import Test.SlotWait (testSlotWait)
 import Test.Store
   ( deepStagingChild,
@@ -534,6 +536,8 @@ main = do
   -- the one the suite was started with.
   useStoreFileMask
   getArgs >>= \case
+    args | Just finish <- selfDeleteFinish args -> finish >>= selfDeletedSlowly
+    [flag, root] | flag == selfRemovingChildFlag -> selfRemovingChild root
     [flag, name] | flag == arenaGuardChildFlag -> arenaGuardChild name
     [flag, source] | flag == evalChildFlag -> inTestSession (evalChild source)
     [flag, source] | flag == internOrderChildFlag -> inTestSession (internOrderChild source)
@@ -990,6 +994,8 @@ runSuite = do
           testRelease,
           testExchange,
           testExchangeIO,
+          testSelfUninstall,
+          testSelfUninstallIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,
