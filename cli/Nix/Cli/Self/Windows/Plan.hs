@@ -26,10 +26,14 @@ module Nix.Cli.Self.Windows.Plan
     Refusal (..),
     uninstallPlan,
 
+    -- * A service that cannot be read
+    unreadChanges,
+
     -- * The words
     describeStep,
     refusalText,
     refusedLines,
+    otherAccountText,
     questionLines,
     finishedLines,
     keptByHandLines,
@@ -63,7 +67,8 @@ import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Cli.Exchange (binFolder)
-import Nix.Cli.Self.Plan (refusedWith, scriptUninstall)
+import Nix.Cli.Self.Plan (refusedWith, scriptUninstall, stillInstalledText)
+import Nix.Cli.Self.Run (Rights (..))
 import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Daemon.Service (serviceName)
 import Nix.Pc.AnyCase (AnyCase (..))
@@ -124,6 +129,9 @@ data SettingsFound
     HoldsSettings ![Text]
   | -- | It holds some, which cannot be given back, and why.
     SettingsRefused !Text
+  | -- | It holds only what the user changed by hand since, which stays, a line
+    -- each, and this process changes no settings.
+    SettingsKeptByHand ![Text]
   | -- | Its record could not be read, and why.
     SettingsUnread !Text
   deriving (Eq, Show)
@@ -150,6 +158,8 @@ data Found = Found
     foundOwn :: !Place,
     -- | Whether there is an install for the other 'Audience'.
     foundOtherInstall :: !Bool,
+    -- | The rights the process has to remove the install.
+    foundRights :: !Rights,
     -- | What taking the service down would change, which is nothing for an
     -- install for one user, or why the service is not this command's to take
     -- down.
@@ -164,6 +174,12 @@ data Found = Found
     foundProgram :: !ProgramAt
   }
   deriving (Eq, Show)
+
+-- | What taking a service down is planned by where the process has no rights
+-- to read what that changes: its registration alone, given the command line it
+-- is registered with.
+unreadChanges :: Maybe command -> Described
+unreadChanges = maybe (Described [] []) (const (Described ["what this changes is left out, since only an administrator can read it"] []))
 
 -- ---------------------------------------------------------------------------
 -- The plan
@@ -237,6 +253,9 @@ data Refusal
     NoInstallForEveryUser
   | -- | The service cannot be taken down, and why.
     ServiceStays !Text
+  | -- | The install is for every user, and the store is to go to the account
+    -- that removes it, which has no administrator rights of its own.
+    NoAdministratorRights
   | -- | The install's place holds something else.
     NotAnInstall !FilePath
   | -- | The settings that are to be given back first cannot be, and why.
@@ -265,8 +284,9 @@ uninstallPlan audience fate found = maybe (Right (Plan steps notes before servic
     settingsKept = case foundSettings found of
       HoldsSettings named -> Just named
       _ -> Nothing
-    byHand = case settingsKept of
-      Just named@(_ : _) -> keptByHandLines named <> ["To have back what was there before, run nova-nix pc remove --force first."]
+    byHand = case foundSettings found of
+      HoldsSettings named@(_ : _) -> keptByHandLines named <> ["To have back what was there before, run nova-nix pc remove --force first."]
+      SettingsKeptByHand named -> keptByHandLines named
       _ -> []
     before =
       byHand
@@ -289,6 +309,7 @@ uninstallPlan audience fate found = maybe (Right (Plan steps notes before servic
         [ case audience of
             OneUser -> only (foundOtherInstall found && (removesStore || not hasOwnInstall)) InstalledForEveryUser
             EveryUser -> only (foundOtherInstall found && not hasOwnInstall) NoInstallForEveryUser,
+          only (audience == EveryUser && foundRights found == RightsOfOtherAccount) NoAdministratorRights,
           either (Just . ServiceStays) (const Nothing) (foundService found),
           -- A drive's root is never removed, whatever it holds.
           only (foundOwn found == HoldsSomethingElse || foundOwn found /= NoFolder && isDriveRoot root) (NotAnInstall root),
@@ -349,10 +370,12 @@ describeStep = \case
 refusalText :: Refusal -> Text
 refusalText = \case
   InstalledForEveryUser ->
-    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon, from a terminal started as an administrator"
+    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon"
   NoInstallForEveryUser ->
     "there is no install of nova-nix for every user of this machine; nova-nix self uninstall removes the one for you"
   ServiceStays why -> why
+  NoAdministratorRights ->
+    "the store of the install for every user goes to the account that removes it, and this account is no administrator; run nova-nix self uninstall --daemon signed in as an administrator"
   NotAnInstall root -> T.pack root <> " does not hold a nova-nix install; leaving it in place"
   SettingsNotGivenBack why -> "nova-nix pc holds settings of yours, which are to be given back first: " <> why
   SettingsUnknown why -> "whether nova-nix pc holds settings of yours cannot be told: " <> why
@@ -367,6 +390,15 @@ refusalText = \case
 -- | What a refused uninstall says, every reason on a line of its own.
 refusedLines :: NonEmpty Refusal -> Text
 refusedLines = refusedWith refusalText
+
+-- | What an uninstall says where Windows gave the rights to another account,
+-- given the steps done before the prompt.
+otherAccountText :: [step] -> Text
+otherAccountText done
+  | null done = refusedWith id (why :| [])
+  | otherwise = why <> "\n" <> stillInstalledText
+  where
+    why = "the store goes to the account that removes the install, and Windows gave the rights to another account; run this again with your own account's password, or signed in as the account that is to have the store"
 
 -- | The plan as it is shown before it is carried out.
 questionLines :: Plan -> [Text]

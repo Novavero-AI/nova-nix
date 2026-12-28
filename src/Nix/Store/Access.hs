@@ -586,6 +586,7 @@ module Nix.Store.Access
     Sid,
     sidFromText,
     sidText,
+    tokenUserSid,
     sidBytes,
     accessSddl,
     validPathSddl,
@@ -1388,10 +1389,12 @@ entrySecurity path =
             | otherwise -> do
                 call <- maybePeek peekCString =<< peek failedOut
                 failWith (fromMaybe "nn_entry_security" call) code
+#endif
 
 -- | The user this process runs as, its token's user.  A failure names
 -- the call that failed, which the shim reports beside its error.
 tokenUserSid :: IO Sid
+#if defined(mingw32_HOST_OS)
 tokenUserSid =
   alloca $ \sidOut -> alloca $ \failedOut -> do
     code <- c_nn_token_user_sid sidOut failedOut
@@ -1401,7 +1404,8 @@ tokenUserSid =
     bracket (peek sidOut) (void . localFree) $ \sid -> do
       text <- T.pack <$> peekCWString sid
       maybe (ioError (userError ("the process token's user SID is not a SID: " <> show text))) pure (sidFromText text)
-
+#else
+tokenUserSid = ioError (userError "only Windows has process tokens")
 #endif
 
 -- ---------------------------------------------------------------------------

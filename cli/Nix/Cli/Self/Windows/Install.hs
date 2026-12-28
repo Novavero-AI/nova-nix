@@ -60,7 +60,7 @@ import Nix.Cli.Self.Windows.InstallPlan
   )
 import Nix.Cli.Self.Windows.Plan (Audience (..), Place (..), binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
-import Nix.Daemon.ServiceInstall (actAsAdministrators, registeredCommand)
+import Nix.Daemon.ServiceInstall (registeredCommand)
 import Nix.Pc.PathList (Variables)
 import Nix.Pc.Registry (RegistryValue, dwordValue, expandingValue, valueText)
 import Nix.Pc.Win32 (Hive (..), makeKeyIn, peekValueIn, readValueIn, removeKeyTreeIn, tellSettingsChanged, writeValueIn)
@@ -116,14 +116,13 @@ data DaemonPlaces = DaemonPlaces
 
 -- | This machine, or why the install's folder cannot be told, given what is
 -- installed, the release of the running program and where to say what a step
--- waits for.  An install for every user takes an elevated process, which then
--- acts for the machine's administrators.
+-- waits for.  The look takes no administrator rights; the steps of an install
+-- for every user do.
 thisMachine :: Scope -> Version -> (Text -> IO ()) -> IO (Either Text (Machine () Found Step))
 thisMachine scope version say = runExceptT $ do
   (audience, found) <- case scope of
     StoreOnly -> pure (OneUser, Nothing)
     WholeInstall audience -> do
-      when (audience == EveryUser) (ExceptT actAsAdministrators)
       (audience,) . Just <$> ExceptT (findInstall audience)
   variables <- liftIO userPathVariables
   let (hive, environment, daemon) = case audience of
@@ -292,7 +291,7 @@ lookInstall places (root, running) = do
     InstalledProgram _ -> pure (Just root)
     LooseProgram _ -> pure Nothing
   listing <- maybe (pure ListedOtherwise) (listingOf places root) release
-  path <- readValueIn (placeHive places) (placeEnvironmentKey places) "Path"
+  path <- peekValueIn (placeHive places) (placeEnvironmentKey places) "Path"
   let wanted = [profilePathEntry, binPathEntry root]
       lacking text = filter (`notElem` pathEntriesIn (placeVariables places) wanted text) wanted
   listed <- listedFolder (placeHive places) (placeUninstallKey places)
@@ -364,7 +363,7 @@ listingOf places root release = do
     Nothing -> pure ListedOtherwise
     Just size -> do
       right <- for (appEntry (audienceOf places) (placeVersion places) root size) $ \(name, value) ->
-        (== Just value) <$> readValueIn (placeHive places) (placeUninstallKey places) name
+        (== Just value) <$> peekValueIn (placeHive places) (placeUninstallKey places) name
       pure (if and right && not script then ListedRight else ListedOtherwise)
 
 audienceOf :: Places -> Audience

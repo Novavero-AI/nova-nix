@@ -67,7 +67,6 @@ import Nix.Cli.Exchange
     unlinkedFolder,
     unpackRelease,
     upgradable,
-    upgradeAgain,
     upgradeByInstall,
     upgradedLines,
   )
@@ -158,12 +157,6 @@ testExchange = do
         allFailures
           [ assertEqual "for one user" True ("the installer (https" `T.isInfixOf` putWholeAgain own),
             assertEqual "for every user" True ("the installer with -Daemon (https" `T.isInfixOf` putWholeAgain (SharedInstall "shared"))
-          ],
-      runTest "a program that an upgrade unpacked carries on by the upgrade, since it does not stay" $
-        allFailures
-          [ assertEqual "unpacked" (Just "nova-nix self upgrade 0.24.0.0") (upgradeAgain newer ("Programs" </> (stagingPrefix <> "1f") </> "release" </> program)),
-            assertEqual "installed" Nothing (upgradeAgain newer ("Programs" </> "nova-nix" </> program)),
-            assertEqual "unpacked by hand" Nothing (upgradeAgain newer ("Downloads" </> "nova-nix-windows-x64" </> program))
           ],
       runTest "an install that was cut short is warned of" $
         allFailures

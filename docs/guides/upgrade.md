@@ -32,7 +32,9 @@ with the old release, as they do with the installer.
 
 ## Upgrade an install for every user on Windows
 
-Run the same commands in a terminal started as an administrator.
+Run the same commands. Where there is something to do and the terminal has no
+administrator rights, the upgrade says which release it goes to, and Windows
+asks for those rights.
 
 The upgrade stops the service `nova-nix` if it runs, which ends the builds it
 is running, so choose a time when nobody builds. The new release then sets the

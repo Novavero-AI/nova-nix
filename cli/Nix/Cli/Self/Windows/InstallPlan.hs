@@ -457,9 +457,9 @@ describeStep audience = \case
 refusalText :: Audience -> Refusal -> Text
 refusalText audience = \case
   InstalledForEveryUser ->
-    "nova-nix is installed for every user of this machine, and its store belongs to its service. From a terminal started as an administrator, nova-nix self install --daemon puts this release there, and nova-nix self uninstall --daemon removes that install, after which you can set up a store of your own"
+    "nova-nix is installed for every user of this machine, and its store belongs to its service. nova-nix self install --daemon puts this release there, and nova-nix self uninstall --daemon removes that install, after which you can set up a store of your own"
   InstalledForThisUser ->
-    "nova-nix is installed for this user alone; remove that install with nova-nix self uninstall, which keeps the store, then run this again, and --daemon takes the store over"
+    "nova-nix is installed for one user, the account that runs this; remove that install with nova-nix self uninstall, which keeps the store, then run this again, and --daemon takes the store over"
   ServiceStays why -> why
   StoreUntrusted why -> why
   NotAnInstall root -> T.pack root <> " exists and does not hold a nova-nix install; move it away, then run this again"

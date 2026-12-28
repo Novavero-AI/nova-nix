@@ -90,7 +90,6 @@ module Nix.Cli.Exchange
     installsItself,
     goingBack,
     unlinkedFolder,
-    upgradeAgain,
     upgradeByInstall,
     runToEnd,
     stagingPrefix,
@@ -229,14 +228,6 @@ installsItself WindowsHost install to
             <> installerFor install
         )
 installsItself _ _ _ = Right ()
-
--- | The command that carries on for the program at a path, where an upgrade
--- unpacked it, given its release: that program is removed once it has ended.
-upgradeAgain :: Version -> FilePath -> Maybe Text
-upgradeAgain release program
-  | stagingPrefix `isPrefixOf` takeFileName (takeDirectory (takeDirectory (takeDirectory program))) =
-      Just ("nova-nix self upgrade " <> T.pack (showVersion release))
-  | otherwise = Nothing
 
 -- | Refuse an install whose folder is a link.  A release is unpacked and
 -- started beside the folder, which for a link is beside where it leads, where
