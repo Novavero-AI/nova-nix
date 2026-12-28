@@ -203,13 +203,21 @@ removerOf root = (\there -> if there then ScriptRemoves else ProgramRemoves) <$>
 -- | Why an upgrade does not go to a release, where only the program removes
 -- the install and the release has no @self uninstall@.
 keptRemovable :: Host -> Install -> Remover -> Version -> Either Text ()
-keptRemovable WindowsHost (OwnInstall _) ProgramRemoves to
-  | to <= lastWithoutSelfUpgrade =
+keptRemovable WindowsHost install ProgramRemoves to
+  | to <= lastWithoutSelfUpgrade,
+    Just uninstall <- uninstallOf install =
       Left
         ( releaseName to
-            <> " has no self uninstall command, and this install has nothing else to remove it with. To go to that release, run nova-nix self uninstall, which keeps the store, then install it with the installer's script: "
-            <> installerUrl
+            <> " has no self uninstall command, and this install has nothing else to remove it with. To go to that release, run nova-nix "
+            <> uninstall
+            <> ", which keeps the store, then install it with the installer's script"
+            <> installerFor install
         )
+  where
+    uninstallOf = \case
+      OwnInstall _ -> Just "self uninstall"
+      SharedInstall _ -> Just "self uninstall --daemon"
+      OtherInstall _ -> Nothing
 keptRemovable _ _ _ _ = Right ()
 
 -- | What a finished upgrade from one release to another says.  The two are
@@ -221,15 +229,17 @@ upgradedLines install from to
       [ releaseName to <> " is installed in the place of " <> T.pack (showVersion from) <> ".",
         if to > lastWithoutSelfUpgrade
           then "To go back, run: nova-nix self upgrade " <> T.pack (showVersion from)
-          else releaseName to <> " has no self upgrade command. To come back, run the installer" <> installerOf
+          else releaseName to <> " has no self upgrade command. To come back, run the installer" <> installerFor install
       ]
-  where
-    -- The installer refuses to put an install for one user beside one for
-    -- every user, so it is told which this is.
-    installerOf = case install of
-      SharedInstall _ -> " with -Daemon: " <> multiUserUrl
-      OwnInstall _ -> ": " <> installerUrl
-      OtherInstall _ -> ": " <> installerUrl
+
+-- | How the installer is named for an install, after the words for it.  It
+-- refuses to put an install for one user beside one for every user, so it is
+-- told which this is.
+installerFor :: Install -> Text
+installerFor = \case
+  SharedInstall _ -> " with -Daemon: " <> multiUserUrl
+  OwnInstall _ -> ": " <> installerUrl
+  OtherInstall _ -> ": " <> installerUrl
 
 -- | Where the installer is.
 installerUrl :: Text
@@ -462,9 +472,9 @@ openFileWaits = map (* 100000) [1, 2, 4, 8, 16, 32, 32]
 -- | What to say of an exchange that stopped, given how an install that is not
 -- whole becomes so.
 refusedText :: Text -> RefusedMove -> Text
-refusedText wholeAgain refused = case refusedLeft refused of
+refusedText remedy refused = case refusedLeft refused of
   [] -> stoppedAt refused <> " Nothing was changed." <> hint
-  left -> stoppedAt refused <> " These could not be moved back: " <> T.intercalate ", " [moved move | move <- left] <> ". " <> wholeAgain
+  left -> stoppedAt refused <> " These could not be moved back: " <> T.intercalate ", " [moved move | move <- left] <> ". " <> remedy
   where
     moved move = T.pack (moveFrom move) <> ", now " <> T.pack (moveTo move)
     hint = case currentHost of
@@ -500,12 +510,12 @@ stateAfter before refused
 data WhenFound
   = -- | It is stopped.
     NotRunning
-  | -- | It runs, and says which release it is.
-    Answering
+  | -- | It runs, and says it is this.
+    Answering !Text
   | -- | It runs, and does not answer, as where @allowed-users@ does not name the
     -- account that upgrades.
     Silent
-  deriving (Eq, Show, Enum, Bounded)
+  deriving (Eq, Show)
 
 -- | The service as an upgrade finds it.
 data FoundService = FoundService
@@ -528,7 +538,7 @@ findService install root = case install of
     doing =
       serviceState >>= \case
         ServiceNotRunning -> pure NotRunning
-        ServiceRunning -> either (const Silent) (const Answering) <$> askService
+        ServiceRunning -> either (const Silent) Answering <$> askService
 
 -- | The store that the service serves, given an install's folder and the command
 -- line the service is registered with, or why it is not the install's.
@@ -619,29 +629,36 @@ data Service = Service
     -- | Says that it was stopped and is not started.
     sayStopped :: !(IO ()),
     -- | The commands that set it up and start it.
-    byHand :: !Text
+    byHand :: !Text,
+    -- | How an install that could not be moved back becomes whole.
+    wholeAgain :: !Text
   }
 
 -- | The steps for the service of the install in a folder, given what says what
--- they do and the versions upgraded from and to.
-serviceSteps :: (Text -> IO ()) -> FilePath -> Version -> Version -> FoundService -> Service
+-- they do and the versions upgraded from and to.  Where which release it is
+-- upgraded from is not known, any answer of the service is taken for it.
+serviceSteps :: (Text -> IO ()) -> FilePath -> Maybe Version -> Version -> FoundService -> Service
 serviceSteps say root from to found =
   Service
     { disableIt = fmap tried <$> tried (Right . fmap Right <$> disableService),
       stopIt = step ("Stopping the service " <> serviceName <> ", which ends any build it runs.") stopService,
       setItUp = step ("Setting up the service " <> serviceName <> ". This can take a while on a large store: do not close this window.") (runInstalled (root </> programEntry) arguments),
       startOld = startAs from,
-      startNew = startAs to,
+      startNew = startAs (Just to),
       sayStopped = saying say (wasStopped <> " " <> toStartIt),
-      byHand = "nova-nix " <> T.pack (unwords (map quoteArgument arguments)) <> "; Start-Service " <> serviceName
+      byHand = "nova-nix " <> T.pack (unwords (map quoteArgument arguments)) <> "; Start-Service " <> serviceName,
+      wholeAgain = servedAgain
     }
   where
     arguments = setUpArguments found
     step :: Text -> IO (Either Text a) -> IO (Either Text a)
     step line act = saying say line *> tried act
-    startAs version =
-      step ("Starting the service " <> serviceName <> " with " <> releaseName version <> ".") . runExceptT $
-        ExceptT startService *> ExceptT (serviceSays version (foundDoing found) <$> askService)
+    startAs release =
+      step ("Starting the service " <> serviceName <> maybe "" ((" with " <>) . releaseName) release <> ".") . runExceptT $
+        ExceptT startService *> ExceptT (maybe anyRelease (`serviceSays` foundDoing found) release <$> askService)
+    anyRelease = \case
+      Left why | foundDoing found /= Silent -> Left why
+      _ -> Right ()
 
 -- | Make an exchange with the service stopped, given the state of the install,
 -- the moves and the moves back, each as 'runMoves' makes them, and the finish.
@@ -668,8 +685,8 @@ exchangeServed service before there back finish =
         try (allowInterrupt *> there) >>= \case
           Left (failure :: SomeException) -> resume giveBack ran >>= either (answer ran "the run was interrupted. Nothing was changed." . Left) (const (throwIO failure))
           Right (Left refused)
-            | null (refusedLeft refused) -> stoppedWith giveBack ran (refusedText servedAgain refused)
-            | otherwise -> pure (Left (CutShort, refusedText servedAgain refused <> staysDisabled))
+            | null (refusedLeft refused) -> stoppedWith giveBack ran (refusedText (wholeAgain service) refused)
+            | otherwise -> pure (Left (CutShort, refusedText (wholeAgain service) refused <> staysDisabled))
           Right (Right ()) -> uninterruptibleMask_ (runExceptT (ExceptT (setItUp service) *> ExceptT (startIf ran (sayStopped service) (startNew service)) *> ExceptT (asFound giveBack)) >>= either (goBack giveBack ran) (const (Right <$> finish)))
   where
     whileDisabled rest = uninterruptibleMask_ (disableIt service) >>= either (\why -> pure (Left (before, why <> ". Nothing was changed."))) rest
@@ -695,7 +712,7 @@ exchangeServed service before there back finish =
       disabled <- disableIt service
       stopped <- stopIt service
       back >>= \case
-        Left refused -> pure (Left (CutShort, failed <> " The old one could not be put back: " <> stoppedAt refused <> " " <> servedAgain <> either (\problem -> " The service " <> serviceName <> " may not run (" <> problem <> ").") (const staysDisabled) (void disabled *> void stopped) <> saidThen))
+        Left refused -> pure (Left (CutShort, failed <> " The old one could not be put back: " <> stoppedAt refused <> " " <> wholeAgain service <> either (\problem -> " The service " <> serviceName <> " may not run (" <> problem <> ").") (const staysDisabled) (void disabled *> void stopped) <> saidThen))
         Right () -> runExceptT (ExceptT (setItUp service) *> ExceptT (resume (pure (Right ())) ran) *> ExceptT (asFound giveBack)) >>= \outcome -> pure (Left (before, failed <> " The old one is back in its place." <> serviceNow ran outcome <> saidThen))
     serviceNow ran = \case
       Right () -> case ran of
@@ -745,7 +762,8 @@ data Steps = Steps
     -- | Records and reports the release, once it is in place and before an
     -- interrupt can come.
     finishUpgrade :: !(IO ()),
-    -- | How a user's install that could not be moved back becomes whole.
+    -- | How an install with no service that could not be moved back becomes
+    -- whole.
     runAgain :: !Text
   }
 
@@ -881,7 +899,7 @@ checkRelease :: Version -> Maybe FoundService -> FilePath -> IO (Either Text ())
 checkRelease version found program = runExceptT (ExceptT (saysRelease version program) *> traverse_ (ExceptT . setsUp) found)
   where
     setsUp service = first refused <$> runInstalled program (setUpArguments service <> ["--dry-run"])
-    refused why = releaseName version <> " cannot set up the service " <> serviceName <> ", so nothing was changed: " <> why
+    refused why = releaseName version <> " cannot set up the service " <> serviceName <> ": " <> why
 
 -- | Have Windows' list of installed apps show the release that is now in an
 -- install's folder, where the list has the install, and answer what to warn

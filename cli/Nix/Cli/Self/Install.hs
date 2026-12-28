@@ -24,7 +24,7 @@ installMachine :: Scope -> Version -> (Text -> IO ()) -> IO (Either Text (Machin
 #if defined(mingw32_HOST_OS)
 
 installMachine scope version say =
-  fmap (\machine -> (machine, Windows.hostWarnings)) <$> Windows.thisMachine scope version say
+  fmap (\machine -> (machine, Windows.hostWarnings scope)) <$> Windows.thisMachine scope version say
 
 #else
 

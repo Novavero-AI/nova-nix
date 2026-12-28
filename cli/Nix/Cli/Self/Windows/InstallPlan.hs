@@ -1,22 +1,30 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE TupleSections #-}
 
--- | What @nova-nix self install@ does on Windows, given what it found: the
--- steps, the reasons to refuse, and the words for both.  Nothing here touches
+-- | What @nova-nix self install@ does on Windows, for one user or for every
+-- user, given what it found: the steps, the reasons to refuse, and the words
+-- for both.  Nothing here touches
 -- a machine ("Nix.Cli.Self.Windows.Install" does).
 --
 -- The steps only go forward, so a run that fails or is cut short leaves what
 -- it did: the install's folder with a release in it, a store root, or an
 -- entry in Installed apps or in the Path.  Each harms nothing, and the next
--- run looks again and does what is left.  The exchange of a release takes its
--- own renames back ("Nix.Cli.Exchange"), but a run killed inside it leaves the
--- folder @next@, and may leave parts of two releases or no program, until the
--- @self install@ of a release unpacked elsewhere puts a whole one there.
+-- run looks again and does what is left.  Where a step has a stopped service
+-- of an install for every user to start, the entry in Installed apps is gone
+-- until it is done, which is how the next run knows of it.  The exchange of a
+-- release takes its own renames back ("Nix.Cli.Exchange"), but a run killed
+-- inside it leaves the folder @next@, and may leave parts of two releases or
+-- no program, until the @self install@ of a release unpacked elsewhere puts a
+-- whole one there.
 module Nix.Cli.Self.Windows.InstallPlan
   ( -- * What is asked
     Scope (..),
 
     -- * What was found
     Found (..),
+    Keeper (..),
+    DaemonFound (..),
+    ServiceFound (..),
     RootFound (..),
     InstallFolder (..),
     ProgramFound (..),
@@ -24,6 +32,7 @@ module Nix.Cli.Self.Windows.InstallPlan
 
     -- * The plan
     Step (..),
+    Served (..),
     Plan,
     planSteps,
     Refusal (..),
@@ -42,6 +51,7 @@ module Nix.Cli.Self.Windows.InstallPlan
     finishedLines,
     planNotes,
     symlinkWarning,
+    daemonSymlinkWarning,
     longPathWarning,
   )
 where
@@ -52,10 +62,11 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (Version, showVersion)
 import Data.Word (Word32)
-import Nix.Cli.Exchange (InstallState (..))
+import Nix.Cli.Exchange (InstallState (..), toStartIt)
 import Nix.Cli.Release (releaseName)
 import Nix.Cli.Self.Plan (EveryUser (..))
-import Nix.Cli.Self.Windows.Plan (Place (..), binPathEntry, profilePathEntry)
+import Nix.Cli.Self.Windows.Plan (Audience (..), Place (..), binPathEntry, profilePathEntry)
+import Nix.Daemon.Service (serviceName)
 import Nix.Pc.Registry (RegistryValue, dwordValue, textValue)
 import Nix.Store.Access (OwnStorePart (..), OwnStoreRefusal (..))
 import qualified System.FilePath.Windows as Windows
@@ -66,10 +77,10 @@ import qualified System.FilePath.Windows as Windows
 
 -- | How much is installed.
 data Scope
-  = -- | The store's root alone.
+  = -- | The store's root alone, of one user.
     StoreOnly
-  | -- | The store's root and the release the program is part of.
-    WholeInstall
+  | -- | The release the program is part of, with its store, for this audience.
+    WholeInstall !Audience
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
@@ -117,6 +128,39 @@ data ProgramFound
     LooseProgram !FilePath
   deriving (Eq, Show)
 
+-- | What there is of the service of an install for every user.
+data ServiceFound
+  = NoService
+  | -- | A service of the name that is not this install's, and why.
+    ServiceOfAnother !Text
+  | StoppedService
+  | -- | It runs, and is the release it says, where it says one.
+    RunningService !(Maybe Version)
+  deriving (Eq, Show)
+
+-- | What there is of an install for every user besides what an install for
+-- one user has.
+data DaemonFound = DaemonFound
+  { daemonService :: !ServiceFound,
+    -- | 'CutShort' where a release arrived in part, or where no entry in
+    -- Installed apps names the folder, as after a first install that stopped.
+    daemonRun :: !InstallState,
+    -- | Whether Windows' long path setting is on.
+    daemonLongPaths :: !Bool,
+    -- | Whether this account has an install for one user.
+    daemonOneUser :: !Bool
+  }
+  deriving (Eq, Show)
+
+-- | Who keeps the store, and what was found that goes with that.
+data Keeper
+  = -- | The user, in an install for one user or with the store alone: whether
+    -- there is an install for every user, and what is at the store's root.
+    KeptByUser !EveryUser !RootFound
+  | -- | The service, in an install for every user.
+    KeptByService !DaemonFound
+  deriving (Eq, Show)
+
 -- | Whether the entry in Installed apps is the one an install writes, with no
 -- uninstaller of the install script's left beside it.
 data Listing = ListedRight | ListedOtherwise
@@ -126,9 +170,8 @@ data Listing = ListedRight | ListedOtherwise
 data Found = Found
   { -- | The store directory.
     foundStoreDir :: !FilePath,
-    foundEveryUser :: !EveryUser,
-    foundRoot :: !RootFound,
-    -- | The install for one user, where more than the store is asked for.
+    foundKeeper :: !Keeper,
+    -- | The install, where more than the store is asked for.
     foundInstall :: !(Maybe InstallFolder)
   }
   deriving (Eq, Show)
@@ -146,13 +189,32 @@ data Step
     -- mounted there.
     ProtectStoreRoot !FilePath !(Maybe FilePath)
   | -- | Put the release of this version, from the first folder, in the
-    -- install's folder.
-    PlaceRelease !Version !FilePath !FilePath
+    -- install's folder, given how it meets the service there.
+    PlaceRelease !Version !FilePath !FilePath !Served
+  | -- | Turn Windows' long path setting on.
+    TurnOnLongPaths
+  | -- | Have the program of this version in the install's folder set the
+    -- service up for the store, start it, and check that it is that release.
+    -- The entry in Installed apps goes first, for 'ListApp' to write after.
+    SetUpService !Version !FilePath !FilePath
   | -- | Write the entry in Installed apps of the install in a folder, and then
     -- remove the install script's uninstaller from it.
     ListApp !Version !FilePath
-  | -- | Put these entries first in the user's Path.
+  | -- | Put these entries in the Path: first in the user's, and last in the
+    -- machine's, behind Windows' own folders.
     AddToPath !(NonEmpty Text)
+  deriving (Eq, Show)
+
+-- | The service a release is put over.
+data Served
+  = Unserved
+  | -- | It runs, so it is stopped for the exchange and started again.
+    ServedRunning
+  | -- | It is stopped, and the exchange does not start it.
+    ServedStopped
+  | -- | It is stopped by a run that did not finish, and a step after the
+    -- exchange starts it.  The entry in Installed apps goes with the exchange.
+    ServedUnfinished
   deriving (Eq, Show)
 
 -- | The steps of an install that passed every check, and what else there is
@@ -160,8 +222,9 @@ data Step
 data Plan = Plan
   { plannedStoreDir :: !FilePath,
     plannedSteps :: ![Step],
-    -- | The release, where more than the store is installed.
-    plannedVersion :: !(Maybe Version),
+    -- | Who is installed for and the release, where more than the store is
+    -- installed.
+    plannedInstall :: !(Maybe (Audience, Version)),
     plannedNotes :: ![Text]
   }
   deriving (Eq, Show)
@@ -178,6 +241,11 @@ planNotes = plannedNotes
 -- | A reason the install changes nothing.
 data Refusal
   = InstalledForEveryUser
+  | -- | This account has an install for one user, where one for every user is
+    -- asked for.
+    InstalledForThisUser
+  | -- | The service is another install's, and why.
+    ServiceStays !Text
   | -- | The store is not this user's to keep, and why.
     StoreUntrusted !Text
   | -- | The install's place holds something else.
@@ -190,43 +258,82 @@ data Refusal
 
 -- | The plan of an install, or every reason there is to refuse it.
 --
--- The release is placed before the store's root is written, so that no store
--- is set up for a release that cannot be placed.
+-- The release is placed before the store is written, so that no store is set
+-- up for a release that cannot be placed.
 installPlan :: Found -> Either (NonEmpty Refusal) Plan
-installPlan found = maybe (Right (Plan storeDir steps version notes)) Left (nonEmpty refusals)
+installPlan found = maybe (Right (Plan storeDir steps install notes)) Left (nonEmpty refusals)
   where
     storeDir = foundStoreDir found
-    everyUser = foundEveryUser found == HasEveryUser
-    storeSteps = case foundRoot found of
-      NoRoot -> [MakeStoreRoot storeDir]
-      RootOpen volume -> [ProtectStoreRoot storeDir volume]
-      RootProtected -> []
-      RootRefused _ -> []
+    keeper = foundKeeper found
+    audience = case keeper of
+      KeptByUser _ _ -> OneUser
+      KeptByService _ -> EveryUser
     folder = foundInstall found
-    version = installVersion <$> folder
+    install = (audience,) . installVersion <$> folder
     steps = maybe [] placing folder <> storeSteps <> maybe [] registering folder
     placing there = case installProgram there of
-      ReleaseProgram from _ -> [PlaceRelease (installVersion there) from (installRoot there)]
+      ReleaseProgram from _ -> [PlaceRelease (installVersion there) from (installRoot there) served]
       _ -> []
+    served = case keeper of
+      KeptByUser _ _ -> Unserved
+      KeptByService daemon -> case daemonService daemon of
+        NoService -> Unserved
+        ServiceOfAnother _ -> Unserved
+        StoppedService
+          | maybe False (setUpNeeded daemon) folder -> ServedUnfinished
+          | otherwise -> ServedStopped
+        RunningService _ -> ServedRunning
+    storeSteps = case keeper of
+      KeptByUser _ root -> case root of
+        NoRoot -> [MakeStoreRoot storeDir]
+        RootOpen volume -> [ProtectStoreRoot storeDir volume]
+        RootProtected -> []
+        RootRefused _ -> []
+      KeptByService daemon ->
+        [TurnOnLongPaths | not (daemonLongPaths daemon)]
+          <> [SetUpService (installVersion there) (installRoot there) storeDir | Just there <- [folder], setUpNeeded daemon there]
+    -- Whether the service is left to set up once a release that is to be
+    -- placed is there, whose exchange does that for a service that runs.
+    setUpNeeded daemon there = case daemonService daemon of
+      NoService -> True
+      ServiceOfAnother _ -> False
+      -- One that was stopped on purpose stays so.
+      StoppedService -> daemonRun daemon == CutShort
+      RunningService release -> null (placing there) && maybe False (/= installVersion there) release
+    staysStopped = case (keeper, folder) of
+      (KeptByService daemon, Just there) -> daemonService daemon == StoppedService && not (setUpNeeded daemon there)
+      _ -> False
+    -- The service's step takes the entry out, so it is written again.
+    unlisting there = case keeper of
+      KeptByService daemon -> setUpNeeded daemon there
+      KeptByUser _ _ -> False
     registering there =
       catMaybes
-        [ case installListing there of
-            ListedOtherwise -> Just (ListApp (installVersion there) (installRoot there))
-            ListedRight -> Nothing,
+        [ if installListing there == ListedOtherwise || unlisting there
+            then Just (ListApp (installVersion there) (installRoot there))
+            else Nothing,
           AddToPath <$> nonEmpty (fromMaybe [] (installPathLacks there))
         ]
-    refusals =
-      catMaybes
-        [ if everyUser then Just InstalledForEveryUser else Nothing,
-          case foundRoot found of
-            -- A store of the service's is never to be moved aside, so no
-            -- advice goes with what is wrong with one.
-            RootRefused refusal
-              | everyUser -> Just (StoreUntrusted (T.pack (refusedWhy refusal)))
-              | otherwise -> Just (StoreUntrusted (ownStoreText storeDir refusal))
-            _ -> Nothing
-        ]
-        <> maybe [] installRefusals folder
+    refusals = keeperRefusals <> maybe [] installRefusals folder
+    keeperRefusals = case keeper of
+      KeptByUser everyUser root ->
+        catMaybes
+          [ if everyUser == HasEveryUser then Just InstalledForEveryUser else Nothing,
+            case root of
+              -- A store of the service's is never to be moved aside, so no
+              -- advice goes with what is wrong with one.
+              RootRefused refusal
+                | everyUser == HasEveryUser -> Just (StoreUntrusted (T.pack (refusedWhy refusal)))
+                | otherwise -> Just (StoreUntrusted (ownStoreText storeDir refusal))
+              _ -> Nothing
+          ]
+      KeptByService daemon ->
+        catMaybes
+          [ if daemonOneUser daemon then Just InstalledForThisUser else Nothing,
+            case daemonService daemon of
+              ServiceOfAnother why -> Just (ServiceStays why)
+              _ -> Nothing
+          ]
     installRefusals there =
       catMaybes
         [ if installPlace there == HoldsSomethingElse then Just (NotAnInstall (installRoot there)) else Nothing,
@@ -241,14 +348,32 @@ installPlan found = maybe (Right (Plan storeDir steps version notes)) Left (nonE
        in catMaybes
             [ case installProgram there of
                 InstalledProgram CutShort ->
-                  Just ("Files of the release may be missing in " <> root <> "; nova-nix self install of a release unpacked elsewhere puts a whole one there.")
+                  Just ("Files of the release may be missing in " <> root <> "; " <> "nova-nix " <> selfInstall audience <> " of a release unpacked elsewhere puts a whole one there.")
+                _ -> Nothing,
+              if staysStopped
+                then Just ("The service " <> serviceName <> " is stopped, and is not started. " <> toStartIt)
+                else Nothing,
+              case keeper of
+                KeptByService daemon
+                  | daemonService daemon == RunningService Nothing,
+                    null (placing there) ->
+                      Just ("The service " <> serviceName <> " runs and does not answer with its release. To start it again, run Restart-Service " <> serviceName <> ", which ends any build it runs.")
                 _ -> Nothing,
               case installPathLacks there of
                 Nothing ->
-                  Just ("Your Path is not a text that can be edited, and it is left as it is; add " <> profilePathEntry <> " and " <> binPathEntry (installRoot there) <> " to it yourself.")
+                  Just (pathOf audience <> " is not a text that can be edited, and it is left as it is; add " <> profilePathEntry <> " and " <> binPathEntry (installRoot there) <> " to it yourself.")
                 Just _ -> Nothing,
               (\other -> "The install in " <> T.pack other <> " stays there; the entry in Installed apps is for the one in " <> root <> ".") <$> installElsewhere there
             ]
+    pathOf = \case
+      OneUser -> "Your Path"
+      EveryUser -> "The machine's Path"
+
+-- | The command that installs for an audience.
+selfInstall :: Audience -> Text
+selfInstall = \case
+  OneUser -> "self install"
+  EveryUser -> "self install --daemon"
 
 -- ---------------------------------------------------------------------------
 -- The entry in Installed apps
@@ -257,11 +382,11 @@ installPlan found = maybe (Right (Plan storeDir steps version notes)) Left (nonE
 -- | The values of the entry of the install in a folder, given its release and
 -- its size in kilobytes: those the install script writes, with the program's
 -- own uninstall in the place of the script's.
-appEntry :: Version -> FilePath -> Word32 -> [(String, RegistryValue)]
-appEntry version root kilobytes =
+appEntry :: Audience -> Version -> FilePath -> Word32 -> [(String, RegistryValue)]
+appEntry audience version root kilobytes =
   [ (name, textValue value)
   | (name, value) <-
-      [ ("DisplayName", "nova-nix"),
+      [ ("DisplayName", title),
         ("DisplayVersion", T.pack (showVersion version)),
         ("Publisher", "Novavero AI Inc."),
         ("InstallLocation", T.pack root),
@@ -274,7 +399,10 @@ appEntry version root kilobytes =
     <> [(name, dwordValue value) | (name, value) <- [("EstimatedSize", kilobytes), ("NoModify", 1), ("NoRepair", 1)]]
   where
     program = T.pack (root Windows.</> "bin\\nova-nix.exe")
-    uninstall = "\"" <> program <> "\" self uninstall"
+    (title, flags) = case audience of
+      OneUser -> ("nova-nix", "")
+      EveryUser -> ("nova-nix (all users)", " --daemon")
+    uninstall = "\"" <> program <> "\" self uninstall" <> flags
 
 -- ---------------------------------------------------------------------------
 -- The words
@@ -303,53 +431,73 @@ rootOf :: FilePath -> Text
 rootOf = T.pack . Windows.takeDirectory
 
 -- | A step as a line of the plan, of a dry run and of the progress.
-describeStep :: Step -> Text
-describeStep = \case
+describeStep :: Audience -> Step -> Text
+describeStep audience = \case
   MakeStoreRoot storeDir -> "make " <> rootOf storeDir <> " for the store, which only " <> keepers <> " can change"
   ProtectStoreRoot storeDir Nothing -> "make " <> rootOf storeDir <> " writable only by " <> keepers
   ProtectStoreRoot storeDir (Just _) -> "make " <> rootOf storeDir <> " and the root of the volume mounted there writable only by " <> keepers
-  PlaceRelease version _ root -> "put " <> releaseName version <> " in " <> T.pack root
-  ListApp _ _ -> "add nova-nix to Installed apps"
-  AddToPath entries -> "add " <> T.intercalate " and " (toList entries) <> " to your Path"
+  PlaceRelease version _ root served ->
+    let put = "put " <> releaseName version <> " in " <> T.pack root
+     in case served of
+          Unserved -> put
+          ServedRunning -> "stop the service " <> serviceName <> ", which ends any build it runs, " <> put <> ", and set the service up and start it again"
+          ServedStopped -> put <> " and set up the service " <> serviceName <> " again, without starting it"
+          ServedUnfinished -> put
+  TurnOnLongPaths -> "turn on Windows' long path setting, which stays on when nova-nix is removed"
+  SetUpService _ _ storeDir -> "set up the service " <> serviceName <> " for the store in " <> T.pack storeDir <> ", and start it"
+  ListApp {} -> "add nova-nix to Installed apps"
+  AddToPath entries ->
+    "add " <> T.intercalate " and " (toList entries) <> " to " <> case audience of
+      OneUser -> "your Path"
+      EveryUser -> "the machine's Path"
   where
     keepers = "you, SYSTEM and Administrators"
 
--- | Why an install is refused.
-refusalText :: Refusal -> Text
-refusalText = \case
+-- | Why an install for an audience is refused.
+refusalText :: Audience -> Refusal -> Text
+refusalText audience = \case
   InstalledForEveryUser ->
-    "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon, from a terminal started as an administrator, before setting up a store of your own"
+    "nova-nix is installed for every user of this machine, and its store belongs to its service. From a terminal started as an administrator, nova-nix self install --daemon puts this release there, and nova-nix self uninstall --daemon removes that install, after which you can set up a store of your own"
+  InstalledForThisUser ->
+    "nova-nix is installed for this user alone; remove that install with nova-nix self uninstall, which keeps the store, then run this again, and --daemon takes the store over"
+  ServiceStays why -> why
   StoreUntrusted why -> why
   NotAnInstall root -> T.pack root <> " exists and does not hold a nova-nix install; move it away, then run this again"
   NoRelease program ->
-    T.pack program <> " is not the installed program, nor the program of a release unpacked elsewhere; unpack a release and run its bin\\nova-nix.exe self install"
+    T.pack program <> " is not the installed program, nor the program of a release unpacked elsewhere; unpack a release and run its bin\\nova-nix.exe " <> selfInstall audience
   IncompleteRelease from lacking ->
-    "the release in " <> T.pack from <> " lacks " <> T.intercalate ", " (map T.pack (toList lacking)) <> "; unpack the release again and run its bin\\nova-nix.exe self install"
+    "the release in " <> T.pack from <> " lacks " <> T.intercalate ", " (map T.pack (toList lacking)) <> "; unpack the release again and run its bin\\nova-nix.exe " <> selfInstall audience
 
 -- | What a plan with no step says.
 nothingLines :: Plan -> [Text]
-nothingLines plan = case (plannedVersion plan, plannedNotes plan) of
+nothingLines plan = case (plannedInstall plan, plannedNotes plan) of
   (Nothing, _) -> [rootOf (plannedStoreDir plan) <> " already has the access list of your store; nothing was changed."]
-  (Just version, []) -> [releaseName version <> " is installed already, and nothing is missing; nothing was changed."]
+  (Just (_, version), []) -> [releaseName version <> " is installed already, and nothing is missing; nothing was changed."]
   (Just _, notes) -> "Nothing was changed." : notes
 
 -- | The plan as it is shown before it is carried out.
 questionLines :: Plan -> [Text]
-questionLines plan = heading : map (("  " <>) . describeStep) (planSteps plan) <> plannedNotes plan
+questionLines plan = heading : map (("  " <>) . describeStep (maybe OneUser fst (plannedInstall plan))) (planSteps plan) <> plannedNotes plan
   where
-    heading = case plannedVersion plan of
+    heading = case plannedInstall plan of
       Nothing -> "This sets up the store:"
-      Just version -> "This installs " <> releaseName version <> " for you:"
+      Just (OneUser, version) -> "This installs " <> releaseName version <> " for you:"
+      Just (EveryUser, version) -> "This installs " <> releaseName version <> " for every user of this machine:"
 
 -- | What a run that did every step says.
 finishedLines :: Plan -> [Text]
-finishedLines plan = case plannedVersion plan of
+finishedLines plan = case plannedInstall plan of
   Nothing -> [rootOf (plannedStoreDir plan) <> " is ready for your store."]
-  Just version -> (releaseName version <> " is installed. Open a new terminal to use it.") : plannedNotes plan
+  Just (_, version) -> (releaseName version <> " is installed. Open a new terminal to use it.") : plannedNotes plan
 
 -- | What is warned of where a link cannot be made.
 symlinkWarning :: Text
 symlinkWarning = "nova-nix makes symbolic links, which Windows allows only in Developer Mode or an elevated shell. Turn on Developer Mode in Settings, under For developers, or building a path that holds a link fails."
+
+-- | What is warned of where Developer Mode is off and an install is for every
+-- user, whose builds run as accounts that are no administrator's.
+daemonSymlinkWarning :: Text
+daemonSymlinkWarning = "The accounts nova-nix builds as may make symbolic links only in Developer Mode. Turn on Developer Mode in Settings, under For developers, or a build whose own tool makes a symbolic link fails."
 
 -- | What is warned of where Windows' long paths are off.
 longPathWarning :: Text

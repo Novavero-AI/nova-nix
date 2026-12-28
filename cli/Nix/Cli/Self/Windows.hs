@@ -12,9 +12,12 @@ module Nix.Cli.Self.Windows
 
     -- * What the install shares
     everyUserMarks,
+    oneUserInstall,
     storeDirectory,
     uninstallKey,
     environmentKey,
+    machineEnvironmentKey,
+    anotherService,
     userPathVariables,
     findInstall,
     placeAt,
@@ -356,20 +359,27 @@ serviceAt places = case placeService places of
     judged service = do
       root <- Dir.canonicalizePath (placeRoot places)
       registered <- serviceRegistered service
-      case registered of
-        Just command
-          | either (const True) (not . sameDirectory storeDir) (servedStore root (Just command)) ->
-              pure . Left $
-                "the service "
-                  <> serviceName
-                  <> " is registered as '"
-                  <> T.pack command
-                  <> "', which does not run "
-                  <> T.pack (programIn root)
-                  <> " for the store "
-                  <> T.pack storeDir
-                  <> "; remove that service with its own nova-nix daemon uninstall, then run this again"
-        _ -> serviceChanges service storeDir
+      case registered >>= anotherService root storeDir of
+        Just why -> pure (Left why)
+        Nothing -> serviceChanges service storeDir
+
+-- | Why the service is another install's, where it is, given the canonical
+-- folder of an install, its store and the command line the service is
+-- registered with.
+anotherService :: FilePath -> FilePath -> String -> Maybe Text
+anotherService root storeDir command
+  | either (const True) (not . sameDirectory storeDir) (servedStore root (Just command)) =
+      Just $
+        "the service "
+          <> serviceName
+          <> " is registered as '"
+          <> T.pack command
+          <> "', which does not run "
+          <> T.pack (programIn root)
+          <> " for the store "
+          <> T.pack storeDir
+          <> "; remove that service with its own nova-nix daemon uninstall, then run this again"
+  | otherwise = Nothing
 
 -- | The install at the places given.  The lock that
 -- 'machineHold' takes is kept in a cell, since the step that removes the
