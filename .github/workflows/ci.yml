@@ -4608,6 +4608,8 @@ jobs:
             $process = Start-Process -FilePath $Exe -ArgumentList @('build', '--store', 'daemon', '--no-out-link', 'ci-hello.nix') -NoNewWindow -Wait -PassThru `
               -RedirectStandardOutput (Join-Path $Out 'hello.out') -RedirectStandardError (Join-Path $Out 'hello.err')
             $code = $process.ExitCode
+            Start-Process -FilePath $Exe -ArgumentList @('build', '--store', 'daemon', '--out-link', "`"$(Join-Path $Out 'hello-link')`"", 'ci-hello.nix') -NoNewWindow -Wait `
+              -RedirectStandardOutput (Join-Path $Out 'link.out') -RedirectStandardError (Join-Path $Out 'link.err')
           } catch {
             Add-Content -LiteralPath (Join-Path $Out 'hello.err') -Value ($_ | Out-String)
           } finally {
@@ -4647,6 +4649,7 @@ jobs:
             if ((Get-Content -LiteralPath $helloExit).Trim() -ne '0') { throw "the build of Hello by the standard user exited $((Get-Content -LiteralPath $helloExit).Trim()), above" }
             $helloSeconds = (Get-Content -LiteralPath (Join-Path $helloOut 'hello.seconds')).Trim()
             "ok    the build of Hello through the service by a standard user took $helloSeconds seconds"
+            Assert-Match 'the refusal of a result link the user has no right to make names Developer Mode' (Get-Content -Raw -LiteralPath (Join-Path $helloOut 'link.err')) '(?s)cannot create symlink .*this needs Developer Mode or an elevated shell'
 
             # Hello was built here and nothing else was: the stdenv, which
             # holds the toolchain and busybox's applets, came from the cache,
