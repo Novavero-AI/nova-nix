@@ -1,9 +1,11 @@
 # Upgrade nova-nix
 
 `nova-nix self upgrade` puts another release of nova-nix in the place of the
-one you run. It works on what the installer installed: for you alone, as the
-[Get started](../get-started/windows.md) pages do, or for every user of a
-Windows machine. The store, your profiles and `nix.conf` stay as they are.
+one you run. It works on an install for you alone, which the installer of the
+[Get started](../get-started/windows.md) pages or
+[`nova-nix self install`](install-by-hand.md#windows) made, and on one for every
+user of a Windows machine. The store, your profiles and `nix.conf` stay as they
+are.
 
 ## Go to the newest release
 
@@ -52,7 +54,9 @@ nova-nix self upgrade 0.22.0.0
 
 0.25.0.0 and the releases before it have no `self upgrade` command. To come
 back from one of them, run the installer again, with `-Daemon` for an install
-for every user.
+for every user. They have no `self uninstall` either, so an install that
+`nova-nix self install` made does not go to one of them. The message says what
+to do instead.
 
 ## When an upgrade stops
 
@@ -81,4 +85,5 @@ upgrade removes it. You can delete `previous` yourself before that.
   [its guide](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
   says.
 - From an archive: unpack the new one, as [Install by hand](install-by-hand.md)
-  says.
+  says. On Windows its `nova-nix self install` makes an install that
+  `self upgrade` works on.

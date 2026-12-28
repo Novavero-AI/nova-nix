@@ -125,12 +125,16 @@ import Nix.Cli.Exchange
     findService,
     installRelease,
     installState,
+    keptRemovable,
     mayUpgrade,
     nothingToDo,
+    ownAgain,
     recordRelease,
+    removerOf,
     runningInstall,
     serviceSteps,
     stateWarnings,
+    unpackRelease,
     upgradable,
     upgradedLines,
     wantedRelease,
@@ -144,6 +148,8 @@ import Nix.Cli.Reference
   )
 import Nix.Cli.Release
   ( archiveFor,
+    bundledDataSubdir,
+    dataDirMarker,
     downloadRelease,
     findRelease,
     newestRelease,
@@ -621,16 +627,6 @@ xdgConfigDirsVar = "XDG_CONFIG_DIRS"
 posixXdgConfigDirs :: [FilePath]
 posixXdgConfigDirs = ["/etc/xdg"]
 
--- | Where a release archive keeps the bundled expressions, relative to the
--- directory holding @bin@.
-bundledDataSubdir :: FilePath
-bundledDataSubdir = "share" </> "nova-nix"
-
--- | The one file a data dir must contain, used to tell a real one from a
--- directory that merely exists.
-dataDirMarker :: FilePath
-dataDirMarker = "nix" </> "fetchurl.nix"
-
 -- | Locate the bundled @\<nix/*\>@ expressions.
 --
 -- Cabal bakes an absolute @datadir@ into the binary at configure time.  That
@@ -784,7 +780,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
     CmdSelfUninstall fate confirmation changes -> selfUninstallCommand fate confirmation changes
-    CmdSelfInstall confirmation changes -> selfInstallCommand confirmation changes
+    CmdSelfInstall scope confirmation changes -> selfInstallCommand scope confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -963,6 +959,8 @@ selfUpgradeCommand config named changes = do
   case nothingToDo state version wanted of
     Just reason -> say [reason]
     Nothing -> do
+      remover <- removerOf root
+      orStop (keptRemovable currentHost install remover release)
       offer <- findRelease download archive release >>= orStop
       case changes of
         DryRun -> dryRunReport "upgrade" (describeUpgrade root version offer service) (stateWarnings state)
@@ -975,11 +973,12 @@ selfUpgradeCommand config named changes = do
                 reportWarnings notRecorded
               steps =
                 Steps
-                  { readArchive = downloadRelease download offer,
+                  { fillRelease = unpackRelease sayLine (downloadRelease download offer),
                     checkProgram = checkRelease release service,
                     sayWaiting = sayLine,
                     servedBy = serviceSteps sayLine root version release <$> service,
-                    finishUpgrade = finish
+                    finishUpgrade = finish,
+                    runAgain = ownAgain
                   }
           installRelease steps root >>= orStop
   where
@@ -988,11 +987,12 @@ selfUpgradeCommand config named changes = do
     say = toStdout . mapM_ TIO.putStrLn
     sayLine = say . (: [])
 
--- | @self install --store-only@: set up the store of one user of a Windows
--- machine ("Nix.Cli.Self.Windows.InstallPlan").
-selfInstallCommand :: Confirmation -> Changes -> IO ()
-selfInstallCommand confirmation changes = do
-  machine <- either (failWith . ("error: " <>)) pure installMachine
+-- | @self install@: install the release that this program is part of for one
+-- user of a Windows machine, or with @--store-only@ set up the store alone
+-- ("Nix.Cli.Self.Windows.InstallPlan").
+selfInstallCommand :: InstallPlan.Scope -> Confirmation -> Changes -> IO ()
+selfInstallCommand scope confirmation changes = do
+  (machine, warnings) <- installMachine scope version (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
   let planned = first (refusedWith InstallPlan.refusalText) . InstallPlan.installPlan
       shown plan =
         SelfPlan
@@ -1000,11 +1000,14 @@ selfInstallCommand confirmation changes = do
             selfSteps = InstallPlan.planSteps plan,
             selfDescribe = InstallPlan.describeStep,
             selfNothing = InstallPlan.nothingLines plan,
-            selfNotes = [],
+            selfNotes = InstallPlan.planNotes plan,
             selfConsent = UnlessNo,
             selfQuestion = InstallPlan.questionLines plan,
             selfFinished = InstallPlan.finishedLines plan,
-            selfFlags = " --store-only"
+            selfAfter = warnings >>= reportWarnings,
+            selfFlags = case scope of
+              InstallPlan.StoreOnly -> " --store-only"
+              InstallPlan.WholeInstall -> ""
           }
   selfCommand confirmation changes machine () planned shown
 
@@ -1024,6 +1027,7 @@ selfUninstallCommand fate confirmation changes = do
             selfConsent = OnlyOnYes,
             selfQuestion = questionLines plan,
             selfFinished = finishedLines plan,
+            selfAfter = pure (),
             selfFlags = if fate == RemoveStore then " --remove-store" else ""
           }
   selfCommand confirmation changes machine fate planned shown
@@ -1042,6 +1046,9 @@ data SelfPlan step = SelfPlan
     selfConsent :: !Consent,
     selfQuestion :: ![T.Text],
     selfFinished :: ![T.Text],
+    -- | What is done after the last line of a run that changed nothing or did
+    -- every step.
+    selfAfter :: !(IO ()),
     -- | The flags the command that carries on takes.
     selfFlags :: !T.Text
   }
@@ -1058,7 +1065,7 @@ selfCommand confirmation changes machine asked planned shown = do
       steps = selfSteps wording
       name = "nova-nix self " <> selfVerb wording
   if null steps
-    then say (selfNothing wording)
+    then say (selfNothing wording) >> selfAfter wording
     else case changes of
       DryRun -> do
         dryRunReport (selfVerb wording) (map (selfDescribe wording) steps) []
@@ -1074,7 +1081,7 @@ selfCommand confirmation changes machine asked planned shown = do
             held = holdUnchanged machine asked planned (Right plan) >>= either (failWith . ("error: " <>)) pure
         ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
         case ended of
-          Finished -> say (selfFinished wording)
+          Finished -> say (selfFinished wording) >> selfAfter wording
           Stopped {} -> do
             command <- again
             failWith ("error: " <> T.intercalate "\n" (stoppedWith (selfDescribe wording) command ended))

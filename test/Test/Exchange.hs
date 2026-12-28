@@ -38,6 +38,7 @@ import Nix.Cli.Exchange
     InstallState (..),
     Move (..),
     RefusedMove (..),
+    Remover (..),
     Service (..),
     Steps (..),
     Wanted (..),
@@ -48,9 +49,12 @@ import Nix.Cli.Exchange
     installOf,
     installRelease,
     installState,
+    keptRemovable,
     nothingToDo,
+    ownAgain,
     patiently,
     recordIn,
+    removerOf,
     runMoves,
     saying,
     servedStore,
@@ -58,6 +62,7 @@ import Nix.Cli.Exchange
     serviceSteps,
     setUpArguments,
     undone,
+    unpackRelease,
     upgradable,
     upgradedLines,
   )
@@ -518,7 +523,8 @@ testExchangeIO = do
       inRoot = bracket_ (forceRemoveIfExists root *> writeFiles root oldRelease) (forceRemoveIfExists root)
       -- What an upgrade that was cut short leaves.
       cutShort = writeFiles root [("LICENSE", "new"), ("next" </> "release" </> "bin" </> "half", "half")]
-      stepsFor archive = Steps {readArchive = pure archive, checkProgram = isNew, sayWaiting = const (pure ()), servedBy = Nothing, finishUpgrade = pure ()}
+      stepsFor archive = Steps {fillRelease = fill (pure archive), checkProgram = isNew, sayWaiting = const (pure ()), servedBy = Nothing, finishUpgrade = pure (), runAgain = ownAgain}
+      fill = unpackRelease (const (pure ()))
       toNew = stepsFor (Right (archiveOf newRelease))
       upgradeTo archive = installRelease (stepsFor archive) root
       isNew path = (\bytes -> if bytes == "new program" then Right () else Left "not the new program") <$> BS.readFile path
@@ -551,6 +557,22 @@ testExchangeIO = do
               `andThen` assertLeft "an archive with a link" linked
               `andThen` assertEqual "a program that is another release's" (Left "not the new program") other
               `andThen` files,
+      runTestM "a release with no self uninstall is refused where nothing else removes the install" $
+        inRoot $ do
+          own <- removerOf root
+          Dir.removeFile (root </> "uninstall.ps1")
+          none <- removerOf root
+          let to older = keptRemovable WindowsHost (OwnInstall root) none (makeVersion older)
+          pure $
+            assertEqual "what removes it" [ScriptRemoves, ProgramRemoves] [own, none]
+              `andThen` assertLeft "up to the last without" (to [0, 25, 0, 0])
+              `andThen` assertEqual "a later one" (Right ()) (to [0, 26, 0, 0])
+              `andThen` assertEqual
+                "where the script removes it, or it is another install"
+                [Right (), Right (), Right ()]
+                [ keptRemovable host install runs (makeVersion [0, 20, 0, 0])
+                | (host, install, runs) <- [(WindowsHost, OwnInstall root, own), (PosixHost, OwnInstall root, none), (WindowsHost, SharedInstall root, none)]
+                ],
       runTestM "a release without its program is refused" $
         inRoot $ do
           outcome <- installRelease (stepsFor (Right (archiveOf (filter ((/= program) . fst) newRelease)))) {checkProgram = const (pure (Right ()))} root
@@ -580,7 +602,7 @@ testExchangeIO = do
           cutShort
           atFirst <- installState root
           refused <- upgradeTo (Left "HTTP error 404")
-          thrown <- try (installRelease toNew {readArchive = throwIO refusal} root)
+          thrown <- try (installRelease toNew {fillRelease = fill (throwIO refusal)} root)
           stillSo <- installState root
           outcome <- installRelease toNew root
           atLast <- installState root

@@ -21,6 +21,9 @@
 -- from before the first rename until the install is known to be whole, so an
 -- upgrade that finds it puts a whole release in, whatever the version.
 --
+-- @nova-nix self install@ puts the release it is part of in place by the same
+-- exchange, with a copy of that release in the place of a download.
+--
 -- Beside the release, the install's folder has what an upgrade needs: the
 -- lock that a second upgrade is refused by, the folder a release arrives in,
 -- and the folder the old one is moved to.  Windows deletes no program that
@@ -61,6 +64,7 @@ module Nix.Cli.Exchange
     binFolder,
     programEntry,
     lockName,
+    nextName,
     uninstallerName,
 
     -- * The service of an install for every user
@@ -78,6 +82,12 @@ module Nix.Cli.Exchange
     describeUpgrade,
     Steps (..),
     installRelease,
+    replaceRelease,
+    unpackRelease,
+    ownAgain,
+    Remover (..),
+    removerOf,
+    keptRemovable,
     checkRelease,
     recordRelease,
     recordIn,
@@ -102,7 +112,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Version (Version, makeVersion, showVersion)
 import GHC.IO.Exception (IOException (ioe_description))
 import Nix.Builder.Devices (devicesRunSeconds)
-import Nix.Cli.Release (Offer (..), readProgram, releaseFile, releaseName, saysRelease)
+import Nix.Cli.Release (Offer (..), binFolder, programEntry, readProgram, releaseFile, releaseName, saysRelease)
 import Nix.Concurrent (overlapped)
 import Nix.Daemon.BuildAccounts (PoolSizes (..), madePoolSizes, unSlotCount)
 import Nix.Daemon.Client (ClientFailure (..), daemonInfo, offeredVersion, runClient)
@@ -117,11 +127,11 @@ import Nix.Host (Host (..), currentHost)
 import Nix.Store.EntryName (entryNamePath)
 import Nix.Store.Path (defaultStoreDir)
 import Nix.Store.Tree (flushFile)
-import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, doesPathExist, exeExtension, getHomeDirectory, listDirectory, removePathForcibly, renamePath)
+import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, doesFileExist, doesPathExist, getHomeDirectory, listDirectory, removePathForcibly, renamePath)
 import System.Environment (getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
-import System.FilePath (equalFilePath, takeDirectory, takeFileName, (<.>), (</>))
+import System.FilePath (equalFilePath, takeDirectory, takeFileName, (</>))
 import System.IO.Error (isPermissionError)
 import System.OsPath (decodeFS)
 import System.Process (CreateProcess (create_group), proc)
@@ -167,10 +177,34 @@ nothingToDo Whole running wanted = case wanted of
     | running == named -> Just (releaseName running <> " is installed already.")
   _ -> Nothing
 
--- | The newest release that has no @self upgrade@ command, so that nobody is
--- told to go back with a command that is not there.
+-- | The newest release that has neither a @self upgrade@ nor a @self
+-- uninstall@ command, so that nobody is left with a command that is not there.
 lastWithoutSelfUpgrade :: Version
 lastWithoutSelfUpgrade = makeVersion [0, 25, 0, 0]
+
+-- | What an install on Windows has to remove it.
+data Remover
+  = -- | The installer's script, in the install's folder.
+    ScriptRemoves
+  | -- | The program's own @self uninstall@ alone.
+    ProgramRemoves
+  deriving (Eq, Show)
+
+-- | What removes the install in a folder.
+removerOf :: FilePath -> IO Remover
+removerOf root = (\there -> if there then ScriptRemoves else ProgramRemoves) <$> doesFileExist (root </> uninstallerName)
+
+-- | Why an upgrade does not go to a release, where only the program removes
+-- the install and the release has no @self uninstall@.
+keptRemovable :: Host -> Install -> Remover -> Version -> Either Text ()
+keptRemovable WindowsHost (OwnInstall _) ProgramRemoves to
+  | to <= lastWithoutSelfUpgrade =
+      Left
+        ( releaseName to
+            <> " has no self uninstall command, and this install has nothing else to remove it with. To go to that release, run nova-nix self uninstall, which keeps the store, then install it with the installer's script: "
+            <> installerUrl
+        )
+keptRemovable _ _ _ _ = Right ()
 
 -- | What a finished upgrade from one release to another says.  The two are
 -- the same where an install that was not whole is so again.
@@ -294,13 +328,10 @@ stateWarnings = \case
   Whole -> []
   CutShort -> ["an earlier upgrade was cut short, and may have left parts of two releases"]
 
--- | The folder of an install that holds the programs, the program in it, and
--- the names in an install's folder that are no part of a release: where a
+-- | The names in an install's folder that are no part of a release: where a
 -- release arrives, where the old one goes, the lock, and what the installer
 -- puts beside a release on Windows.
-binFolder, programEntry, nextName, previousName, lockName, uninstallerName :: FilePath
-binFolder = "bin"
-programEntry = binFolder </> "nova-nix" <.> exeExtension
+nextName, previousName, lockName, uninstallerName :: FilePath
 nextName = "next"
 previousName = "previous"
 lockName = "upgrade.lock"
@@ -667,19 +698,23 @@ describeUpgrade root from offer found =
     <> ["putting " <> releaseName (offerRelease offer) <> " in the place of " <> T.pack (showVersion from) <> " in " <> T.pack root]
     <> ["setting up the service " <> serviceName <> " again for the store " <> T.pack (foundStore service) <> (if foundDoing service == NotRunning then ", without starting it" else ", and starting it") | Just service <- [found]]
 
--- | What an upgrade does besides changing the install's folder.
+-- | How a release is put in an install's folder.
 data Steps = Steps
-  { -- | Reads the release's archive.
-    readArchive :: !(IO (Either Text ByteString)),
-    -- | Checks the release's program, at this path, once it is unpacked.
+  { -- | Writes the release in the second folder, which is not there, given the
+    -- folder it arrives in, and answers the path in the second of every file
+    -- and folder written.
+    fillRelease :: !(FilePath -> FilePath -> ExceptT Text IO [FilePath]),
+    -- | Checks the release's program, at this path, once it is there.
     checkProgram :: !(FilePath -> IO (Either Text ())),
-    -- | Says that the upgrade waits.
+    -- | Says that it waits.
     sayWaiting :: !(Text -> IO ()),
     -- | What to do with the service of an install that has one.
     servedBy :: !(Maybe Service),
     -- | Records and reports the release, once it is in place and before an
     -- interrupt can come.
-    finishUpgrade :: !(IO ())
+    finishUpgrade :: !(IO ()),
+    -- | How a user's install that could not be moved back becomes whole.
+    runAgain :: !Text
   }
 
 -- | Put another release in the place of the one in an install's folder.  A
@@ -688,30 +723,42 @@ data Steps = Steps
 installRelease :: Steps -> FilePath -> IO (Either Text ())
 installRelease steps root =
   fromMaybe (Left ("another upgrade of the nova-nix in " <> T.pack root <> " is running"))
-    <$> withTryFileLock (root </> lockName) Exclusive (const upgrade)
+    <$> withTryFileLock (root </> lockName) Exclusive (const (replaceRelease steps root))
+
+-- | Fill the folder of a release from its archive, which is read and unpacked
+-- in the folder the release arrives in, saying where that waits.
+unpackRelease :: (Text -> IO ()) -> IO (Either Text ByteString) -> FilePath -> FilePath -> ExceptT Text IO [FilePath]
+unpackRelease say readArchive next release = do
+  let archive = next </> "archive"
+      unpacked = next </> "unpacked"
+  lift (createDirectoryIfMissing True unpacked)
+  bytes <- ExceptT readArchive
+  lift (BS.writeFile archive bytes)
+  tree <- ExceptT (first fetchMessage . snd <$> unpackArchiveFile unpacked archive)
+  placeTree say unpacked release tree
+
+-- | Bring a release into an install's folder, which has a @bin@, and exchange
+-- it for the one there.  The caller holds the lock of the install.
+replaceRelease :: Steps -> FilePath -> IO (Either Text ())
+replaceRelease steps root = do
+  before <- installState root
+  outcome <- runExceptT (withExceptT (before,) arrive >>= exchange steps before root release) `onException` leave before
+  leave (either fst (const Whole) outcome)
+  pure (first snd outcome)
   where
     next = root </> nextName
-    archive = next </> "archive"
-    unpacked = next </> "unpacked"
     release = next </> "release"
-    upgrade = do
-      before <- installState root
-      outcome <- runExceptT (withExceptT (before,) arrive >>= exchange steps before root release) `onException` leave before
-      leave (either fst (const Whole) outcome)
-      pure (first snd outcome)
+    says = sayWaiting steps
     -- The next upgrade knows by this folder that the install is not whole, so
     -- the folder is emptied and never away for a moment.
     empty = listDirectory next >>= traverse_ (removePathForcibly . (next </>))
     leave = \case
-      Whole -> tidy (sayWaiting steps) next (removePathForcibly next)
-      CutShort -> tidy (sayWaiting steps) next empty
+      Whole -> tidy says next (removePathForcibly next)
+      CutShort -> tidy says next empty
     -- Answers what a whole release has in its folder and in its @bin@.
     arrive = do
-      lift (createDirectoryIfMissing True next *> patiently (sayWaiting steps) (const True) next empty *> createDirectoryIfMissing True unpacked)
-      bytes <- ExceptT (readArchive steps)
-      lift (BS.writeFile archive bytes)
-      tree <- ExceptT (first fetchMessage . snd <$> unpackArchiveFile unpacked archive)
-      placed <- placeTree (sayWaiting steps) unpacked release tree
+      lift (createDirectoryIfMissing True next *> patiently says (const True) next empty)
+      placed <- fillRelease steps next release
       unless (programEntry `elem` placed) (throwError ("the release's archive does not hold " <> T.pack programEntry))
       ExceptT (checkProgram steps (release </> programEntry))
       gone <- lift (filterM (fmap not . doesPathExist . (release </>)) placed)
@@ -739,7 +786,7 @@ exchange steps before root incoming newEntries = do
       host = maybe currentHost (const WindowsHost) (servedBy steps)
       moves = exchangeMoves host root outgoing incoming oldEntries newEntries
       exchanged = case servedBy steps of
-        Nothing -> first (\refused -> (stateAfter before refused, refusedText ownAgain refused)) <$> runMoves rename (finishUpgrade steps) moves
+        Nothing -> first (\refused -> (stateAfter before refused, refusedText (runAgain steps) refused)) <$> runMoves rename (finishUpgrade steps) moves
         Just service -> exchangeServed service before (runMoves rename (pure ()) moves) (runMoves rename (pure ()) (undone moves)) (finishUpgrade steps)
       -- The old program is the one that runs this, which Windows removes only
       -- once it has ended, so no wait is for it.
