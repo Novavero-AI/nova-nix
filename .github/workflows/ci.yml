@@ -6274,6 +6274,11 @@ jobs:
         shell: pwsh
         run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -To 0.20.0.0 -EveryUser
 
+      - name: nova-nix self uninstall removes an install of the installer's
+        timeout-minutes: 10
+        shell: pwsh
+        run: .github/windows-exe/check-uninstall.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1
+
       - name: Fetch the locked package set
         shell: bash
         run: bash .github/nova-pkgs/fetch.sh "$RUNNER_TEMP/bin/nova-nix.exe" 'C:\nix\store' "$RUNNER_TEMP/nova-pkgs"

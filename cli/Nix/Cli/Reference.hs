@@ -127,6 +127,7 @@ data CommandName
   | PcHistoryCommand
   | PcRemoveCommand
   | SelfUpgradeCommand
+  | SelfUninstallCommand
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | What the reference says about a command, or about the global form.
@@ -226,6 +227,7 @@ commandWords name = case name of
   PcHistoryCommand -> ["pc", "history"]
   PcRemoveCommand -> ["pc", "remove"]
   SelfUpgradeCommand -> ["self", "upgrade"]
+  SelfUninstallCommand -> ["self", "uninstall"]
 
 -- | A command as it is invoked, @nova-nix store gc@.
 commandInvocation :: CommandName -> Text
@@ -866,6 +868,21 @@ command name = case name of
                  Example "Go to a release by its version." ("self" :| ["upgrade", "0.22.0.0"]) []
                ]
       }
+  SelfUninstallCommand ->
+    CommandEntry
+      { commandForms = Form "" "Remove the install of nova-nix for one user of a Windows machine" :| [],
+        commandDescription =
+          "Removes what the installer made for one user: the folder `%LOCALAPPDATA%\\Programs\\nova-nix`, its two entries in the user's `Path`, and its entry in Installed apps. It says what it would remove and asks first. Without a terminal to ask in, it is refused unless `--yes` is given."
+            :| [ "The store in `C:\\nix\\store`, your profiles and what nova-nix has fetched and downloaded stay. `--remove-store` removes them too, and `C:\\nix` where nothing else is in it. It names what it leaves: a profile that is no link into the store, and a folder that holds more, cannot be opened or is not on a drive. It is refused where a file of the store belongs to another account, or another account may change one.",
+                 "It is refused while `nova-nix pc` holds settings of yours, which `nova-nix pc remove` gives back first. An install for every user, and an install on Linux or macOS, are removed by the installer's script, so both are refused. A folder that does not hold an install is never removed. A link is removed as itself, and an install folder that is a link is left.",
+                 "Where a step fails, it says what was done and what was not, and running the command again does what is left. The program that runs is deleted a moment after the command ends."
+               ],
+        commandExamples =
+          Example "Remove nova-nix, and keep the store." ("self" :| ["uninstall"]) []
+            :| [ Example "Say what would be removed, without removing anything." ("self" :| ["uninstall", "--dry-run"]) [],
+                 Example "Remove the store and your profiles as well, without being asked." ("self" :| ["uninstall", "--remove-store", "--yes"]) []
+               ]
+      }
 
 -- | What the commands on a user's own settings do with @--dry-run@, as their
 -- descriptions say.
@@ -1018,6 +1035,8 @@ data FlagName
   | ToFlag
   | OlderThanFlag
   | DryRunFlag
+  | RemoveStoreFlag
+  | YesFlag
   | RecursiveFlag
   | JsonFlag
   | PrettyFlag
@@ -1221,7 +1240,11 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfUpgradeCommand]))
+    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfUpgradeCommand, SelfUninstallCommand]))
+  RemoveStoreFlag ->
+    long "remove-store" Nothing "Remove the store, your profiles and what nova-nix has fetched and downloaded too" (CommandFlag (SelfUninstallCommand :| []))
+  YesFlag ->
+    long "yes" Nothing "Do not ask before removing" (CommandFlag (SelfUninstallCommand :| []))
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->

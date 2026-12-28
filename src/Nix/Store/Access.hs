@@ -489,6 +489,10 @@ module Nix.Store.Access
     linkedInside,
     sameDirectory,
 
+    -- * A store its own user keeps
+    checkOwnStore,
+    storeNamesService,
+
     -- * The service's executable
     binaryDistrust,
     plainFinalPath,
@@ -644,9 +648,10 @@ import Data.List (isSuffixOf, nubBy, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (catMaybes)
 import Data.Void (absurd)
-import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
+import Foreign.Marshal.Array (allocaArray)
 import Foreign.Marshal.Utils (copyBytes, maybePeek)
 import Foreign.Ptr (castPtr)
 import Foreign.Storable (peek)
@@ -660,8 +665,10 @@ import Nix.Store.Node
     NodeOpening (..),
     Volume (..),
     accessDelete,
+    accessListDirectory,
     accessReadAttributes,
     accessReadControl,
+    accessSynchronize,
     errorAccessDenied,
     errorAlreadyExists,
     errorInvalidParameter,
@@ -697,8 +704,9 @@ import Nix.Store.Win32Path (win32FilePath)
 import System.Directory (doesDirectoryExist, doesPathExist)
 import System.FilePath (takeDirectory)
 import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, isDoesNotExistError, mkIOError, modifyIOError)
+import System.Win32.File (getFileAttributes)
 import System.Win32.Info (getFullPathName)
-import System.Win32.Types (ErrCode, HANDLE, failUnlessSuccess, failWith, localFree)
+import System.Win32.Types (ErrCode, HANDLE, failIf_, failUnlessSuccess, failWith, localFree)
 
 #else
 
@@ -2886,7 +2894,124 @@ storeRootListing :: FilePath -> IO RootListing
 -- POSIX no store is handed over, and there is none.
 mountedVolumeAt :: FilePath -> IO (Maybe FilePath)
 
+-- | Why the store whose directory is given is not this user's alone to
+-- remove, or 'Nothing' where it is, or where nothing is at its root.  The
+-- root, which is the directory that holds the store's, the store's directory
+-- and every node below the root are owned by this user, SYSTEM or
+-- Administrators and grant no other account a change, but for the entry by
+-- which @nixbld@ creates entries in the store's directory
+-- ('securityDistrust').  The root and the store's directory are directories
+-- of their own, though the root may be the folder a volume is mounted in,
+-- which is then the volume's one path.  Links are judged as themselves and
+-- not followed.  A node that cannot be read is such a reason too.  On POSIX
+-- nothing is checked.
+checkOwnStore :: FilePath -> IO (Maybe String)
+
+-- | Whether the DACL of the root of the store whose directory is given names
+-- the service @nova-nix@, as a handover to it leaves it.  A root that is not
+-- there names nothing, and so does every one on POSIX.
+storeNamesService :: FilePath -> IO Bool
+
 #if defined(mingw32_HOST_OS)
+
+checkOwnStore storeDir = do
+  accounts <- StoreAccounts <$> tokenUserSid <*> (maybeToList <$> localGroupSid buildersGroupName)
+  either unreadable id <$> (try (walkOwnStore accounts storeDir) :: IO (Either IOException (Maybe String)))
+  where
+    unreadable failure = Just (storeDir <> " cannot be checked: " <> displayException failure)
+
+storeNamesService storeDir = do
+  security <- (>>= parseSecurityDescriptor) <$> entrySecurity (takeDirectory storeDir)
+  pure (maybe False (any (entryMayName novaNixServiceSid)) (dsDacl =<< security))
+
+-- | 'checkOwnStore' for the accounts given, with its failures to read thrown.
+walkOwnStore :: StoreAccounts -> FilePath -> IO (Maybe String)
+walkOwnStore accounts storeDir = do
+  -- The root itself is asked for, so that a link that leads nowhere is there.
+  there <- (True <$ getFileAttributes root) `catchIOError` \failure -> if isDoesNotExistError failure then pure False else ioError failure
+  if not there
+    then pure Nothing
+    else do
+      mounted <- mountedVolumeAt root
+      atRoot <- rootItself (isJust mounted)
+      case (atRoot, mounted) of
+        (Just refused, _) -> pure (Just refused)
+        (Nothing, Nothing) -> withNodeAtAs (listing True) root $ \node -> below Nothing root node
+        (Nothing, Just volume) -> do
+          others <- filter (not . sameDirectory root) <$> volumePaths volume
+          if null others
+            then withNodeAtAs (listing True) volume $ \node ->
+              judged StateAccess volume node >>= maybe (below (Just volumeSystemFolder) volume node) (pure . Just)
+            else pure (Just ("the volume mounted at " <> root <> " is also at " <> intercalate ", " others))
+  where
+    root = takeDirectory storeDir
+    storeName = Windows.takeFileName storeDir
+    -- The root, opened as itself: a directory of its own, or the folder a
+    -- volume is mounted in.
+    rootItself isVolumeFolder =
+      withNodeAtAs (accessReadControl .|. accessReadAttributes) root $ \node -> do
+        kind <- kindOfAttributes . niAttributes <$> nodeInfo root node
+        if kind == TreeDirectory || isVolumeFolder && kind == TreeLink
+          then judged StateAccess root node
+          else pure (Just (root <> " is not a directory of its own"))
+    judged access path node = do
+      descriptor <- nodeSecurity path node
+      pure (fmap (\why -> path <> " " <> distrustWhy "you, SYSTEM or Administrators" why) (descriptorDistrust accounts access descriptor))
+    -- The nodes below the top, which holds the store's directory.  What
+    -- Windows keeps in the root of every volume is closed to every account
+    -- but SYSTEM and is no part of the store.
+    below skipped top node = nodeChildren top node >>= firstJust (within True top node) . filter (not . windowsOwn)
+      where
+        windowsOwn child = Just (childName child) == skipped && kindOfAttributes (childAttributes child) == TreeDirectory
+    within atTop parent parentNode child = do
+      let path = parent </> childName child
+          directory = kindOfAttributes (childAttributes child) == TreeDirectory
+          atStore = atTop && sameDirectory (childName child) storeName
+      opened <- withEntryNode parentNode (childName child) (listing directory) $ \node -> do
+        kind <- kindOfAttributes . niAttributes <$> nodeInfo path node
+        own <- judged (if atStore then StoreAccess else StateAccess) path node
+        case own of
+          Just refused -> pure (Just refused)
+          Nothing
+            | atStore && kind /= TreeDirectory -> pure (Just (path <> " is not a directory of its own"))
+            | kind == TreeDirectory -> nodeChildren path node >>= firstJust (within False path node)
+            | otherwise -> pure Nothing
+      case opened of
+        Right found -> pure found
+        Left failure@(_, code)
+          -- An entry removed since it was listed is nothing to refuse.
+          | code `elem` [errorFileNotFound, errorPathNotFound] -> pure Nothing
+          | otherwise -> failNode path failure
+    listing directory =
+      accessReadControl .|. accessReadAttributes .|. accessSynchronize .|. (if directory then accessListDirectory else 0)
+
+-- | The folder Windows keeps in the root of every volume.
+volumeSystemFolder :: FilePath
+volumeSystemFolder = "System Volume Information"
+
+-- | The paths a volume is at, given by its own name: its drive letter and
+-- the folders it is mounted in.
+volumePaths :: FilePath -> IO [FilePath]
+volumePaths volume =
+  withCWString volume $ \cVolume ->
+    allocaArray volumePathUnits $ \buffer ->
+      alloca $ \neededOut -> do
+        answered <- c_GetVolumePathNamesForVolumeNameW cVolume buffer (fromIntegral volumePathUnits) neededOut
+        failIf_ (== 0) "GetVolumePathNamesForVolumeNameW" (pure answered)
+        needed <- peek neededOut
+        filter (not . null) . splitOnNul <$> peekCWStringLen (buffer, fromIntegral needed)
+  where
+    splitOnNul text = case break (== '\0') text of
+      (first, []) -> [first]
+      (first, _ : rest) -> first : splitOnNul rest
+
+-- | The room for the paths of a volume, in wide characters: the most a
+-- single path has.
+volumePathUnits :: Int
+volumePathUnits = 32768
+
+foreign import ccall unsafe "windows.h GetVolumePathNamesForVolumeNameW"
+  c_GetVolumePathNamesForVolumeNameW :: CWString -> CWString -> CULong -> Ptr CULong -> IO CInt
 
 longStorePath path = either (Left . failed) Right <$> try (spelledAs volumeName path)
   where
@@ -3821,6 +3946,10 @@ longStorePath = pure . Right
 storeRootListing _ = pure UsersListRoot
 
 mountedVolumeAt _ = pure Nothing
+
+checkOwnStore _ = pure Nothing
+
+storeNamesService _ = pure False
 
 checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone Nothing []))
 

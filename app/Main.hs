@@ -150,6 +150,22 @@ import Nix.Cli.Release
     parseRelease,
     releaseName,
   )
+import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
+import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallMachine)
+import Nix.Cli.Self.Windows.Plan
+  ( Confirmation (..),
+    StoreFate (..),
+    agreed,
+    describeStep,
+    finishedLines,
+    planNotes,
+    planSteps,
+    questionLines,
+    questionPrompt,
+    refusedLines,
+    stoppedLines,
+    uninstallPlan,
+  )
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts
@@ -550,6 +566,7 @@ import System.IO
     hSetBinaryMode,
     hSetBuffering,
     hSetEncoding,
+    isEOF,
     stderr,
     stdin,
     stdout,
@@ -690,9 +707,13 @@ corepkgsDirBytes dataDir =
 main :: IO ()
 main = do
   args <- getArgs
-  case parseArgs args of
-    Right opts | CmdDaemonGrantDevices <- optCommand opts -> grantDevicesCommand
-    _ -> runCommand
+  case selfDeleteFinish args of
+    -- The copy that deletes an uninstalled program reads nothing and sets
+    -- nothing up.
+    Just finish -> finish >>= exitWith
+    Nothing -> case parseArgs args of
+      Right opts | CmdDaemonGrantDevices <- optCommand opts -> grantDevicesCommand
+      _ -> runCommand
 
 -- | Run every command but the one 'main' runs first.
 runCommand :: IO ()
@@ -716,7 +737,7 @@ runCommand = withUtf8Console $ \console -> do
   args <- getArgs
   dataDir <- resolveDataDir
   opts <- either (failWith . T.pack) pure (parseArgs args)
-  (configured, assignedBySources) <- loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
+  (configured, assignedBySources) <- commandSettings opts
   config <- withCommandLineFeatures opts configured
   openings <- commandOpenings
   let assigned = assignedBySources <> Config.assignedSettings (cliAssignments opts)
@@ -762,9 +783,18 @@ runCommand = withUtf8Console $ \console -> do
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
+    CmdSelfUninstall fate confirmation changes -> selfUninstallCommand fate confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
+
+-- | The settings of the configuration files a command runs under.  The
+-- removal of nova-nix reads none, so that a nix.conf that does not parse does
+-- not stand in its way.
+commandSettings :: CliOpts -> IO (NixConfig, Config.AssignedSettings)
+commandSettings opts = case optCommand opts of
+  CmdSelfUninstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
+  _ -> loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
 
 -- | 'UserInterrupt' alone: every other asynchronous exception keeps
 -- propagating.
@@ -955,6 +985,55 @@ selfUpgradeCommand config named changes = do
     orStop = either (failWith . ("error: " <>)) pure
     say = toStdout . mapM_ TIO.putStrLn
     sayLine = say . (: [])
+
+-- | Remove the install for one user ("Nix.Cli.Self.Windows"): look, plan,
+-- show the plan and ask, and carry it out.  Every refusal is named before
+-- anything changes.
+selfUninstallCommand :: StoreFate -> Confirmation -> Changes -> IO ()
+selfUninstallCommand fate confirmation changes = do
+  machine <- uninstallMachine (say . (: [])) >>= orStop
+  -- Read before the program is renamed.
+  program <- getExecutablePath
+  found <- machineLook machine fate
+  plan <- either (failWith . ("error: " <>) . refusedLines) pure (uninstallPlan fate found)
+  let steps = planSteps plan
+  if null steps
+    then say ("nova-nix is not installed for you; nothing was changed." : planNotes plan)
+    else case changes of
+      DryRun -> do
+        dryRunReport "uninstall" (map describeStep steps) []
+        say (planNotes plan)
+      MakeChanges -> do
+        when (confirmation == AskFirst) (ask plan)
+        let step one = say [describeStep one <> "."] >> machinePerform machine one
+            -- The program that carries on, while it is where this one read it.
+            again = do
+              there <- doesFileExist program
+              pure (if there then Just (carryOn program) else Nothing)
+            interrupted = again >>= mapM_ (TIO.hPutStrLn stderr . ("To carry on, run: " <>))
+            held = holdUnchanged machine fate (uninstallPlan fate) (Right plan) >>= orStop
+        ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
+        case ended of
+          Finished -> say (finishedLines plan)
+          Stopped {} -> do
+            command <- again
+            failWith ("error: " <> T.intercalate "\n" (stoppedLines command ended))
+  where
+    ask plan = do
+      terminal <- hIsTerminalDevice stdin
+      unless terminal . failWith $
+        "error: nova-nix self uninstall asks before it removes anything, and there is no terminal to ask in; give --yes to remove without being asked, or --dry-run to see what would be removed"
+      say (questionLines plan)
+      TIO.putStr questionPrompt
+      hFlush stdout
+      ended <- isEOF
+      answer <- if ended then pure "" else TIO.getLine
+      unless (agreed answer) (failWith "nothing was changed")
+    -- The command that carries on, as PowerShell runs it.
+    carryOn program = "& '" <> T.replace "'" "''" (T.pack program) <> "' self uninstall" <> (if fate == RemoveStore then " --remove-store" else "")
+    orStop :: Either T.Text a -> IO a
+    orStop = either (failWith . ("error: " <>)) pure
+    say = toStdout . mapM_ TIO.putStrLn
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names

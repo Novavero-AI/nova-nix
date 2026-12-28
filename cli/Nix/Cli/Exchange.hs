@@ -58,6 +58,10 @@ module Nix.Cli.Exchange
     runMoves,
     saying,
     patiently,
+    binFolder,
+    programEntry,
+    lockName,
+    uninstallerName,
 
     -- * The service of an install for every user
     FoundService (..),

@@ -1535,6 +1535,48 @@
           "usage": "nova-nix self upgrade VERSION"
         }
       ]
+    },
+    {
+      "description": "Removes what the installer made for one user: the folder `%LOCALAPPDATA%\\Programs\\nova-nix`, its two entries in the user's `Path`, and its entry in Installed apps. It says what it would remove and asks first. Without a terminal to ask in, it is refused unless `--yes` is given.\n\nThe store in `C:\\nix\\store`, your profiles and what nova-nix has fetched and downloaded stay. `--remove-store` removes them too, and `C:\\nix` where nothing else is in it. It names what it leaves: a profile that is no link into the store, and a folder that holds more, cannot be opened or is not on a drive. It is refused where a file of the store belongs to another account, or another account may change one.\n\nIt is refused while `nova-nix pc` holds settings of yours, which `nova-nix pc remove` gives back first. An install for every user, and an install on Linux or macOS, are removed by the installer's script, so both are refused. A folder that does not hold an install is never removed. A link is removed as itself, and an install folder that is a link is left.\n\nWhere a step fails, it says what was done and what was not, and running the command again does what is left. The program that runs is deleted a moment after the command ends.",
+      "examples": [
+        {
+          "arguments": [
+            "self",
+            "uninstall"
+          ],
+          "command": "nova-nix self uninstall",
+          "description": "Remove nova-nix, and keep the store.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "self",
+            "uninstall",
+            "--dry-run"
+          ],
+          "command": "nova-nix self uninstall --dry-run",
+          "description": "Say what would be removed, without removing anything.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "self",
+            "uninstall",
+            "--remove-store",
+            "--yes"
+          ],
+          "command": "nova-nix self uninstall --remove-store --yes",
+          "description": "Remove the store and your profiles as well, without being asked.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix self uninstall",
+      "synopsis": [
+        {
+          "summary": "Remove the install of nova-nix for one user of a Windows machine",
+          "usage": "nova-nix self uninstall"
+        }
+      ]
     }
   ],
   "configuration": {
@@ -2784,12 +2826,35 @@
         "nova-nix pc switch",
         "nova-nix pc rollback",
         "nova-nix pc remove",
-        "nova-nix self upgrade"
+        "nova-nix self upgrade",
+        "nova-nix self uninstall"
       ],
       "description": "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete",
       "name": "--dry-run",
       "spellings": [
         "--dry-run"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix self uninstall"
+      ],
+      "description": "Remove the store, your profiles and what nova-nix has fetched and downloaded too",
+      "name": "--remove-store",
+      "spellings": [
+        "--remove-store"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix self uninstall"
+      ],
+      "description": "Do not ask before removing",
+      "name": "--yes",
+      "spellings": [
+        "--yes"
       ]
     },
     {
