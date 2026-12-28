@@ -26,6 +26,7 @@ import Nix.Cli.Self.Windows.InstallPlan
     Found (..),
     InstallFolder (..),
     Keeper (..),
+    Links (..),
     Listing (..),
     Plan,
     ProgramFound (..),
@@ -36,15 +37,19 @@ import Nix.Cli.Self.Windows.InstallPlan
     ServiceFound (..),
     Step (..),
     appEntry,
+    daemonSymlinkWarning,
     describeStep,
     finishedLines,
+    hostWarningTexts,
     installPlan,
+    longPathWarning,
     nothingLines,
     ownStoreText,
     planNotes,
     planSteps,
     questionLines,
     refusalText,
+    symlinkWarning,
   )
 import Nix.Cli.Self.Windows.Plan (Audience (..))
 import qualified Nix.Cli.Self.Windows.Plan as Uninstall
@@ -298,7 +303,8 @@ uninstalledIn audience world = either (const world) (foldl' removed world . Unin
           Uninstall.foundPath = Uninstall.PathEntries (filter (`elem` worldPath world) [profileEntry, binEntry]),
           Uninstall.foundListed = installFolder <$ worldListing world,
           Uninstall.foundSettings = Uninstall.NoSettings,
-          Uninstall.foundProgram = Uninstall.FromElsewhere
+          Uninstall.foundProgram = Uninstall.FromElsewhere,
+          Uninstall.foundOthers = []
         }
     removed now = \case
       Uninstall.GiveSettingsBack -> now
@@ -414,6 +420,22 @@ testSelfInstall = do
       runTestM "two installs equal one" (quickly prop_twiceIsOnce),
       runTestM "a run cut short at any step and run again ends where a whole one does" (quickly prop_runAgainEndsTheSame),
       runTestM "an install and then an uninstall with the store gives back the first machine" (quickly prop_uninstallGivesBack),
+      runTest "what is warned of after an install" $
+        let on = Just (dwordValue 1)
+         in allFailures
+              [ assertEqual label expected (hostWarningTexts links long)
+              | (label, links, long, expected) <-
+                  [ ("nothing lacks", LinkMade True, on, []),
+                    ("no link can be made", LinkMade False, on, [symlinkWarning]),
+                    ("long paths off", LinkMade True, Just (dwordValue 0), [longPathWarning]),
+                    ("long paths not set", LinkMade True, Nothing, [longPathWarning]),
+                    ("long paths set to a text", LinkMade True, Just (textValue "1"), [longPathWarning]),
+                    ("both", LinkMade False, Nothing, [symlinkWarning, longPathWarning]),
+                    ("Developer Mode on", DeveloperMode on, on, []),
+                    ("Developer Mode off", DeveloperMode (Just (dwordValue 0)), on, [daemonSymlinkWarning]),
+                    ("Developer Mode not set, long paths off", DeveloperMode Nothing, Nothing, [daemonSymlinkWarning, longPathWarning])
+                  ]
+              ],
       runTest "the words of an install" $
         allFailures
           [ assertEqual

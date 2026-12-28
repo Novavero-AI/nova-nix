@@ -50,6 +50,11 @@ module Nix.Cli.Self.Windows.InstallPlan
     questionLines,
     finishedLines,
     planNotes,
+
+    -- * What the machine lacks
+    Links (..),
+    isOn,
+    hostWarningTexts,
     symlinkWarning,
     daemonSymlinkWarning,
     longPathWarning,
@@ -489,6 +494,27 @@ finishedLines :: Plan -> [Text]
 finishedLines plan = case plannedInstall plan of
   Nothing -> [rootOf (plannedStoreDir plan) <> " is ready for your store."]
   Just (_, version) -> (releaseName version <> " is installed. Open a new terminal to use it.") : plannedNotes plan
+
+-- | What says whether the builds of an install can make symbolic links.
+data Links
+  = -- | For every user: the value of Windows' Developer Mode, since builds run
+    -- as other accounts than this one.
+    DeveloperMode !(Maybe RegistryValue)
+  | -- | Otherwise: whether this process made one.
+    LinkMade !Bool
+
+-- | Whether the value of a setting of Windows' turns it on.
+isOn :: Maybe RegistryValue -> Bool
+isOn = (== Just (dwordValue 1))
+
+-- | What to warn of, given what says whether links can be made and the value
+-- of Windows' long path setting.
+hostWarningTexts :: Links -> Maybe RegistryValue -> [Text]
+hostWarningTexts links longPaths = linkLacking <> [longPathWarning | not (isOn longPaths)]
+  where
+    linkLacking = case links of
+      DeveloperMode value -> [daemonSymlinkWarning | not (isOn value)]
+      LinkMade made -> [symlinkWarning | not made]
 
 -- | What is warned of where a link cannot be made.
 symlinkWarning :: Text

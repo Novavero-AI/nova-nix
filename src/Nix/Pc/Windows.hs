@@ -41,6 +41,8 @@ module Nix.Pc.Windows
 
     -- * What is recorded of it
     readRecord,
+    readRecordBelow,
+    recordFileLimit,
     saveContents,
     savePlan,
     readSavedPlan,
@@ -58,32 +60,33 @@ where
 import Control.Exception (displayException, onException, tryJust)
 import Control.Monad (guard, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
+import Control.Monad.Trans (lift)
 import Data.Bifunctor (bimap, first)
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
-import Data.Either (isLeft)
+import Data.Either (fromRight, isLeft)
 import Data.Foldable (traverse_)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import Foreign.Ptr (nullPtr)
 import Nix.Hash (sha256Hex)
 import Nix.Json (Json, parseJsonBytes, renderJson)
 import Nix.Pc (Session (..))
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Plan (Plan)
-import Nix.Pc.ProfilePath (ProfilePath, pathNames)
+import Nix.Pc.ProfilePath (ProfilePath, pathNames, recordedPath)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
 import Nix.Pc.Registry (keyPath, mouseArea, mouseMotion, placeKey, placeName)
 import Nix.Pc.Run (KeptAs (..), Machine (..), Purpose (..))
-import Nix.Pc.State (Container (..), ContentHash (..), KeptName (..), State (..), emptyState, heldItems)
+import Nix.Pc.State (Container (..), ContentHash (..), KeptName (..), State (..), emptyState, holdsSettings)
 import Nix.Pc.Win32 (flushUserRegistry, keyThere, makeKey, readValue, removeEmptyKey, removeValue, setMouse, tellSettingsChanged, writeValue)
 import Nix.Profile.Generation (GenerationNumber (..), currentEpochSeconds)
 import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
-import Nix.Store.Node (Node (..), NodeFailure, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, accessWriteAttributes, accessWriteData, deleteNode, failNode, linkNode, nodeBytes, nodeChildren, nodeIdentity, nodeInfo, tryReplaceNode, withCreatedDirectory, withDurableEntry, withNewDurableFile, withNodeAtAs, writeNodeBytes)
+import Nix.Store.Node (Node (..), NodeFailure, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, accessWriteAttributes, accessWriteData, deleteNode, failNode, linkNode, nodeBytes, nodeBytesWithin, nodeChildren, nodeIdentity, nodeInfo, tryReplaceNode, withCreatedDirectory, withDurableEntry, withNewDurableFile, withNodeAtAs, writeNodeBytes)
 import Nix.Store.Path (StoreDir)
 import Nix.Store.TreeWalk (TreeKind (..), kindOfAttributes)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
@@ -122,12 +125,17 @@ userPlaces = do
   if same
     then do
       local <- known cSIDL_LOCAL_APPDATA
-      pure (Right (PcPlaces profile (local </> "nova-nix" </> "pc") T.empty))
+      pure (Right (PcPlaces profile (recordBelow local) T.empty))
     else
       pure . Left $
         "the variable USERPROFILE does not name your profile folder, " <> T.pack profile <> ", and what nova-nix keeps for you is found by it; set it to that folder, or run nova-nix pc in a new window"
   where
     known folder = sHGetFolderPath nullPtr folder nullPtr sHGFP_TYPE_CURRENT
+
+-- | The folder of what nova-nix records and keeps of a user's PC, given their
+-- Local AppData folder.
+recordBelow :: FilePath -> FilePath
+recordBelow local = local </> "nova-nix" </> "pc"
 
 -- | A PC that no other run of nova-nix changes meanwhile, with its profile
 -- folder open.
@@ -241,11 +249,12 @@ pcMachine pc =
 
 -- | What an entry is opened for: to be read, to be renamed or removed, to be
 -- given another name, and, a folder, to be listed and removed.
-readAccess, deleteAccess, linkAccess, removeAccess :: Word32
+readAccess, deleteAccess, linkAccess, removeAccess, listAccess :: Word32
 readAccess = accessReadData .|. accessReadAttributes .|. accessSynchronize
 deleteAccess = accessDelete .|. accessReadAttributes
 linkAccess = accessWriteAttributes .|. accessReadAttributes
 removeAccess = accessListDirectory .|. accessDelete .|. accessReadAttributes .|. accessSynchronize
+listAccess = accessListDirectory .|. accessReadAttributes .|. accessSynchronize
 
 -- | Run a command of @nova-nix pc@ on the settings at these places, given what
 -- it is for and how it says lines to the user, or answer why it cannot run.
@@ -280,21 +289,45 @@ withPcSession purpose places tell command = do
 -- without the lock takes it to be empty, whatever another run writes meanwhile.
 readRecord :: Pc -> IO (Either Text State)
 readRecord pc
-  | pcRecorded pc = runExceptT (readJson folder recordName readState startAnew >>= maybe unrecorded pure)
+  | pcRecorded pc = runExceptT (fromMaybe emptyState <$> inOwn folder (\node -> Just <$> readRecordIn noFileLimit node folder))
   | otherwise = pure (Right emptyState)
   where
     folder = recordFolder (pcPlaces pc)
+
+-- | The record in a folder, given the most bytes of it that are read, and the
+-- folder's node and path.  It is read through the node alone.
+readRecordIn :: Word64 -> Node -> FilePath -> ExceptT Text IO State
+readRecordIn limit node folder = readJsonIn limit node folder recordName readState startAnew >>= maybe unrecorded pure
+  where
     unrecorded = do
-      kept <- effect (traverse (ifThere . listDirectory . ownFolder pc) [originalsName, plansName])
-      unless (all (all null) kept) . throwError $
+      kept <- traverse holdsAny [originalsName, plansName]
+      when (or kept) . throwError $
         "nova-nix's record of this PC, " <> T.pack (folder </> recordName) <> ", is gone, though nova-nix has set this PC" <> startAnew
       pure emptyState
+    holdsAny name = fmap (fromMaybe False) . onEntry node name listAccess $ \known entry ->
+      kindOf known entry >>= \case
+        TreeDirectory -> not . null <$> effect (nodeChildren known entry)
+        _ -> pure True
     startAnew =
       ". Put it back from a backup. If there is none, rename the folder "
         <> T.pack folder
         <> ": nova-nix then starts anew and takes what is set now for your own, and the files of yours that it replaced are in "
         <> T.pack originalsName
         <> " in the renamed folder. Then switch before the next nova-nix store gc, which deletes the packages that the renamed folder kept, and take the entries below the store that you no longer need out of your Path by hand"
+
+-- | The record of another user's PC, below their profile folder, or why it
+-- cannot be read, and 'Nothing' where it cannot be reached: there is none, or a
+-- folder on the way cannot be opened or is a link, which is never followed.  A
+-- profile folder that is a link itself has nothing in it to be reached.  It
+-- takes no lock and writes nothing.
+readRecordBelow :: FilePath -> IO (Maybe (Either Text State))
+readRecordBelow profile =
+  fromRight Nothing <$> tryIOError (withFolder profile (\node -> fromRight Nothing <$> runExceptT (reached node)))
+  where
+    record = recordBelow "AppData\\Local"
+    reached node =
+      withFolderOf (Pc (PcPlaces profile (profile </> record) T.empty) node True) (recordedPath (T.pack (record </> recordName))) $ \folder _ ->
+        lift (runExceptT (readRecordIn recordFileLimit folder (profile </> record)))
 
 writeRecord :: Pc -> State -> IO ()
 writeRecord pc = replaceOwn pc (recordFolder (pcPlaces pc)) recordName . renderJson . stateJson
@@ -370,7 +403,7 @@ removeRecord places = do
       readRecord pc >>= \case
         Left why -> pure (Just why)
         Right state
-          | not (null (heldItems (stateHeld state))) || isJust (statePending state) -> pure (Just "it records settings that nova-nix pc holds")
+          | holdsSettings state -> pure (Just "it records settings that nova-nix pc holds")
           | otherwise -> do
               kept <- listDirectory (ownFolder pc originalsName)
               if null kept
@@ -390,11 +423,27 @@ removeRecord places = do
         then Nothing <$ removeDirectory folder
         else pure (Just "it holds more than nova-nix put there")
 
+-- | The most bytes of another user's record that are read.  It is read with
+-- administrator rights, and the parser goes a level deeper at each bracket, so
+-- a larger one is not read, and counts as one that cannot be.
+recordFileLimit :: Word64
+recordFileLimit = 1024 * 1024
+
+-- | The limit of the user's own files, which are read however large they are:
+-- nothing limits what is written.
+noFileLimit :: Word64
+noFileLimit = maxBound
+
 -- | Read a file of nova-nix's own, if it is there, with what to do about one
 -- that holds something else.
 readJson :: FilePath -> FilePath -> (Json -> Maybe a) -> Text -> ExceptT Text IO (Maybe a)
-readJson folder name reading remedy = onOwn folder name readAccess $ \path file -> do
-  bytes <- bytesOf path file
+readJson folder name reading remedy = inOwn folder (\node -> readJsonIn noFileLimit node folder name reading remedy)
+
+-- | 'readJson' in the folder of this node, of a file of at most this many
+-- bytes.  A larger one is not read, and is not one of nova-nix's.
+readJsonIn :: Word64 -> Node -> FilePath -> FilePath -> (Json -> Maybe a) -> Text -> ExceptT Text IO (Maybe a)
+readJsonIn limit node folder name reading remedy = onEntryKnownBy (folder </> name) node name readAccess $ \path file -> do
+  bytes <- effect (nodeBytesWithin limit path file) >>= maybe (throwError (unknown path)) pure
   maybe (throwError (unknown path)) pure (reading =<< either (const Nothing) Just (parseJsonBytes bytes))
   where
     unknown path = "nova-nix's own file " <> T.pack path <> " is not one that this nova-nix reads: it is damaged, or another version wrote it" <> remedy
@@ -412,12 +461,17 @@ orFail name = either (failNode name) pure
 
 -- | Run an action on a folder's node.
 withFolder :: FilePath -> (Node -> IO a) -> IO a
-withFolder = withNodeAtAs (accessListDirectory .|. accessReadAttributes .|. accessSynchronize)
+withFolder = withNodeAtAs listAccess
 
 -- | 'onEntry' in the folder at a path, which need not be there.  The entry is
 -- known by its whole path, since the user has not named it.
 onOwn :: FilePath -> FilePath -> Word32 -> (FilePath -> Node -> ExceptT Text IO a) -> ExceptT Text IO (Maybe a)
-onOwn path name access action = effect (ifThere (withFolder path (\folder -> runExceptT (onEntryKnownBy (path </> name) folder name access action)))) >>= maybe (pure Nothing) liftEither
+onOwn path name access action = inOwn path (\folder -> onEntryKnownBy (path </> name) folder name access action)
+
+-- | Run an action on the node of the folder at a path, which need not be
+-- there.
+inOwn :: FilePath -> (Node -> ExceptT Text IO (Maybe a)) -> ExceptT Text IO (Maybe a)
+inOwn path action = effect (ifThere (withFolder path (runExceptT . action))) >>= maybe (pure Nothing) liftEither
 
 -- | Whether anything is at a path.  A failure to look raises, and is not
 -- taken for nothing there.

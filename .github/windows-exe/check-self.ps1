@@ -32,7 +32,7 @@
   service, its build accounts and groups, the folder in Program Files, the
   machine's two Path entries or the entry in Installed apps. Without
   --remove-store the store stays and is the account's own, and with it C:\nix
-  goes.
+  goes. It names another account that has a record of nova-nix pc.
 
   A run without administrator rights has Windows start the program again with
   them. This account has them and gets no prompt, so what Windows would start
@@ -375,6 +375,8 @@ Assert-StandardUser 0 @('self', 'install', '--daemon', '--dry-run') @('Nothing w
 Assert-StandardUser 0x200002E4 @('self-elevated', 'self', 'install', '--daemon', '--yes') @()
 Assert-StandardUser 1 @('self', 'install', '--daemon', '--yes') @("Windows will ask for an administrator's rights.", 'nothing was changed')
 Assert-Equal 'the nova-nix still running after that run' '' "$(Get-Process -Name nova-nix -ErrorAction SilentlyContinue | ForEach-Object Id)"
+# What puts an account's settings back once nova-nix is gone.
+Assert-StandardUser 0 @('pc', 'remove') @('nothing to give back')
 Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
 
 # By the program of the unpacked release, over nothing.
@@ -389,8 +391,16 @@ Assert-There @($sharedProgram, $sharedApp) $true
 Assert-Relayed 1 'self install --store-only --yes' @('nova-nix is installed for every user of this machine') $unpackedProgram
 Assert-StandardUser 1 @('self', 'uninstall', '--daemon', '--yes') @('this account is no administrator')
 Assert-There @($sharedProgram, $sharedApp) $true
+# A record of nova-nix pc that cannot be read counts as one that holds settings.
+$sid = (Get-LocalUser -Name $standard.UserName).SID.Value
+$theirProfile = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+$theirRecord = Join-Path $theirProfile 'AppData\Local\nova-nix\pc'
+[void][IO.Directory]::CreateDirectory($theirRecord)
+[IO.File]::WriteAllText((Join-Path $theirRecord 'state.json'), 'not a record')
+$named = "This account keeps the settings that nova-nix pc changed: $($standard.UserName)."
+Assert-Self 0 @('uninstall', '--daemon', '--dry-run') @($named) $sharedProgram
+Assert-Self 0 @('uninstall', '--daemon', '--yes', '--remove-store') @('nova-nix is uninstalled.', $named) $sharedProgram
 Remove-LocalUser -Name $standard.UserName
-Assert-Self 0 @('uninstall', '--daemon', '--yes', '--remove-store') @('nova-nix is uninstalled.') $sharedProgram
 Assert-Equal 'the services, accounts and groups after the last uninstall' '' ((Get-ServiceParts) -join ' ')
 Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
 Assert-Equal "the machine's Path after the last uninstall" $machinePath (Get-MachinePathValue)

@@ -75,14 +75,14 @@ import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, throwTo, tryPutMVar)
 import Control.Exception (AsyncException (..), IOException, bracket, bracket_, finally, try)
-import Control.Monad (unless, void)
+import Control.Monad (mfilter, unless, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, mapMaybe)
 import Nix.Cli.Exchange (everyUserFolder, oneUserFolder)
-import Nix.Cli.Self.Windows (DaemonService (..), Places (..), installAt, machineAt, userPathVariables)
+import Nix.Cli.Self.Windows (DaemonService (..), Places (..), accountOf, installAt, listedProfiles, machineAt, userPathVariables)
 import Nix.Daemon.ServiceInstall (serviceCommandLine)
 import Nix.Pc (Session (..), giveBack, switchTo)
 import Nix.Pc.Compare (HandChanges (..))
@@ -91,7 +91,8 @@ import qualified Nix.Pc.Plan as Pc
 import Nix.Pc.ProfilePath (recordedPath)
 import Nix.Pc.Registry (dwordValue, expandingValue, recordedPlace, textValue)
 import qualified Nix.Pc.Run as PcRun
-import Nix.Pc.Windows (PcPlaces (..), withPcSession)
+import Nix.Pc.Windows (PcPlaces (..), recordFileLimit, withPcSession)
+import Nix.Store.Access (sidFromText, sidText)
 import Nix.Store.Path (windowsStoreDir)
 import Nix.Pc.Win32 (Hive (..), keyThere, makeKey, readValue, removeKeyTree, writeValue)
 import qualified System.Directory as Dir
@@ -128,7 +129,8 @@ installed =
       foundPath = PathEntries [profileEntry, binEntry],
       foundListed = Just (T.unpack root),
       foundSettings = NoSettings,
-      foundProgram = FromElsewhere
+      foundProgram = FromElsewhere,
+      foundOthers = []
     }
 
 -- | A machine with nothing of nova-nix.
@@ -347,6 +349,27 @@ testSelfUninstall = do
               `andThen` assertEqual "a kept store" [True, False] (map (any ("this account's" `T.isInfixOf`) . \found -> planFor EveryUser KeepStore found planNotes) [shared, installed])
               `andThen` assertEqual "a kept store of no service's" True (any ("self uninstall --daemon --remove-store" `T.isInfixOf`) (planFor EveryUser KeepStore installed planNotes))
               `andThen` assertEqual "the store of the one for one user" [True, False, False] (map (any ("stays, and its store is this one" `T.isInfixOf`)) [planFor EveryUser RemoveStore shared {foundOtherInstall = True} questionLines, asked RemoveStore, planFor EveryUser KeepStore shared {foundOtherInstall = True} questionLines]),
+      runTest "what is said of other accounts, in a dry run, before the question and at the end" $
+        let found names = shared {foundOthers = names}
+            said audience view names = filter ("nova-nix pc changed" `T.isInfixOf`) (planFor audience KeepStore (found names) view)
+            one = "This account keeps the settings that nova-nix pc changed: anna. To put them back, run nova-nix pc remove as that account, for which the nova-nix.exe of an unpacked release is enough."
+            several = "These accounts keep the settings that nova-nix pc changed: anna, Ben, cy. To put them back, run nova-nix pc remove as each of them, for which the nova-nix.exe of an unpacked release is enough."
+         in allFailures
+              [ assertEqual label expected (map (\view -> said EveryUser view names) [finishedLines, planPreviewNotes, questionLines])
+              | (label, names, expected) <-
+                  [ ("none", [], [[], [], []]),
+                    ("one", ["anna"], [[one], [one], [one]]),
+                    ("several, in the order of the names", ["cy", "Ben", "anna"], [[several], [several], [several]])
+                  ]
+              ]
+              `andThen` assertEqual "the last line" [several] (take 1 (reverse (planFor EveryUser KeepStore (found ["cy", "Ben", "anna"]) finishedLines)))
+              `andThen` assertEqual "not for one user" [] (said OneUser finishedLines ["anna"])
+              `andThen` assertEqual "not where there was no install" [] (planFor EveryUser RemoveStore bare {foundStore = StoreThere, foundOthers = ["anna"]} planPreviewNotes),
+      runTest "other accounts change no step and refuse nothing" $
+        allFailures
+          [ assertEqual label (stepsOf EveryUser fate found) (stepsOf EveryUser fate found {foundOthers = ["anna", "ben"]})
+          | (label, fate, found, _) <- everyUserPlans
+          ],
       runTestM "what changes by itself between two looks does not stop the run, and another step or a refusal does" $ do
         let lined changes = shared {foundService = Right (Described changes [])}
             shown = lined ["stopping the service nova-nix", "handing back 3 entries", "deleting the service nova-nix"]
@@ -615,6 +638,8 @@ placesIn base program =
       placePc = pure (Right (pcIn base)),
       placePcRefusal = pure Nothing,
       placeRights = RightsHeld,
+      placeProfiles = pure [],
+      placeAccountName = \_ -> pure Nothing,
       placeTellPath = pure ()
     }
 
@@ -641,8 +666,12 @@ onSettings purpose base = withPcSession purpose (pcIn base) (const (pure ()))
 -- | Switch those settings to a file and a registry value, as @pc switch@
 -- does, in a session that is changed first.
 switchPc :: (Session IO -> Session IO) -> HandChanges -> FilePath -> IO (Either Text ())
-switchPc changed hand base =
-  onSettings PcRun.ToChange base (\session -> switchTo (changed session) noPackages hand plan MakeChanges)
+switchPc changed hand = switchAt changed hand . pcIn
+
+-- | 'switchPc' of the settings at these places.
+switchAt :: (Session IO -> Session IO) -> HandChanges -> PcPlaces -> IO (Either Text ())
+switchAt changed hand places =
+  withPcSession PcRun.ToChange places (const (pure ())) (\session -> switchTo (changed session) noPackages hand plan MakeChanges)
   where
     plan =
       Pc.Plan $
@@ -809,7 +838,84 @@ testSelfUninstallIO :: IO [Bool]
 testSelfUninstallIO = do
   putStrLn "self uninstall on Windows:"
   sequence
-    [ runTestM "an entry of the Path spelled with %LOCALAPPDATA% goes too" . onFolder "spelled" $ \base -> do
+    [ runTestM "the accounts that keep settings are those whose records say so, and only they are named" . onFolder "others" $ \base -> do
+        install base
+        let profile name = base </> "others" </> name
+            record name = profile name </> "AppData\\Local\\nova-nix\\pc"
+            theirPlaces name = PcPlaces (profile name) (record name) (T.pack testKey <> "\\" <> T.pack name <> "\\")
+            switchTheirs = switchAt id LeaveHandChanges . theirPlaces
+            giveTheirsBack name = withPcSession PcRun.ToGoBack (theirPlaces name) (const (pure ())) (\session -> giveBack session LeaveHandChanges MakeChanges)
+            holding = ["holds", "denied", "linked-target", "nameless"]
+            emptied = ["emptied", "large"]
+            names = ["holds", "emptied", "broken", "lost", "originals-file", "none", "large", "brackets", "linked", "linked-pc", "linked-record", "linked-profile", "nameless", "denied"]
+            accounts = [(account, name) | (number, name) <- zip [1001 :: Int ..] names, Just account <- [sidFromText ("S-1-5-21-1-2-3-" <> T.pack (show number))]]
+        mapM_ (Dir.createDirectoryIfMissing True . profile) (names <> holding)
+        switched <- traverse switchTheirs (holding <> emptied)
+        givenBack <- traverse giveTheirsBack emptied
+        own <- switchPc id LeaveHandChanges base
+        mapM_ (Dir.createDirectoryIfMissing True . record) ["broken", "lost", "originals-file", "brackets", "linked-record"]
+        BS.writeFile (record "broken" </> "state.json") "not a record"
+        -- A plan with no record means that the record was lost.
+        Dir.createDirectory (record "lost" </> "generations")
+        file (record "lost" </> "generations\\1.json")
+        file (record "originals-file" </> "originals")
+        -- A record that reads, and holds nothing, but for its size.
+        BS.appendFile (record "large" </> "state.json") (BS.replicate (fromIntegral recordFileLimit) 0x20)
+        -- As deep as a record that is read can go.
+        BS.writeFile (record "brackets" </> "state.json") (BS.replicate (fromIntegral recordFileLimit) 0x5B)
+        Dir.createDirectoryIfMissing True (profile "linked" </> "AppData\\Local")
+        junction (profile "linked" </> "AppData\\Local\\nova-nix") (profile "linked-target" </> "AppData\\Local\\nova-nix")
+        Dir.createDirectoryIfMissing True (profile "linked-pc" </> "AppData\\Local\\nova-nix")
+        junction (record "linked-pc") (record "linked-target")
+        -- A junction takes no rights to make, and a link to a file may.
+        junction (record "linked-record" </> "state.json") (record "linked-target")
+        Dir.removeDirectory (profile "linked-profile")
+        junction (profile "linked-profile") (profile "linked-target")
+        -- The user's own record is read whatever its size.
+        BS.appendFile (recordIn base </> "state.json") (BS.replicate (fromIntegral recordFileLimit) 0x20)
+        asked <- newIORef []
+        let places =
+              (placesIn base elsewhere)
+                { placeProfiles = pure [(account, profile name) | (account, name) <- accounts],
+                  placeAccountName = \account -> do
+                    modifyIORef' asked (<> [account])
+                    pure (T.pack <$> mfilter (/= "nameless") (lookup account accounts))
+                }
+        machine <- machineAt (const (pure ())) places
+        found <- bracket (holdAlone (profile "denied")) closeHandle (\_ -> machineLook machine KeepStore)
+        named <- readIORef asked
+        let expected = ["holds", "broken", "lost", "originals-file", "large", "brackets", "linked-record"]
+        pure $
+          assertEqual "switched" (replicate 9 (Right ())) (switched <> givenBack <> [own])
+            `andThen` assertEqual "found" (map T.pack expected) (foundOthers found)
+            `andThen` assertEqual "the names asked for" (expected <> ["nameless"]) (mapMaybe (`lookup` accounts) named)
+            `andThen` assertEqual "the user's own record" (HoldsSettings []) (foundSettings found),
+      runTestM "the profiles of the other accounts are listed" . onFolder "profiles" $ \_ -> do
+        let list = testKey <> "\\profiles"
+            sid number = "S-1-5-21-1-2-3-" <> number
+            listing number folder = do
+              makeKey (list <> "\\" <> sid number)
+              traverse_ (writeValue (list <> "\\" <> sid number) "ProfileImagePath" . expandingValue) folder
+        drive <- getEnv "SystemDrive"
+        let spelled (account, folder) = (sidText account, folder)
+        makeKey list
+        listing "1001" (Just "%SystemDrive%\\Users\\anna")
+        listing "1002" (Just "C:\\Users\\ben")
+        listing "1003.bak" (Just "C:\\Users\\old")
+        listing "1004" Nothing
+        listing "1005" (Just "C:\\Users\\me")
+        -- The longest name a key can have, which is no SID.
+        makeKey (list <> "\\" <> replicate 255 'a')
+        listed <- traverse (listedProfiles UserHive list) (sidFromText (T.pack (sid "1005")))
+        missing <- traverse (listedProfiles UserHive (testKey <> "\\no-list")) (sidFromText "S-1-5-18")
+        system <- traverse accountOf (sidFromText "S-1-5-18")
+        nobody <- traverse accountOf (sidFromText (T.pack (sid "1001")))
+        pure $
+          assertEqual "listed" (Just [(T.pack (sid "1001"), drive <> "\\Users\\anna"), (T.pack (sid "1002"), "C:\\Users\\ben")]) (map spelled <$> listed)
+            `andThen` assertEqual "no list" (Just []) (map spelled <$> missing)
+            `andThen` assertEqual "the name of an account, without its domain" (Just (Just "SYSTEM")) system
+            `andThen` assertEqual "a SID no account has" (Just Nothing) nobody,
+      runTestM "an entry of the Path spelled with %LOCALAPPDATA% goes too" . onFolder "spelled" $ \base -> do
         install base
         named <- Map.member (AnyCase "LOCALAPPDATA") <$> userPathVariables
         writeValue testKey "Path" (expandingValue "C:\\mine;%LOCALAPPDATA%\\install\\bin")

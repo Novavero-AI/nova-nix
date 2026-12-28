@@ -10,6 +10,10 @@ module Nix.Cli.Self.Windows
     thisMachine,
     finishSelfDelete,
 
+    -- * The accounts of the machine
+    listedProfiles,
+    accountOf,
+
     -- * What the install shares
     everyUserMarks,
     oneUserInstall,
@@ -37,9 +41,10 @@ module Nix.Cli.Self.Windows
 where
 
 import Control.Exception (IOException, catch, displayException, mask_, onException, throwIO, try)
-import Control.Monad (unless, when)
+import Control.Monad (filterM, unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
+import Data.Bifunctor (bimap)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, toList, traverse_)
@@ -50,6 +55,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
 import Foreign.C.String (CString, CWString, peekCString, withCWString)
 import Foreign.C.Types (CULong (..))
@@ -86,10 +92,13 @@ import Nix.Cli.Self.Windows.Plan
     profilePathEntry,
     refusalText,
     sameFolderPath,
+    unpackedIsEnough,
     unreadChanges,
     userFolders,
   )
+import Nix.Daemon.Auth (AccountDatabase (..))
 import Nix.Daemon.BuildAccounts (Described (..))
+import Nix.Daemon.Pipe (systemAccounts)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall (Removal (..), describeUninstall, planUninstall, registeredCommand, sameDirectory, serviceInstalled, uninstallService)
 import Nix.Fetch.Cache (downloadCacheName)
@@ -97,20 +106,20 @@ import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory,
 import Nix.Logger (Logger, plainLogger)
 import Nix.Pc (Session (..), giveBackLeavingHandChanges)
 import Nix.Pc.AnyCase (AnyCase (..))
-import Nix.Pc.PathList (Variables)
+import Nix.Pc.PathList (Variables, entryText, recordedEntry, withVariables)
 import Nix.Pc.Registry (valueText, withText)
 import Nix.Pc.Run (Purpose (..))
-import Nix.Pc.State (State (..), heldItems)
+import Nix.Pc.State (State (..), heldItems, holdsSettings)
 import Nix.Pc.User (userSessionRefusal)
-import Nix.Pc.Win32 (Hive (..), keyThereIn, peekValueIn, readValueIn, removeKeyTreeIn, removeValueIn, tellSettingsChanged, writeValueIn)
-import Nix.Pc.Windows (PcPlaces (..), removeRecord, userPlaces, withPcSession)
+import Nix.Pc.Win32 (Hive (..), keyThereIn, peekValueIn, readValueIn, removeKeyTreeIn, removeValueIn, subKeysIn, tellSettingsChanged, writeValueIn)
+import Nix.Pc.Windows (PcPlaces (..), readRecordBelow, removeRecord, userPlaces, withPcSession)
 import Nix.Profile.Generation (Changes (..), ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
-import Nix.Store.Access (OwnStoreCheck (..), OwnStoreRefusal (..), checkOwnStore, mountedVolumeAt, storeNamesService)
+import Nix.Store.Access (OwnStoreCheck (..), OwnStoreRefusal (..), Sid, checkOwnStore, mountedVolumeAt, sidFromText, storeNamesService, tokenUserSid)
 import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..), attributeDirectory, kindOfAttributes)
 import Numeric (showHex)
 import qualified System.Directory as Dir
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FileLock (FileLock, SharedExclusive (..), tryLockFile, unlockFile)
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
@@ -157,6 +166,11 @@ data Places = Places
     placePc :: !(IO (Either Text PcPlaces)),
     -- | Why the settings are not changed from this process, if they are not.
     placePcRefusal :: !(IO (Maybe Text)),
+    -- | The other accounts whose settings are looked at, each with its profile
+    -- folder.
+    placeProfiles :: !(IO [(Sid, FilePath)]),
+    -- | The name of an account, where its SID has one.
+    placeAccountName :: !(Sid -> IO (Maybe Text)),
     -- | Tell the running programs that the Path changed.
     placeTellPath :: !(IO ())
   }
@@ -236,6 +250,8 @@ thisMachine audience rights say = runExceptT $ do
             placeService = Nothing,
             placePc = userPlaces,
             placePcRefusal = userSessionRefusal,
+            placeProfiles = pure [],
+            placeAccountName = accountOf,
             placeTellPath = tellSettingsChanged environmentKey
           }
   liftIO . machineAt say $ case audience of
@@ -245,8 +261,15 @@ thisMachine audience rights say = runExceptT $ do
         { placeHive = MachineHive,
           placeEnvironmentKey = machineEnvironmentKey,
           placeOtherInstall = oneUserInstall,
-          placeService = Just (if rights == RightsHeld then daemonService else unreadService)
+          placeService = Just (if rights == RightsHeld then daemonService else unreadService),
+          -- Other users' folders take administrator rights to read.
+          placeProfiles = if rights == RightsHeld then otherProfiles else pure []
         }
+
+-- | The profiles of the machine's other accounts, none where they cannot be
+-- told.
+otherProfiles :: IO [(Sid, FilePath)]
+otherProfiles = (tokenUserSid >>= listedProfiles MachineHive profileListKey) `catch` \(_ :: IOException) -> pure []
 
 -- | The folder of the install of an audience and the running program, as
 -- 'installAt' answers them on this machine, or why the folder cannot be told.
@@ -339,7 +362,7 @@ pcSettings places =
     onPlaces pc = withPcSession ToLook pc (const (pure ())) $ \session ->
       sessionState session >>= traverse (heldIn session)
     heldIn session state
-      | null (heldItems (stateHeld state)), isNothing (statePending state) = pure NoSettings
+      | not (holdsSettings state) = pure NoSettings
       | otherwise = placePcRefusal places >>= maybe (preview session) (refusedUnlessByHand session state)
     preview session = either SettingsRefused HoldsSettings <$> giveBackLeavingHandChanges session DryRun
     -- Where giving back would leave all that is held, there is nothing this
@@ -354,6 +377,42 @@ pcSettings places =
     remedy = case placeService places of
       Nothing -> "run this command again in a window that does not run as administrator"
       Just _ -> "run nova-nix pc remove in a window that does not, then run this again"
+
+-- ---------------------------------------------------------------------------
+-- The other accounts
+-- ---------------------------------------------------------------------------
+
+-- | The key, of the machine's registry, with a key for the profile of each
+-- account, named by its SID.
+profileListKey :: String
+profileListKey = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"
+
+-- | The profiles listed below a key, each as the SID of its account and its
+-- folder, but that of the account given.  One that cannot be read is left out,
+-- and so are all where the list cannot be.
+listedProfiles :: Hive -> String -> Sid -> IO [(Sid, FilePath)]
+listedProfiles hive key self = do
+  variables <- Map.fromList . map (bimap (AnyCase . T.pack) T.pack) <$> getEnvironment
+  names <- subKeysIn hive key `orElse` []
+  fmap catMaybes . for names $ \name -> case sidFromText (T.pack name) of
+    Just account | account /= self -> listed variables account name `orElse` Nothing
+    _ -> pure Nothing
+  where
+    listed variables account name = do
+      value <- peekValueIn hive (key <> "\\" <> name) "ProfileImagePath"
+      let folder = entryText . withVariables variables . recordedEntry <$> (value >>= valueText)
+      pure ((account,) . T.unpack <$> folder)
+    orElse action fallback = action `catch` \(_ :: IOException) -> pure fallback
+
+-- | The name of an account without its domain, where the SID has one.
+accountOf :: Sid -> IO (Maybe Text)
+accountOf sid = fmap (T.takeWhileEnd (/= '\\') . TE.decodeUtf8Lenient) <$> adAccountName systemAccounts sid
+
+-- | Whether the account of a profile folder keeps settings of @nova-nix pc@.
+-- A record that cannot be read counts as one that holds some, and an account
+-- whose record cannot be reached keeps none that can be told.
+keepsSettings :: FilePath -> IO Bool
+keepsSettings profile = maybe False (either (const True) holdsSettings) <$> readRecordBelow profile
 
 -- ---------------------------------------------------------------------------
 -- The machine
@@ -450,6 +509,10 @@ look places fate = do
   running <- Dir.canonicalizePath (placeProgram places)
   storeAsFound <- Dir.canonicalizePath (placeStoreDir places)
   installed <- Dir.doesFileExist (programIn root)
+  -- A name can wait on a domain controller, so only those that are said are
+  -- asked for.
+  keeping <- placeProfiles places >>= filterM (keepsSettings . snd)
+  others <- catMaybes <$> traverse (placeAccountName places . fst) keeping
   pure
     Found
       { foundRoot = root,
@@ -467,7 +530,8 @@ look places fate = do
         foundProgram =
           if insideFolder storeAsFound running
             then FromStore (if installed then Just (programIn root) else Nothing)
-            else FromElsewhere
+            else FromElsewhere,
+        foundOthers = others
       }
   where
     root = placeRoot places
@@ -606,7 +670,7 @@ giveSettingsBack say places = placePc places >>= either (pure . Left) onPlaces
     named record kept =
       traverse_ say $
         keptByHandLines kept
-          <> ["what was there before is kept in " <> T.pack record <> ", and nova-nix pc remove --force of a new install gives it back" | not (null kept)]
+          <> ["what was there before is kept in " <> T.pack record <> ", and nova-nix pc remove --force gives it back" <> unpackedIsEnough | not (null kept)]
 
 -- | Remove the record of @nova-nix pc@, unless something of the user's
 -- depends on it, and the folder it was in once that holds nothing.  Answers

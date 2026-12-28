@@ -69,6 +69,7 @@ module Nix.Store.Node
     nodeChildren,
     nodeSecurity,
     nodeBytes,
+    nodeBytesWithin,
     nodeContents,
     isLinkNode,
     nodeLinkTarget,
@@ -721,14 +722,20 @@ nodeSize path (Node handle) = alloca $ \sizeOut -> do
 -- another process that holds the node open at most
 -- 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
 nodeBytes :: FilePath -> Node -> IO ByteString
-nodeBytes path node@(Node handle) = do
-  size <- nodeSize path node
-  capacity <- maybe (ioError (tooLarge path)) pure (toIntegralSized size)
-  BSI.createUptoN capacity $ \buffer -> alloca $ \gotOut -> do
-    nodeCall path "nn_node_read_into" (c_nn_node_read_into handle (castPtr buffer) (fromIntegral capacity) gotOut)
-    fromIntegral <$> peek gotOut
+nodeBytes path node = nodeBytesWithin maxBound path node >>= maybe (ioError tooLarge) pure
   where
-    tooLarge file = userError (file <> " is too large to read into memory")
+    tooLarge = userError (path <> " is too large to read into memory")
+
+-- | 'nodeBytes' of a file of at most this many bytes, and 'Nothing', with
+-- nothing read, of a larger one.
+nodeBytesWithin :: Word64 -> FilePath -> Node -> IO (Maybe ByteString)
+nodeBytesWithin limit path node@(Node handle) = do
+  size <- nodeSize path node
+  case toIntegralSized size of
+    Just capacity | size <= limit -> fmap Just . BSI.createUptoN capacity $ \buffer -> alloca $ \gotOut -> do
+      nodeCall path "nn_node_read_into" (c_nn_node_read_into handle (castPtr buffer) (fromIntegral capacity) gotOut)
+      fromIntegral <$> peek gotOut
+    _ -> pure Nothing
 
 -- | The whole of the file a node was opened to read data from, as a walk that
 -- 'ReadsData' opens its last entry.
