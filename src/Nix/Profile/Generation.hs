@@ -148,7 +148,7 @@ import Nix.Store.Metadata (nodeModificationTime)
 import Nix.Store.Ops (StoreOps (..))
 import Nix.Store.Path (StoreDir (..), StorePath, parseStorePathPrefix, storePathToFilePath)
 import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
-import Nix.Store.Symlink (unlinkIfExists)
+import Nix.Store.Symlink (linkRightHint, unlinkIfExists)
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, tryIOError)
@@ -1044,10 +1044,7 @@ replaceLink link target
         Right () -> do
           renamed <- tryIOError (OsDir.renamePath staging link `onException` OsDir.removeFile staging)
           pure (first (\failure -> "renaming \"" <> hostPathText staging <> "\" to \"" <> hostPathText link <> "\": " <> T.pack (show failure)) renamed)
-    creatingLink path failure = "creating symlink \"" <> hostPathText path <> "\" -> \"" <> hostPathText target <> "\": " <> T.pack (show failure) <> windowsHint
-    windowsHint
-      | onWindows = " (on Windows this needs Developer Mode or elevation)"
-      | otherwise = ""
+    creatingLink path failure = "creating symlink \"" <> hostPathText path <> "\" -> \"" <> hostPathText target <> "\": " <> T.pack (show failure) <> linkRightHint failure
 
 -- | Whether this is Windows, where a link's flavour and its replacement
 -- differ.  A plain comparison rather than CPP, so both branches are
