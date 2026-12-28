@@ -1,1 +1,0 @@
-- **`nova-nix pc` fails where it cannot look at its own record.** It took such a record for none, so `pc remove` and `pc history` said that nothing was set, for one where a file is in the place of the folder.

@@ -1,1 +1,0 @@
-- **`nova-nix.exe` and `nova-nix-sandbox.exe` carry their name, version and company.** Windows shows them in the files' Properties and in Task Manager, which named the files alone.

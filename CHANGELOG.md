@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.26.0.0 - 2026-12-28
+
+On Windows nova-nix installs, upgrades and removes itself, with `nova-nix self install`, `self upgrade` and `self uninstall`, for one user or for every user of the machine.
+
+`nova-nix upgrade` is now `nova-nix self upgrade`. The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- `FromService` of `Nix.Store.Access` takes an `EndedBuilds`, and `NodePlace` gains `LeftByBuild` and `LeftSharedFile`. The module exports `inBuildsDirectory`, `checkOwnStore`, which answers an `OwnStoreCheck`, `ownStoreRootProtected`, `protectOwnStoreRoot`, `storeNamesService` and `tokenUserSid`.
+- `Nix.Daemon.BuildAccounts` exports `handBackDirection` in place of `handBackDropped`.
+- `Nix.Pc` exports `giveBackLeavingHandChanges`, `Nix.Pc.State` `holdsSettings`, `Nix.Pc.User` `userSessionRefusal`, and `Nix.Pc.Windows` `withPcSession`, `removeRecord`, `readRecordBelow` and `recordFileLimit`.
+- `Nix.Pc.Win32` exports `isLimitedHalf`, `keyThereIn`, `makeKeyIn`, `peekValueIn`, `removeKeyTree`, `removeKeyTreeIn`, `removeValueIn` and `subKeysIn`.
+- `Nix.Fetch.CacheHome` exports `fetchCacheDirectory`, `Nix.Process` `runOnConsole`, and `Nix.Store.Symlink` `linkRightHint`.
+
+### CLI
+
+- **`nova-nix upgrade` is now `nova-nix self upgrade`.** The commands that act on nova-nix itself go under `self`, as rustup's do, so that they do not read as commands on packages. `upgrade` is gone, with no alias. 0.23.0.0 to 0.25.0.0 have `nova-nix upgrade` in its place: run that to come to this release. From an older one, run the installer. From this one, go back with `nova-nix self upgrade VERSION`, whatever the old release says to run. On Windows, where 0.25.0.0 and older cannot install themselves, it says which command goes back to them.
+
+### Windows
+
+- **`nova-nix self install` installs the release it is part of.** An archive unpacked by hand installs itself: the store's folder `C:\nix`, the release in `%LOCALAPPDATA%\Programs\nova-nix` whole or not at all, an entry in Installed apps and the user's `Path`. It says what it will do and asks first, where Enter is yes, `--yes` skips the question and `--dry-run` changes nothing. `--store-only` sets up the store alone. It is refused, changing nothing, where `C:\nix` is not this user's alone, where nova-nix is installed for every user, where the install's folder holds something else and where the program has no whole release to install.
+- **`nova-nix self install --daemon` installs it for every user of the machine.** That is the release in Program Files, Windows' long path setting, the service and its build accounts, the entry in Installed apps and the machine's `Path`. Over an install whose service runs, the release goes in whole or not at all, and where the new one cannot serve, the old one is brought back. It is refused, changing nothing, where the account has an install for one user and where the service is another install's.
+- **`nova-nix self uninstall` removes an install, and `--daemon` the one for every user.** It says what it would remove and asks first, where Enter is no. The store stays, and is handed back to you where the service kept it, unless `--remove-store` is given, which also removes your profiles, fetches and downloads. Settings that `nova-nix pc` holds are given back first, as `pc remove` does; what you changed by hand stays yours and is named before you are asked. Uninstall in Settings runs it for an install that `self install` made. With `--daemon` it names the other accounts that keep settings `nova-nix pc` changed. Each gives them back with `nova-nix pc remove`, for which the `nova-nix.exe` of an unpacked release is enough.
+- **What changes the machine for every user asks for an administrator's rights itself.** `self install --daemon`, `self uninstall --daemon` and `self upgrade` say what they would do, then Windows shows its prompt, and the work is done in the same window, so no terminal has to be started as an administrator. `--dry-run` takes no rights. Removing the install takes an account that is an administrator, since the store goes to that account. An install or uninstall that fails in a window of its own waits for Enter, unless `--yes` was given.
+- **`nova-nix self upgrade` has the new release install itself.** It unpacks the release beside the install and runs its `self install --yes`, so the code that puts a release in place is that release's own. An upgrade now also adds a missing `Path` entry or entry in Installed apps, is refused where `self install` is, and starts a service that an earlier run left stopped part way. A disabled or manual service keeps its start type. An install folder that is a link is refused. A release up to 0.25.0.0 has no `self install`, so it is refused, with the command that installs it.
+- **`nova-nix daemon uninstall` gives you what builds left in the store.** What a build account owns, and what is in the build directories, becomes yours, since a build that was cut off or kept leaves entries for accounts that end with it or with the uninstall, so your store could be refused afterwards and you might be unable to open its files.
+- **`nova-nix pc` fails where it cannot look at its own record.** It took such a record for none, so `pc remove` and `pc history` said that nothing was set, for one where a file is in the place of the folder.
+- **A link that cannot be made names Developer Mode only where that is the cause.** A build in a folder the user may not write to, such as `C:\Windows\System32`, said that its `result` link needs Developer Mode or elevation, with Developer Mode on. That is now said only where Windows refuses the right to make links, for the link of a build and for those of a profile.
+- **`nova-nix.exe` and `nova-nix-sandbox.exe` carry their name, version and company.** Windows shows them in the files' Properties and in Task Manager, which named the files alone.
+
+### Fetching
+
+- **`fetchTarball` refuses an archive that continues a file of an earlier volume, as upstream does.** GNU tar's `--multi-volume` starts such an archive with the rest of a file, under a type of its own whose mode holds no file type. nova-nix unpacked the rest as if it were the whole file. It is now refused with upstream's "has unsupported file type 0", and an entry of that type whose mode does hold a file type is read as that type.
+
 ## 0.25.0.0 - 2026-12-27
 
 `nova-nix trust` reads a source archive the way `fetchTarball` unpacks it, and says what it did not read.
