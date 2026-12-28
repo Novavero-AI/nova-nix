@@ -1,2 +1,0 @@
-- **`nova-nix self uninstall --daemon` names the other accounts that keep settings `nova-nix pc` changed.** It gives back only the settings of the account that runs it. The others keep theirs until each runs `nova-nix pc remove`, for which the `nova-nix.exe` of an unpacked release is enough.
-- **Library API:** `Nix.Pc.State` exports `holdsSettings`, `Nix.Pc.Windows` exports `readRecordBelow` and `recordFileLimit`, and `Nix.Pc.Win32` exports `subKeysIn`.

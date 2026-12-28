@@ -1,2 +1,0 @@
-- **A link that cannot be made names Developer Mode only where that is the cause.** A build in a folder the user may not write to, such as `C:\Windows\System32`, said that its `result` link needs Developer Mode or elevation, with Developer Mode on. That is now said only where Windows refuses the right to make links, for the link of a build and for those of a profile.
-- **Library API:** `Nix.Store.Symlink` exports `linkRightHint`.

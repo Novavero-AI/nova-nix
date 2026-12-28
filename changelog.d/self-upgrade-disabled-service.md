@@ -1,1 +1,0 @@
-- **`nova-nix self upgrade` leaves the start type of the service as it was.** Setting the service up with the new release made it start automatically, so a disabled or manual one did not stay so. In a whole install it now gets its start type back.
