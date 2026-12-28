@@ -37,6 +37,7 @@ module Nix.Cli.Self.Windows.Plan
     questionLines,
     finishedLines,
     keptByHandLines,
+    unpackedIsEnough,
 
     -- * The user's Path
     profilePathEntry,
@@ -171,7 +172,11 @@ data Found = Found
     -- | The folder that the entry in Installed apps names, if there is one.
     foundListed :: !(Maybe FilePath),
     foundSettings :: !SettingsFound,
-    foundProgram :: !ProgramAt
+    foundProgram :: !ProgramAt,
+    -- | The names of the other accounts that keep settings of @nova-nix pc@,
+    -- where the look is at an install for every user with the rights to read
+    -- their folders.
+    foundOthers :: ![Text]
   }
   deriving (Eq, Show)
 
@@ -218,7 +223,9 @@ data Plan = Plan
     -- | A line for each change that taking the service down makes.
     plannedChanges :: ![Text],
     -- | Whether there was an install, as against a store or files alone.
-    plannedInstall :: !Bool
+    plannedInstall :: !Bool,
+    -- | What the other accounts keep once the install is gone.
+    plannedOthers :: ![Text]
   }
   deriving (Eq, Show)
 
@@ -240,10 +247,10 @@ planChanges plan = \case
   TakeDownService -> plannedChanges plan
   _ -> []
 
--- | What to read before the answer: what will stay, what is judged later, and
--- the notes.
+-- | What the question and a dry run say after the steps: what will stay, what
+-- is judged later, the notes, and what the other accounts keep.
 planPreviewNotes :: Plan -> [Text]
-planPreviewNotes plan = plannedBefore plan <> planNotes plan
+planPreviewNotes plan = plannedBefore plan <> planNotes plan <> plannedOthers plan
 
 -- | A reason an uninstall changes nothing.
 data Refusal
@@ -270,7 +277,7 @@ data Refusal
 
 -- | The plan of an uninstall, or every reason there is to refuse it.
 uninstallPlan :: Audience -> StoreFate -> Found -> Either (NonEmpty Refusal) Plan
-uninstallPlan audience fate found = maybe (Right (Plan steps notes before serviceChanges hasOwnInstall)) Left (nonEmpty refusals)
+uninstallPlan audience fate found = maybe (Right (Plan steps notes before serviceChanges hasOwnInstall others)) Left (nonEmpty refusals)
   where
     root = foundRoot found
     listedHere = maybe False (sameFolderPath root) (foundListed found)
@@ -280,6 +287,9 @@ uninstallPlan audience fate found = maybe (Right (Plan steps notes before servic
     Described serviceChanges serviceNotes = fromRight (Described [] []) (foundService found)
     hasOwnInstall = foundOwn found `elem` [HoldsInstall, EmptyFolder] || listedHere || any (samePathEntry (binPathEntry root)) pathEntries || not (null serviceChanges)
     removesStore = fate == RemoveStore
+    others
+      | audience == EveryUser, hasOwnInstall = keptByOthersLines (sortOn AnyCase (foundOthers found))
+      | otherwise = []
     -- What stays by hand of the settings that are held, where some are.
     settingsKept = case foundSettings found of
       HoldsSettings named -> Just named
@@ -409,7 +419,7 @@ questionLines plan = heading : map (("  " <>) . describeStep) (planSteps plan) <
 -- | What a run that did every step says.  Only where there was an install is
 -- it said to be uninstalled.
 finishedLines :: Plan -> [Text]
-finishedLines plan = done <> planNotes plan
+finishedLines plan = done <> planNotes plan <> plannedOthers plan
   where
     done
       | plannedInstall plan = ["nova-nix is uninstalled."]
@@ -420,6 +430,19 @@ keptByHandLines :: [Text] -> [Text]
 keptByHandLines named
   | null named = []
   | otherwise = "these stay as you changed them:" : named
+
+-- | What follows a command that is to be run once nova-nix is gone.
+unpackedIsEnough :: Text
+unpackedIsEnough = ", for which the nova-nix.exe of an unpacked release is enough"
+
+-- | What is said of the accounts that keep settings of @nova-nix pc@.
+keptByOthersLines :: [Text] -> [Text]
+keptByOthersLines = \case
+  [] -> []
+  [name] -> [said "This account keeps" name "that account"]
+  names -> [said "These accounts keep" (T.intercalate ", " names) "each of them"]
+  where
+    said subject names whom = subject <> " the settings that nova-nix pc changed: " <> names <> ". To put them back, run nova-nix pc remove as " <> whom <> unpackedIsEnough <> "."
 
 -- ---------------------------------------------------------------------------
 -- The user's Path

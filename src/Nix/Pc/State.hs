@@ -11,6 +11,7 @@ module Nix.Pc.State
     State (..),
     GenerationMade (..),
     emptyState,
+    holdsSettings,
 
     -- * What nova-nix holds
     Held (..),
@@ -42,6 +43,7 @@ where
 
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -85,6 +87,11 @@ data GenerationMade = GenerationMade
 -- | The record of a PC that nova-nix has set nothing on.
 emptyState :: State
 emptyState = State 0 Nothing [] nothingHeld Set.empty Nothing
+
+-- | Whether a record holds a setting, or a change under way, which may have
+-- set one.
+holdsSettings :: State -> Bool
+holdsSettings state = not (null (heldItems (stateHeld state))) || isJust (statePending state)
 
 -- ---------------------------------------------------------------------------
 -- What nova-nix holds

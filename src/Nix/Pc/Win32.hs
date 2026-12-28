@@ -29,6 +29,7 @@ module Nix.Pc.Win32
     writeValueIn,
     removeValueIn,
     removeKeyTreeIn,
+    subKeysIn,
 
     -- * The user's session
     tellSettingsChanged,
@@ -43,17 +44,17 @@ import Control.Monad (join, void, when)
 import Data.Bits ((.|.))
 import qualified Data.ByteString as BS
 import Data.Foldable (traverse_)
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word32, Word8)
-import Foreign.C.String (CWString, withCWString)
+import Foreign.C.String (CWString, peekCWString, withCWString)
 import Foreign.C.Types (CInt (..), CIntPtr (..), CUInt (..), CUIntPtr (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
-import Foreign.Marshal.Array (withArray)
+import Foreign.Marshal.Array (allocaArray, withArray)
 import Foreign.Ptr (Ptr, castPtr, intPtrToPtr, nullPtr, ptrToIntPtr)
 import Foreign.Storable (peek, poke, sizeOf)
 import Nix.Pc.Registry (RegistryValue (..))
 import Nix.Store.Access (errorFileNotFound)
-import System.Win32.Registry (REGSAM, kEY_QUERY_VALUE, kEY_SET_VALUE)
+import System.Win32.Registry (REGSAM, kEY_QUERY_VALUE, kEY_READ, kEY_SET_VALUE)
 import System.Win32.Types (ErrCode, HANDLE, failIf_, failUnlessSuccess, failWith)
 
 -- ---------------------------------------------------------------------------
@@ -116,6 +117,24 @@ removeKeyTreeIn hive path = do
   there <- keyThereIn hive path
   when there $
     withCWString path (failUnlessSuccess "RegDeleteTreeW" . c_RegDeleteTreeW (hiveHandle hive))
+
+-- | The names of the keys in a key, none where there is no key.
+subKeysIn :: Hive -> String -> IO [String]
+subKeysIn hive path = fmap (fromMaybe []) . withKeyIn hive kEY_READ path $ \key ->
+  allocaArray keyNameRoom $ \name -> alloca $ \lengthOut ->
+    let from index = do
+          poke lengthOut (fromIntegral keyNameRoom)
+          code <- c_RegEnumKeyExW key index name lengthOut nullPtr nullPtr nullPtr nullPtr
+          if code == errorNoMoreItems
+            then pure []
+            else do
+              when (code /= 0) (failWith "RegEnumKeyExW" code)
+              found <- peekCWString name
+              (found :) <$> from (index + 1)
+     in from 0
+  where
+    -- A key's name has at most 255 characters (winreg.h), and its end.
+    keyNameRoom = 256
 
 -- | Make a key in one that is there.
 makeKey :: String -> IO ()
@@ -207,6 +226,10 @@ removeValueIn hive path name = inKey hive path $ \key -> withCWString name (fail
 inKey :: Hive -> String -> (HANDLE -> IO ()) -> IO ()
 inKey hive path action = withKeyIn hive kEY_SET_VALUE path action >>= maybe (failWith "RegOpenKeyExW" errorFileNotFound) pure
 
+-- | @ERROR_NO_MORE_ITEMS@ (winerror.h).
+errorNoMoreItems :: ErrCode
+errorNoMoreItems = 259
+
 -- | @ERROR_MORE_DATA@ (winerror.h).
 errorMoreData :: ErrCode
 errorMoreData = 234
@@ -286,6 +309,9 @@ foreign import ccall unsafe "windows.h RegDeleteTreeW"
 
 foreign import ccall unsafe "windows.h RegQueryInfoKeyW"
   c_RegQueryInfoKeyW :: HANDLE -> CWString -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> Ptr () -> IO ErrCode
+
+foreign import ccall unsafe "windows.h RegEnumKeyExW"
+  c_RegEnumKeyExW :: HANDLE -> Word32 -> CWString -> Ptr Word32 -> Ptr Word32 -> CWString -> Ptr Word32 -> Ptr () -> IO ErrCode
 
 foreign import ccall unsafe "windows.h RegQueryValueExW"
   c_RegQueryValueExW :: HANDLE -> CWString -> Ptr Word32 -> Ptr Word32 -> Ptr Word8 -> Ptr Word32 -> IO ErrCode

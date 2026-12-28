@@ -44,6 +44,7 @@ import Nix.Cli.Self.Windows.InstallPlan
     Found (..),
     InstallFolder (..),
     Keeper (..),
+    Links (..),
     Listing (..),
     ProgramFound (..),
     RootFound (..),
@@ -53,16 +54,15 @@ import Nix.Cli.Self.Windows.InstallPlan
     Step (..),
     absentRootText,
     appEntry,
-    daemonSymlinkWarning,
-    longPathWarning,
+    hostWarningTexts,
+    isOn,
     ownStoreText,
-    symlinkWarning,
   )
 import Nix.Cli.Self.Windows.Plan (Audience (..), Place (..), binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.ServiceInstall (registeredCommand)
 import Nix.Pc.PathList (Variables)
-import Nix.Pc.Registry (RegistryValue, dwordValue, expandingValue, valueText)
+import Nix.Pc.Registry (dwordValue, expandingValue, valueText)
 import Nix.Pc.Win32 (Hive (..), makeKeyIn, peekValueIn, readValueIn, removeKeyTreeIn, tellSettingsChanged, writeValueIn)
 import Nix.Store.Access (DirAccess (..), OwnStoreCheck (..), checkOwnStore, createDirectoryWith, mountedVolumeAt, ownStoreRootProtected, protectOwnStoreRoot)
 import Nix.Store.Symlink (LinkKind (..), createSymlinkAs, unlinkIfExists)
@@ -160,29 +160,17 @@ longPathKey, longPathName :: String
 longPathKey = "SYSTEM\\CurrentControlSet\\Control\\FileSystem"
 longPathName = "LongPathsEnabled"
 
--- | Whether the value of a setting of Windows' turns it on.
-isOn :: Maybe RegistryValue -> Bool
-isOn = (== Just (dwordValue 1))
-
 -- | What the machine lacks that building may need, to say after an install.
 -- A machine that cannot be asked is a warning too, since the install is done.
 hostWarnings :: Scope -> IO [Text]
 hostWarnings scope =
-  asked `catch` \(failure :: IOException) ->
-    pure ["Whether this machine allows symbolic links and long paths cannot be told: " <> T.pack (displayException failure)]
+  (hostWarningTexts <$> links <*> peekValueIn MachineHive longPathKey longPathName)
+    `catch` \(failure :: IOException) ->
+      pure ["Whether this machine allows symbolic links and long paths cannot be told: " <> T.pack (displayException failure)]
   where
-    asked = case scope of
-      -- Its builds run as other accounts than this one, so no link made here
-      -- would tell of them.
-      WholeInstall EveryUser -> do
-        developer <- peekValueIn MachineHive "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock" "AllowDevelopmentWithoutDevLicense"
-        ([daemonSymlinkWarning | not (isOn developer)] <>) <$> longPaths
-      _ -> do
-        links <- linksAllowed
-        ([symlinkWarning | not links] <>) <$> longPaths
-    longPaths = do
-      long <- peekValueIn MachineHive longPathKey longPathName
-      pure [longPathWarning | not (isOn long)]
+    links = case scope of
+      WholeInstall EveryUser -> DeveloperMode <$> peekValueIn MachineHive "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock" "AllowDevelopmentWithoutDevLicense"
+      _ -> LinkMade <$> linksAllowed
 
 -- | Whether a symbolic link can be made, by making one in the temporary
 -- folder.
