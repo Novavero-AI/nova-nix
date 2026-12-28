@@ -6317,10 +6317,10 @@ jobs:
         shell: pwsh
         run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -To 0.20.0.0 -EveryUser
 
-      - name: nova-nix self uninstall removes an install of the installer's
-        timeout-minutes: 10
+      - name: nova-nix self uninstall and self install, over installs of the installer's and over nothing
+        timeout-minutes: 15
         shell: pwsh
-        run: .github/windows-exe/check-uninstall.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1
+        run: .github/windows-exe/check-self.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1
 
       # After the steps above, which leave no C:\nix.
       - name: nova-nix self install --store-only sets up C:\nix and a volume mounted there

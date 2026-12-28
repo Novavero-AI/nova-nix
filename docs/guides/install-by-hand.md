@@ -2,7 +2,7 @@
 
 The installers on the [Get started](../get-started/windows.md) pages
 are the usual way to install nova-nix. This page installs a release archive
-yourself, with no installer.
+yourself, without the installer's script.
 
 ## What you need
 
@@ -11,13 +11,15 @@ Arm. The macOS executable needs macOS 26 or newer on Apple silicon. The Linux
 executable needs glibc 2.38 or newer, and the GMP and zlib libraries
 (`libgmp.so.10` and `libz.so.1`).
 
-The installers also set up the store, and an archive does not.
+On Windows the program installs itself and sets up the store. Turn on
+Developer Mode or work in an elevated shell, since nova-nix makes symbolic
+links; [the Windows section of the store](../reference/store.md#windows) says
+more.
+
+On Linux and macOS an archive does not set up the store.
 [The store](../reference/store.md) says how on each system: on Linux `/nix`
 has to be yours, and on macOS the read-only root volume needs `/nix` created
-through `/etc/synthetic.conf`, or a store in your home directory. On Windows,
-turn on Developer Mode or work in an elevated shell, since nova-nix makes
-symbolic links; [its Windows section](../reference/store.md#windows) says
-more.
+through `/etc/synthetic.conf`, or a store in your home directory.
 
 ## The archives
 
@@ -42,21 +44,26 @@ same release, lists each archive's checksum.
 
 ## Windows
 
-In PowerShell:
+In PowerShell, download the archive and check it:
 
 ```powershell
 curl.exe -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-windows-x64.zip
 curl.exe -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/SHA256SUMS
 (Get-FileHash nova-nix-windows-x64.zip).Hash
 Select-String nova-nix-windows-x64.zip SHA256SUMS
-Expand-Archive nova-nix-windows-x64.zip -DestinationPath "$env:LOCALAPPDATA\Programs" -Force
-$env:Path += ";$env:LOCALAPPDATA\Programs\nova-nix-windows-x64\bin"
 ```
 
-The two hashes printed should match, apart from case. The last line puts
-`nova-nix` on `Path` in this shell; for new shells, add
-`%LOCALAPPDATA%\Programs\nova-nix-windows-x64\bin` to your user `Path` in
-Settings (search for "environment variables").
+The two hashes printed should match, apart from case. Then unpack it and have
+the program install itself:
+
+```powershell
+Expand-Archive nova-nix-windows-x64.zip -DestinationPath .
+.\nova-nix-windows-x64\bin\nova-nix.exe self install
+```
+
+It says what it would do and asks first; with `--help` it says more. Open a new
+terminal afterwards. The unpacked folder and the two downloads can then be
+deleted.
 
 ```console
 > nova-nix eval --expr '1 + 2'

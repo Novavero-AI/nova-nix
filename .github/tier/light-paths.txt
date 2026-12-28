@@ -25,14 +25,15 @@
 # opens with ! excludes the paths it matches from the light ones, whatever
 # line it is on; the evaluator's exclusions follow its globs.
 
-# Documentation, which none of the jobs a light pull request skips reads:
-# the changelog fragments, the license and its notice, the Markdown at the
-# repository's root, and the architecture pages and the CLI reference.  The
-# Build jobs' test suite checks docs/cli.json.  Markdown elsewhere is not
-# listed: the list holds what the skipped jobs are known not to read, and
-# Markdown in another directory has not been checked against them, so it
-# runs them.  A path one of the skipped jobs comes to read comes off the
-# list.
+# Documentation, whose text none of the jobs a light pull request skips
+# depends on: the changelog fragments, the license and its notice, the
+# Markdown at the repository's root, and the architecture pages and the CLI
+# reference.  E2E (Windows) puts the license, the notice and the README in the
+# release it installs, whatever they say.  The Build jobs' test suite checks
+# docs/cli.json.  Markdown elsewhere is not listed: the list holds what the
+# skipped jobs are known not to depend on, and Markdown in another directory
+# has not been checked against them, so it runs them.  A path one of the
+# skipped jobs comes to depend on comes off the list.
 changelog.d/**
 LICENSE
 NOTICE

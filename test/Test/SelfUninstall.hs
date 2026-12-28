@@ -64,7 +64,7 @@ import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, throwTo, tryPutMVar)
-import Control.Exception (AsyncException (..), IOException, bracket, bracket_, try)
+import Control.Exception (AsyncException (..), IOException, bracket, bracket_, finally, try)
 import Control.Monad (unless, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
@@ -72,7 +72,7 @@ import Data.Foldable (traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
 import Nix.Cli.Self.Run (Machine (..), holdUnchanged)
-import Nix.Cli.Self.Windows (Places (..), installAt, machineAt)
+import Nix.Cli.Self.Windows (Places (..), installAt, machineAt, userPathVariables)
 import Nix.Pc (Session (..), giveBack, switchTo)
 import Nix.Pc.Compare (HandChanges (..))
 import Nix.Pc.Packages (Supply (..))
@@ -88,7 +88,7 @@ import System.Environment (getEnv, getExecutablePath)
 import System.FileLock (SharedExclusive (..), tryLockFile, unlockFile)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import qualified System.Process as Proc
-import System.Win32.File (closeHandle, createFile, fILE_FLAG_BACKUP_SEMANTICS, fILE_SHARE_NONE, gENERIC_READ, oPEN_EXISTING)
+import System.Win32.File (closeHandle, createFile, fILE_FLAG_BACKUP_SEMANTICS, fILE_SHARE_NONE, fILE_SHARE_READ, gENERIC_READ, oPEN_EXISTING)
 import System.Win32.Types (HANDLE)
 import Test.Harness (forceRemoveIfExists)
 #endif
@@ -611,7 +611,30 @@ testSelfUninstallIO :: IO [Bool]
 testSelfUninstallIO = do
   putStrLn "self uninstall on Windows:"
   sequence
-    [ runTestM "an install goes, and the store, the user's files and the other Path entries stay" . onFolder "keep" $ \base -> do
+    [ runTestM "an entry of the Path spelled with %LOCALAPPDATA% goes too" . onFolder "spelled" $ \base -> do
+        install base
+        named <- Map.member (AnyCase "LOCALAPPDATA") <$> userPathVariables
+        writeValue testKey "Path" (expandingValue "C:\\mine;%LOCALAPPDATA%\\install\\bin")
+        let places = placesIn base elsewhere
+        ran <- uninstallAt KeepStore places {placeVariables = Map.insert (AnyCase "LOCALAPPDATA") (T.pack base) (placeVariables places)}
+        path <- readValue testKey "Path"
+        pure $
+          assertEqual "read for this user" True named
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "Path" (Just (expandingValue "C:\\mine")) path,
+      runTestM "a file held in a first install that was cut short leaves a folder the next run removes" . onFolder "half" $ \base -> do
+        let folder = base </> "install"
+        mapM_ (Dir.createDirectoryIfMissing True . (folder </>)) ["bin", "next\\release", "share"]
+        mapM_ (file . (folder </>)) ["upgrade.lock", "next\\release\\half", "share\\half"]
+        held <- createFile (folder </> "share\\half") gENERIC_READ fILE_SHARE_READ Nothing oPEN_EXISTING 0 Nothing
+        stopped <- uninstallAt KeepStore (placesIn base elsewhere) `finally` closeHandle held
+        again <- uninstallAt KeepStore (placesIn base elsewhere)
+        left <- Dir.doesPathExist folder
+        pure $
+          assertEqual "stopped" True (either (const False) ((/= Finished) . snd) stopped)
+            `andThen` assertEqual "then removed" (Right Finished) (snd <$> again)
+            `andThen` assertEqual "left" False left,
+      runTestM "an install goes, and the store, the user's files and the other Path entries stay" . onFolder "keep" $ \base -> do
         install base
         ran <- uninstallAt KeepStore (placesIn base elsewhere)
         gone <- mapM (Dir.doesPathExist . (base </>)) ["install"]

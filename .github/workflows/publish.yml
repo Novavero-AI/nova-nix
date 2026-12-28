@@ -125,7 +125,7 @@ jobs:
           arch=$(echo "${{ runner.arch }}" | tr '[:upper:]' '[:lower:]')
           stem="nova-nix-${{ matrix.name }}-${arch}"
           cp -R staged "$stem"
-          cp LICENSE NOTICE README.md "$stem/"
+          while read -r document; do cp "$document" "$stem/"; done < .github/executables/documents.txt
           .github/executables/third-party-notices.sh dist-newstyle/cache/plan.json "$stem/THIRD-PARTY-NOTICES.txt"
           echo "stem=$stem" >> "$GITHUB_ENV"
 

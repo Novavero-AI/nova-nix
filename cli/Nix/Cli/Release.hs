@@ -13,6 +13,14 @@ module Nix.Cli.Release
     archiveFor,
     listedHash,
 
+    -- * What a release holds
+    bundledDataSubdir,
+    dataDirMarker,
+    binFolder,
+    programEntry,
+    releaseContents,
+    releaseRequired,
+
     -- * Finding and downloading a release
     Offer (..),
     newestRelease,
@@ -39,6 +47,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Version (Version, makeVersion, showVersion)
 import Data.Void (Void)
+import Nix.Builder.Settings (helperBeside)
 import Nix.Concurrent (overlapped)
 import Nix.Daemon.Protocol (novaNixVersionPrefix)
 import Nix.Fetch.Download (DownloadSource (RemoteUrl), withUrlBodyConditional)
@@ -46,7 +55,9 @@ import Nix.Hash (hexToBytes, sha256Digest)
 import Nix.Http (Delivery (..), ETag, Provenance (..), TransferPolicy)
 import Nix.Logger (Logger)
 import Nix.Process (withCreateProcess)
+import System.Directory (exeExtension)
 import System.Exit (ExitCode (..))
+import System.FilePath ((<.>), (</>))
 import System.IO (hClose)
 import System.Process (CreateProcess (std_err, std_in, std_out), StdStream (CreatePipe), proc, waitForProcess)
 import Text.Read (readMaybe)
@@ -97,6 +108,44 @@ listedHash :: Text -> Text -> Maybe ByteString
 listedHash name list = case [digest | [digest, file] <- map T.words (T.lines list), fromMaybe file (T.stripPrefix "*" file) == name] of
   [digest] -> hexToBytes digest
   _ -> Nothing
+
+-- ---------------------------------------------------------------------------
+-- What a release holds
+-- ---------------------------------------------------------------------------
+
+-- | Where a release keeps the bundled expressions, relative to the directory
+-- holding @bin@.
+bundledDataSubdir :: FilePath
+bundledDataSubdir = "share" </> "nova-nix"
+
+-- | The one file a data dir must contain, used to tell a real one from a
+-- directory that merely exists.
+dataDirMarker :: FilePath
+dataDirMarker = "nix" </> "fetchurl.nix"
+
+-- | The folder of an install's or a release's programs, and in it the program.
+binFolder, programEntry :: FilePath
+binFolder = "bin"
+programEntry = binFolder </> "nova-nix" <.> exeExtension
+
+-- | What a release for Windows has in its folder, each by its path there: the
+-- program, the helper that a service runs builds through, the data files and
+-- the documents.  Nothing else in a folder is part of a release.
+releaseContents :: [FilePath]
+releaseContents =
+  [ programEntry,
+    helperBeside binFolder,
+    bundledDataSubdir,
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "THIRD-PARTY-NOTICES.txt"
+  ]
+
+-- | What a release has to have to be whole: every entry of 'releaseContents',
+-- and the file that marks its data folder.
+releaseRequired :: [FilePath]
+releaseRequired = releaseContents <> [bundledDataSubdir </> dataDirMarker]
 
 -- ---------------------------------------------------------------------------
 -- Finding and downloading a release

@@ -10,9 +10,20 @@ module Nix.Cli.Self.Windows
     thisMachine,
     finishSelfDelete,
 
-    -- * What the install looks at too
+    -- * What the install shares
     everyUserMarks,
     storeDirectory,
+    uninstallKey,
+    environmentKey,
+    userPathVariables,
+    findInstall,
+    placeAt,
+    kindAt,
+    programIn,
+    holdInstall,
+    heldByAnother,
+    listedFolder,
+    samePlace,
 
     -- * A machine at places of its own
     installAt,
@@ -42,7 +53,7 @@ import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (UnsatisfiedConstraints))
-import Nix.Cli.Exchange (binFolder, lockName, patiently, programEntry, uninstallerName)
+import Nix.Cli.Exchange (InstallState (..), binFolder, installState, lockName, nextName, patiently, programEntry, uninstallerName)
 import Nix.Cli.Self.Plan (EveryUser, everyUserOf)
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.Windows.Plan
@@ -164,30 +175,45 @@ samePlace left right = sameFolderPath <$> Dir.canonicalizePath left <*> Dir.cano
 -- | This machine, given where to say what a step passes over or leaves.
 thisMachine :: (Text -> IO ()) -> IO (Either Text UninstallMachine)
 thisMachine say = do
-  found <- localAppDataFolder
+  found <- findInstall
   case found of
     Left why -> pure (Left why)
-    Right localAppData -> do
-      program <- getExecutablePath >>= Dir.canonicalizePath
-      listed <- listedFolder uninstallKey
-      profile <- lookupEnv "USERPROFILE"
-      (root, running) <- installAt localAppData listed program
+    Right (root, running) -> do
+      variables <- userPathVariables
       fmap Right . machineAt say $
         Places
           { placeRoot = root,
             placeStoreDir = storeDirectory,
             placeUninstallKey = uninstallKey,
-            placeEnvironmentKey = "Environment",
-            placeVariables = Map.fromList [(AnyCase "USERPROFILE", T.pack folder) | Just folder <- [profile]],
+            placeEnvironmentKey = environmentKey,
+            placeVariables = variables,
             placeFolders = readUserFolders,
             placeProgram = running,
             placeEveryUser = everyUserMarks,
             placePc = userPlaces,
             placePcRefusal = userSessionRefusal,
-            placeTellPath = tellSettingsChanged "Environment"
+            placeTellPath = tellSettingsChanged environmentKey
           }
+
+-- | The folder of the install for one user and the running program, as
+-- 'installAt' answers them on this machine, or why the folder cannot be told.
+findInstall :: IO (Either Text (FilePath, FilePath))
+findInstall =
+  localAppDataFolder >>= \case
+    Left why -> pure (Left why)
+    Right localAppData -> do
+      program <- getExecutablePath >>= Dir.canonicalizePath
+      listed <- listedFolder uninstallKey
+      Right <$> installAt localAppData listed program
   where
     localAppDataFolder = Profile.localAppDataFolder >>= either (pure . Left) (fmap Right . OP.decodeFS)
+
+-- | The variables that an entry of the user's Path may name a folder of an
+-- install by.
+userPathVariables :: IO Variables
+userPathVariables = do
+  values <- for ["USERPROFILE", "LOCALAPPDATA"] $ \name -> fmap (name,) <$> lookupEnv name
+  pure (Map.fromList [(AnyCase (T.pack name), T.pack value) | Just (name, value) <- values])
 
 -- | Whether this machine has a mark of an install for every user.
 everyUserMarks :: IO EveryUser
@@ -227,6 +253,10 @@ quiet = plainLogger (\_ _ -> pure ()) (\_ -> pure ())
 storeDirectory :: FilePath
 storeDirectory = "C:\\nix\\store"
 
+-- | The key, of the user's registry, that holds the user's variables.
+environmentKey :: String
+environmentKey = "Environment"
+
 -- | The key of the entry in Installed apps, in the user's registry and the
 -- machine's alike.
 uninstallKey :: String
@@ -262,7 +292,7 @@ machineAt say places = do
   pure
     Machine
       { machineLook = look places,
-        machineHold = hold places (writeIORef held . Just),
+        machineHold = holdInstall (placeRoot places) (writeIORef held . Just),
         machinePerform = \step ->
           try (perform say places letGo step) >>= \case
             Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
@@ -329,9 +359,10 @@ listedFolder key = do
     nonEmptyText text = if T.null text then Nothing else Just (T.unpack text)
 
 -- | What is where an install goes.  An install is a folder with the program,
--- or with the script that installs it.  A folder with nothing but the lock
--- and an empty @bin@ is what an uninstall that was cut short at its end
--- leaves.
+-- or with the script that installs it.  So is one with the lock and the folder
+-- a release arrives in, which an install that was cut short may leave without
+-- a program.  A folder with nothing but the lock and an empty @bin@ is what an
+-- uninstall that was cut short at its end leaves.
 placeAt :: FilePath -> IO Place
 placeAt root =
   kindAt root >>= \case
@@ -339,7 +370,9 @@ placeAt root =
     Just TreeDirectory -> do
       program <- Dir.doesFileExist (programIn root)
       script <- scriptOfTheInstaller (root </> uninstallerName)
-      if program || script
+      arriving <- (== CutShort) <$> installState root
+      locked <- Dir.doesFileExist (root </> lockName)
+      if program || script || arriving && locked
         then pure HoldsInstall
         else do
           names <- Dir.listDirectory root
@@ -379,16 +412,17 @@ storeAt storeDir fate =
 -- Performing
 -- ---------------------------------------------------------------------------
 
--- | Keep the lock of an install whose folder is there.
-hold :: Places -> (FileLock -> IO ()) -> IO (Either Text ())
-hold places keep = do
-  -- Windows removes no folder that a process is in, and the run may have
-  -- started in one that is to go.
+-- | Keep the lock of an install whose folder is there, the one that an
+-- install, an upgrade and an uninstall of it take.
+holdInstall :: FilePath -> (FileLock -> IO ()) -> IO (Either Text ())
+holdInstall root keep = do
+  -- Windows removes and renames no folder that a process is in, and the run
+  -- may have started in one that is to go.
   getSystemDirectory >>= Dir.setCurrentDirectory
-  kindAt (placeRoot places) >>= \case
+  kindAt root >>= \case
     Just TreeDirectory ->
-      tryLockFile (placeRoot places </> lockName) Exclusive >>= \case
-        Nothing -> pure (Left "an upgrade or an uninstall of this install is at work; run the command again when it ends")
+      tryLockFile (root </> lockName) Exclusive >>= \case
+        Nothing -> pure (Left "another run that changes this install is at work; run the command again when it ends")
         Just lock -> Right () <$ keep lock
     _ -> pure (Right ())
 
@@ -588,12 +622,13 @@ removeLink say link = do
   let removal = if attributes .&. attributeDirectory == 0 then Dir.removeFile link else Dir.removeDirectoryLink link
   patiently say heldByAnother link removal
 
--- | Everything in the install's folder but the program, the script and the
--- lock, which 'removeProgram' takes.
+-- | Everything in the install's folder but the program, the script, the folder
+-- a release arrives in and the lock, which 'removeProgram' takes.  The folder
+-- and the lock are what a folder with no program is known by as an install.
 removeFiles :: (Text -> IO ()) -> FilePath -> IO ()
 removeFiles say root = do
   names <- Dir.listDirectory root
-  for_ (filter (not . keptFor [binFolder, uninstallerName, lockName]) names) $ \name ->
+  for_ (filter (not . keptFor [binFolder, uninstallerName, nextName, lockName]) names) $ \name ->
     removeWaiting say (root </> name)
   let bin = root </> binFolder
   kindAt bin >>= \case
@@ -644,7 +679,7 @@ removeProgram say running root = mask_ $ do
       deleteOnceEnded say aside beside
   where
     removeRest = do
-      for_ [uninstallerName, lockName] $ \name -> do
+      for_ [uninstallerName, nextName, lockName] $ \name -> do
         there <- kindAt (root </> name)
         for_ there $ \_ -> removeWaiting say (root </> name)
       for_ [root </> binFolder, root] $ \folder -> do

@@ -9,22 +9,26 @@ module Nix.Cli.Self.Install
 where
 
 import Data.Text (Text)
+import Data.Version (Version)
 import Nix.Cli.Self.Run (Machine)
-import Nix.Cli.Self.Windows.InstallPlan (Found, Step)
+import Nix.Cli.Self.Windows.InstallPlan (Found, Scope, Step)
 #if defined(mingw32_HOST_OS)
 import qualified Nix.Cli.Self.Windows.Install as Windows
 #endif
 
--- | This machine, or why there is no install on it.
-installMachine :: Either Text (Machine () Found Step)
+-- | This machine, and what it warns of once an install is done, or why there
+-- is no install on it.  It is given what is installed, the release of the
+-- running program and where to say what a step waits for.
+installMachine :: Scope -> Version -> (Text -> IO ()) -> IO (Either Text (Machine () Found Step, IO [Text]))
 
 #if defined(mingw32_HOST_OS)
 
-installMachine = Right Windows.thisMachine
+installMachine scope version say =
+  fmap (\machine -> (machine, Windows.hostWarnings)) <$> Windows.thisMachine scope version say
 
 #else
 
-installMachine =
-  Left "nova-nix self install sets up a store on Windows; here, run the installer of https://github.com/Novavero-AI/install-nova-nix with --store-only"
+installMachine _ _ _ =
+  pure (Left "nova-nix self install installs on Windows; here, run the installer of https://github.com/Novavero-AI/install-nova-nix, with --store-only for the store alone")
 
 #endif
