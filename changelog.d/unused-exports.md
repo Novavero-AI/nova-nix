@@ -1,1 +1,0 @@
-- **Library API:** `Nix.Hash.truncatedBase32`, `Nix.Trust.fixedOutputPath` and `configFileRefusal`, `anonymousSid` and `containerListingEntry` of `Nix.Store.Access` are gone, since nothing uses them.

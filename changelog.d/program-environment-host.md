@@ -1,1 +1,0 @@
-- **Library API:** `Nix.Eval.Types.programEnvironment` takes a `Nix.Host.Host` where it took a `Bool`, and `Sid` and `AclEntry` of `Nix.Store.Access` have an `Ord` instance.

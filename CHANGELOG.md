@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.25.0.0 - 2026-12-27
+
+`nova-nix trust` reads a source archive the way `fetchTarball` unpacks it, and says what it did not read.
+
+On Windows the taskbar follows a theme that `nova-nix pc` changes. The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- `Nix.Trust` reads a file for prebuilt code a chunk at a time with `CodeReading`, `startReading`, `readChunk` and `codeRead`, in place of `prebuiltKind`. In `Nix.Fetch.Tar`, `TarDone` carries the bytes after the end-of-archive mark, `TarStep` has the new constructor `TarDisputed` for a member whose headers are not written plainly, and `meantAsTar` is new. `Nix.Compression.Stream` has `withWholeDecompressed`, which refuses bytes after a gzip or bzip2 stream and bounds the output. `Nix.Fetch.Archive` exports `peek`, `leadBytes`, `fileChunkBytes` and `compressionLimit`. `Nix.Hash` has `sha256Init` and no longer has `sha256LazyHex`.
+- `announce` of `Nix.Pc.Run`'s `Machine` takes the areas as a list, in the order to announce them, where it took a set.
+- `Nix.Eval.Types.programEnvironment` takes a `Nix.Host.Host` where it took a `Bool`, and `Sid` and `AclEntry` of `Nix.Store.Access` have an `Ord` instance.
+- `Nix.Hash.truncatedBase32`, `Nix.Trust.fixedOutputPath` and `configFileRefusal`, `anonymousSid` and `containerListingEntry` of `Nix.Store.Access` are gone, since nothing uses them.
+
+### CLI
+
+- **`nova-nix trust` reads tar archives and compressed files as `fetchTarball` does, and reports the bytes it does not read.** It read them with other decoders, which passed over some bytes without a word, so prebuilt code could be missing from the report: in an archive in the old v7 format, in a member of an unusual type, in a file compressed more than once, and after the end of a gzip or bzip2 stream. The scan now finds the code there, or reports the bytes as not read, with why. A member whose headers are not written plainly, such as a link or a directory that states a size, is reported too, since other tar programs may read it differently from `fetchTarball`. A sparse file ends the reading of its archive, as it does in `fetchTarball`, and is reported so. An archive that only lacks its end marker now counts as read, and a compressed executable that is cut short is reported as not read, where the command failed. So is a file that decompresses to more than 4 GiB, whatever compressed it. A file is read a chunk at a time, where it was held whole.
+- **The command-line reference and `--help` name the setting `flake-registry`, and the reference's summary of exit statuses names 101.** nova-nix read the setting, which names the global flake registry, and no page said so. The summary left out the status of a build whose builder is killed at `timeout` or `max-silent-time`.
+
+### Windows
+
+- **The taskbar follows `theme.dark` when `nova-nix pc` changes the user's variables too.** Windows was told of the variables before the theme, and the taskbar then took the new theme's text colour and kept the old background, so its clock and icons could hardly be read. The variables are announced last now, in `pc switch`, `pc rollback` and `pc remove`.
+
 ## 0.24.0.0 - 2026-12-26
 
 `--dry-run` says what a command would do in three more places: `nova-nix build`, `nova-nix store gc` and `nova-nix pc`, where it takes the place of `pc plan`.
