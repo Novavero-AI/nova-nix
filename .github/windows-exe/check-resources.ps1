@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Fails unless each Windows executable carries an icon, its version details and
-  an application manifest.
+  an application manifest that names the Windows versions it supports.
 
 .DESCRIPTION
   Maps the file's resource section as a data file, which runs nothing in it,
@@ -28,6 +28,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class NovaNixResources
 {
@@ -56,6 +57,15 @@ public static class NovaNixResources
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr loaded);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+
     // The number of resources of a type, 0 when the file has none.
     public static int Count(string path, int type)
     {
@@ -80,13 +90,26 @@ public static class NovaNixResources
         }
     }
 
-    // Whether the file has the resource of a type and a numeric name.
-    public static bool Has(string path, int type, int name)
+    // The UTF-8 text of the resource of a type and a numeric name, empty when
+    // the file has none.
+    public static string Text(string path, int type, int name)
     {
         IntPtr module = Open(path);
         try
         {
-            return FindResource(module, (IntPtr)name, (IntPtr)type) != IntPtr.Zero;
+            IntPtr resource = FindResource(module, (IntPtr)name, (IntPtr)type);
+            if (resource == IntPtr.Zero)
+            {
+                return "";
+            }
+            IntPtr loaded = LoadResource(module, resource);
+            if (loaded == IntPtr.Zero)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            byte[] bytes = new byte[SizeofResource(module, resource)];
+            Marshal.Copy(LockResource(loaded), bytes, 0, bytes.Length);
+            return Encoding.UTF8.GetString(bytes);
         }
         finally
         {
@@ -113,14 +136,18 @@ foreach ($file in $Path) {
   $program = [IO.Path]::GetFileNameWithoutExtension($exe)
   $groups = [NovaNixResources]::Count($exe, [NovaNixResources]::RT_GROUP_ICON)
   $images = [NovaNixResources]::Count($exe, [NovaNixResources]::RT_ICON)
-  $manifest = [NovaNixResources]::Has($exe, [NovaNixResources]::RT_MANIFEST, [NovaNixResources]::CREATEPROCESS_MANIFEST_RESOURCE_ID)
-  Write-Host "${exe}: $groups icon group(s), $images icon image(s), manifest: $manifest"
+  $manifest = [NovaNixResources]::Text($exe, [NovaNixResources]::RT_MANIFEST, [NovaNixResources]::CREATEPROCESS_MANIFEST_RESOURCE_ID)
+  Write-Host "${exe}: $groups icon group(s), $images icon image(s), manifest:"
+  Write-Host $manifest
   if ($groups -eq 0 -or $images -eq 0) {
     Write-Host "::error::$file carries no icon (RT_GROUP_ICON and RT_ICON), so Windows shows its placeholder"
     $failed = $true
   }
   if (-not $manifest) {
     Write-Host "::error::$file carries no application manifest (RT_MANIFEST 1)"
+    $failed = $true
+  } elseif ($manifest -notmatch '<supportedOS ') {
+    Write-Host "::error::the manifest of $file names no supported Windows version"
     $failed = $true
   }
   $details = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
