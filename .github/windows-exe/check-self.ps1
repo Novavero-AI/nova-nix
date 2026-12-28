@@ -2,8 +2,8 @@
 .SYNOPSIS
   Fails unless nova-nix self uninstall removes an install for one user, or for
   every user, what it was asked to remove alone, and nova-nix self install
-  installs the release it is part of, over nothing and over an install that the
-  installer made.
+  installs the release it is part of, for either, over nothing and over an
+  install that the installer made.
 
 .DESCRIPTION
   Installs a nova-nix for the account that runs the script, with the installer
@@ -24,6 +24,9 @@
   from inside it that has nothing to do. The entry's own command line removes
   it. An install over one of the installer's takes away what its release has
   no more.
+
+  An install for every user by the program is held to the same, and its
+  service has to answer and take a path into the store.
 
   An uninstall of the install for every user has to leave nothing of the
   service, its build accounts and groups, the folder in Program Files, the
@@ -55,6 +58,7 @@ $program = Join-Path $root 'bin\nova-nix.exe'
 $app = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
 $sharedRoot = Join-Path $env:ProgramW6432 'nova-nix'
 $sharedProgram = Join-Path $sharedRoot 'bin\nova-nix.exe'
+. (Join-Path $PSScriptRoot 'service-release.ps1')
 $sharedApp = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
 $settings = Join-Path $env:ProgramData 'nix'
 $work = Join-Path ([IO.Path]::GetTempPath()) 'nova-nix-check-self'
@@ -134,21 +138,33 @@ function Get-Files([string]$Folder) {
   Get-ChildItem -LiteralPath $base -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($base.Length + 1) } | Sort-Object
 }
 
-# Fails unless the install is the release, file for file, listed with the
-# command lines of the program, and a session that starts now finds it.
-function Assert-Installed([string]$Version) {
+# Fails unless the install in a folder is the release, file for file, listed
+# with the command lines of its program, and a session that starts now finds it.
+function Assert-Installed([string]$Version, [string]$Folder = $root, [string]$Listed = $app, [string]$Flags = '') {
+  $exe = Join-Path $Folder 'bin\nova-nix.exe'
   # Beside a release, an install has its lock and the releases it replaced.
-  $installed = @(Get-Files $root | Where-Object { $_ -ne 'upgrade.lock' -and $_ -notlike 'previous\*' })
+  $installed = @(Get-Files $Folder | Where-Object { $_ -ne 'upgrade.lock' -and $_ -notlike 'previous\*' })
   Assert-Equal 'the files installed' (@(Get-Files $unpacked) -join "`n") ($installed -join "`n")
-  Assert-Equal 'the release installed' "nova-nix $Version" "$(& $program --version)"
-  $entry = Get-ItemProperty -LiteralPath $app
+  Assert-Equal 'the release installed' "nova-nix $Version" "$(& $exe --version)"
+  $entry = Get-ItemProperty -LiteralPath $Listed
   Assert-Equal 'DisplayVersion' $Version $entry.DisplayVersion
-  Assert-Equal 'InstallLocation' $root $entry.InstallLocation
-  Assert-Equal 'UninstallString' "`"$program`" self uninstall" $entry.UninstallString
-  Assert-Equal 'QuietUninstallString' "`"$program`" self uninstall --yes" $entry.QuietUninstallString
+  Assert-Equal 'InstallLocation' $Folder $entry.InstallLocation
+  Assert-Equal 'UninstallString' "`"$exe`" self uninstall$Flags" $entry.UninstallString
+  Assert-Equal 'QuietUninstallString' "`"$exe`" self uninstall$Flags --yes" $entry.QuietUninstallString
   $path = [Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User') -join ';'
   $found = "$(& pwsh -NoProfile -Command "`$env:Path = '$($path -replace "'", "''")'; (Get-Command nova-nix).Source")"
-  Assert-Equal 'the nova-nix that a new session finds' $program $found
+  Assert-Equal 'the nova-nix that a new session finds' $exe $found
+}
+
+# The same of the install for every user, whose service has to be that release
+# and to take a path into the store. A second run has nothing to do.
+function Assert-InstalledForEveryUser([string]$Version) {
+  Assert-Installed $Version $sharedRoot $sharedApp ' --daemon'
+  Assert-Equal 'the service' 'Running' "$((Get-Service -Name nova-nix).Status)"
+  Assert-Equal 'the release that the service says it is' "nova-nix $Version" (Read-ServiceRelease)
+  & $sharedProgram store add --store daemon (Join-Path $work 'added') | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw "store add through the service exited $LASTEXITCODE" }
+  Assert-Self 0 @('install', '--daemon') @('is installed already, and nothing is missing') $sharedProgram
 }
 
 Assert-There @($root, $app, $sharedRoot, $sharedApp, $settings, $work, $key, $record, 'C:\nix') $false
@@ -235,9 +251,10 @@ Assert-Self 0 @('uninstall', '--yes', '--remove-store') @('nova-nix is uninstall
 Assert-There @($root, $app, 'C:\nix') $false
 Assert-NoLeftover
 
-# For every user, over an install of the installer's.
+# For every user, over an install of the installer's, of this release with one
+# more file.
 $machinePath = Get-MachinePathValue
-Install-Release -EveryUser
+Install-Release $older -EveryUser
 $sharedPath = Get-MachinePathValue
 $running = "$((Get-Service -Name nova-nix).Status)"
 $added = "$(& $sharedProgram store add --store daemon (Join-Path $work 'added'))".Trim()
@@ -248,6 +265,13 @@ Assert-Self 0 @('uninstall', '--daemon', '--dry-run', '--remove-store') @('Nothi
 Assert-There @($sharedProgram, $sharedApp, $added) $true
 Assert-Equal 'the service after the dry run' $running "$((Get-Service -Name nova-nix).Status)"
 Assert-Equal "the machine's Path after what changes nothing" $sharedPath (Get-MachinePathValue)
+
+Assert-Self 1 @('install', '--yes') @('nova-nix self install --daemon') $unpackedProgram
+Assert-Self 0 @('install', '--daemon', '--dry-run') @('Nothing was changed.', 'stop the service nova-nix', 'add nova-nix to Installed apps') $unpackedProgram
+Assert-There @((Join-Path $sharedRoot $extra), (Join-Path $sharedRoot 'uninstall.ps1')) $true
+Assert-Equal 'the service after the dry run of an install' $running "$((Get-Service -Name nova-nix).Status)"
+Assert-Self 0 @('install', '--daemon', '--yes') @("nova-nix $version is installed.") $unpackedProgram
+Assert-InstalledForEveryUser $version
 
 Assert-Self 0 @('uninstall', '--daemon', '--yes') @('nova-nix is uninstalled.', 'The store in C:\nix\store is kept') $sharedProgram
 Assert-Equal 'the services, accounts and groups after the uninstall' '' ((Get-ServiceParts) -join ' ')
@@ -264,6 +288,17 @@ Assert-Self 0 @('uninstall', '--daemon', '--yes', '--remove-store') @('nova-nix 
 Assert-Equal 'the services, accounts and groups after the uninstall with the store' '' ((Get-ServiceParts) -join ' ')
 Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
 Assert-Equal "the machine's Path after the uninstall with the store" $machinePath (Get-MachinePathValue)
+Assert-NoLeftover $env:ProgramW6432
+
+# By the program of the unpacked release, over nothing.
+Assert-Self 0 @('install', '--daemon', '--dry-run') @('Nothing was changed.', 'set up the service nova-nix') $unpackedProgram
+Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
+Assert-Self 0 @('install', '--daemon', '--yes') @("nova-nix $version is installed.") $unpackedProgram
+Assert-InstalledForEveryUser $version
+Assert-Self 0 @('uninstall', '--daemon', '--yes', '--remove-store') @('nova-nix is uninstalled.') $sharedProgram
+Assert-Equal 'the services, accounts and groups after the last uninstall' '' ((Get-ServiceParts) -join ' ')
+Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
+Assert-Equal "the machine's Path after the last uninstall" $machinePath (Get-MachinePathValue)
 Assert-NoLeftover $env:ProgramW6432
 
 Remove-Item -LiteralPath $settings -Recurse -Force

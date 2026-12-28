@@ -275,7 +275,7 @@ data Command
     -- release, the one named, as the command line spells it, or the newest.
     -- With @--dry-run@ it says what it would change.
     CmdSelfUpgrade !(Maybe String) !Changes
-  | -- | @self install [--store-only] [--yes] [--dry-run]@: install the release
+  | -- | @self install [--daemon | --store-only] [--yes] [--dry-run]@: install the release
     -- the program is part of, or set up the store alone, asking first unless
     -- @--yes@ is given.
     CmdSelfInstall !Scope !Confirmation !Changes
@@ -1163,15 +1163,21 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goSelf _ [] = Left "self: expected a subcommand (install, upgrade, uninstall)"
     goSelf opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelf opts ("upgrade" : rest) = goSelfUpgrade opts Nothing MakeChanges rest
-    goSelf opts ("install" : rest) = goSelfInstall opts WholeInstall AskFirst MakeChanges rest
+    goSelf opts ("install" : rest) = goSelfInstall opts (WholeInstall OneUser) AskFirst MakeChanges rest
     goSelf opts ("uninstall" : rest) = goSelfUninstall opts OneUser KeepStore AskFirst MakeChanges rest
     goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: install, upgrade, uninstall)")
     goSelfInstall opts scope confirmation changes [] = Right opts {optCommand = CmdSelfInstall scope confirmation changes}
     goSelfInstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goSelfInstall opts _ confirmation changes ("--store-only" : rest) = goSelfInstall opts StoreOnly confirmation changes rest
+    goSelfInstall opts scope confirmation changes ("--store-only" : rest)
+      | scope == WholeInstall EveryUser = Left storeOfOneUser
+      | otherwise = goSelfInstall opts StoreOnly confirmation changes rest
+    goSelfInstall opts scope confirmation changes ("--daemon" : rest)
+      | scope == StoreOnly = Left storeOfOneUser
+      | otherwise = goSelfInstall opts (WholeInstall EveryUser) confirmation changes rest
     goSelfInstall opts scope _ changes ("--yes" : rest) = goSelfInstall opts scope AssumeYes changes rest
     goSelfInstall opts scope confirmation _ ("--dry-run" : rest) = goSelfInstall opts scope confirmation DryRun rest
     goSelfInstall _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
+    storeOfOneUser = "self install: --store-only sets up the store of one user, so it does not go with --daemon"
     goSelfUninstall opts audience store confirmation changes [] = Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
     goSelfUninstall opts _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelfUninstall opts _ store confirmation changes ("--daemon" : rest) = goSelfUninstall opts EveryUser store confirmation changes rest

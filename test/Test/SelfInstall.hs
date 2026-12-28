@@ -13,7 +13,7 @@ module Test.SelfInstall
 where
 
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (Version, makeVersion)
@@ -21,14 +21,18 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Exchange (InstallState (..))
 import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), EveryUser (..), agreed, questionPrompt)
 import Nix.Cli.Self.Windows.InstallPlan
-  ( Found (..),
+  ( DaemonFound (..),
+    Found (..),
     InstallFolder (..),
+    Keeper (..),
     Listing (..),
     Plan,
     ProgramFound (..),
     Refusal (..),
     RootFound (..),
     Scope (..),
+    Served (..),
+    ServiceFound (..),
     Step (..),
     appEntry,
     describeStep,
@@ -41,6 +45,7 @@ import Nix.Cli.Self.Windows.InstallPlan
     questionLines,
     refusalText,
   )
+import Nix.Cli.Self.Windows.Plan (Audience (..))
 import qualified Nix.Cli.Self.Windows.Plan as Uninstall
 import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Pc.Registry (dwordValue, textValue)
@@ -53,15 +58,18 @@ import Control.Exception (IOException, bracket, bracket_, try)
 import Control.Monad (void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
-import Nix.Cli.Self.Windows.Install (Places (..), machineAt)
+import Nix.Cli.Exchange (FoundService (..), Service (..), WhenFound (..))
+import Nix.Cli.Self.Windows.Install (DaemonPlaces (..), Places (..), machineAt)
+import Nix.Daemon.BuildAccounts (defaultPoolSizes)
+import Nix.Daemon.ServiceInstall (ServiceState (..), serviceCommandLine)
 import Nix.Cli.Self.Windows.InstallPlan (absentRootText)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Registry (expandingValue)
-import Nix.Pc.Win32 (makeKey, readValue, removeKeyTree, writeValue)
+import Nix.Pc.Win32 (Hive (..), makeKey, readValue, removeKeyTree, writeValue)
 import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), createDirectoryWith, ownStoreRootProtected, protectOwnStoreRoot, readStoreDirectory, sidFromText)
 import qualified System.Directory as Dir
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
@@ -80,7 +88,7 @@ store = "C:\\nix\\store"
 volume = "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\"
 
 foundWith :: EveryUser -> RootFound -> Found
-foundWith everyUser root = Found store everyUser root Nothing
+foundWith everyUser root = Found store (KeptByUser everyUser root) Nothing
 
 release :: Version
 release = makeVersion [1, 2, 0, 0]
@@ -120,18 +128,65 @@ inside :: InstallFolder
 inside = whole {installProgram = InstalledProgram Whole}
 
 installing :: InstallFolder -> Found
-installing folder = Found store NoEveryUser RootProtected (Just folder)
+installing folder = Found store (KeptByUser NoEveryUser RootProtected) (Just folder)
 
-placed, listedApp :: Step
-placed = PlaceRelease release releaseFolder installFolder
+keptBy :: Keeper -> Found -> Found
+keptBy keeper found = found {foundKeeper = keeper}
+
+placedOver :: Served -> Step
+placedOver = PlaceRelease release releaseFolder installFolder
+
+placed, listedApp, listedForAll, serviceSetUp :: Step
+placed = placedOver Unserved
 listedApp = ListApp release installFolder
+listedForAll = ListApp release installFolder
+serviceSetUp = SetUpService release installFolder store
 
-pathAdded :: Step
+pathAdded, pathAddedForAll :: Step
 pathAdded = AddToPath (profileEntry NE.:| [binEntry])
+pathAddedForAll = AddToPath (profileEntry NE.:| [binEntry])
+
+older :: Version
+older = makeVersion [1, 1, 0, 0]
+
+-- | A machine with nothing of the service, and a long path setting that is
+-- off.
+unserved :: DaemonFound
+unserved = DaemonFound {daemonService = NoService, daemonRun = CutShort, daemonLongPaths = False, daemonOneUser = False}
+
+-- | An install for every user that is as it should be.
+served :: DaemonFound
+served = DaemonFound {daemonService = RunningService (Just release), daemonRun = Whole, daemonLongPaths = True, daemonOneUser = False}
+
+stopped :: DaemonFound
+stopped = served {daemonService = StoppedService}
+
+everyUserFound :: DaemonFound -> InstallFolder -> Found
+everyUserFound daemon folder = keptBy (KeptByService daemon) (installing folder)
+
+daemonInstalls :: [(Text, Found, Either [Refusal] [Step])]
+daemonInstalls =
+  [ ("nothing installed", everyUserFound unserved absent, Right [placed, TurnOnLongPaths, serviceSetUp, listedForAll, pathAddedForAll]),
+    ("a release over a service that runs", everyUserFound served {daemonService = RunningService (Just older)} whole {installListing = ListedOtherwise}, Right [placedOver ServedRunning, listedForAll]),
+    ("a release over a service stopped on purpose", everyUserFound stopped whole {installListing = ListedOtherwise}, Right [placedOver ServedStopped, listedForAll]),
+    ("a release over a first install that stopped", everyUserFound stopped {daemonRun = CutShort} whole {installListing = ListedOtherwise}, Right [placedOver ServedUnfinished, serviceSetUp, listedForAll]),
+    ("in place with no service", everyUserFound served {daemonService = NoService} inside, Right [serviceSetUp, listedForAll]),
+    ("a service stopped on purpose", everyUserFound stopped inside, Right []),
+    ("a service stopped by a run that was cut short", everyUserFound stopped {daemonRun = CutShort} inside, Right [serviceSetUp, listedForAll]),
+    ("a stopped service and a Path that lacks an entry", everyUserFound stopped inside {installPathLacks = Just [binEntry]}, Right [AddToPath (pure binEntry)]),
+    ("a service that runs another release", everyUserFound served {daemonService = RunningService (Just older)} inside, Right [serviceSetUp, listedForAll]),
+    ("a service that runs and says nothing", everyUserFound served {daemonService = RunningService Nothing} inside, Right []),
+    ("all as it should be", everyUserFound served inside, Right []),
+    ("long paths off alone", everyUserFound served {daemonLongPaths = False} inside, Right [TurnOnLongPaths]),
+    ( "every reason at once",
+      everyUserFound served {daemonService = ServiceOfAnother "why", daemonOneUser = True} absent {installPlace = Uninstall.HoldsSomethingElse, installProgram = LooseProgram "p"},
+      Left [InstalledForThisUser, ServiceStays "why", NotAnInstall installFolder, NoRelease "p"]
+    )
+  ]
 
 installs :: [(Text, Found, Either [Refusal] [Step])]
 installs =
-  [ ("nothing installed", (installing absent) {foundRoot = NoRoot}, Right [placed, MakeStoreRoot store, listedApp, pathAdded]),
+  [ ("nothing installed", keptBy (KeptByUser NoEveryUser NoRoot) (installing absent), Right [placed, MakeStoreRoot store, listedApp, pathAdded]),
     ("all in place, from the release", installing whole, Right [placed]),
     ("all in place, from inside", installing inside, Right []),
     ("an entry that is not this install's", installing whole {installListing = ListedOtherwise}, Right [placed, listedApp]),
@@ -141,7 +196,7 @@ installs =
     ("no release", installing absent {installProgram = LooseProgram "C:\\x\\nova-nix.exe"}, Left [NoRelease "C:\\x\\nova-nix.exe"]),
     ("a release that lacks a file", installing absent {installProgram = ReleaseProgram releaseFolder ["NOTICE"]}, Left [IncompleteRelease releaseFolder (pure "NOTICE")]),
     ( "every reason at once",
-      (installing absent {installPlace = Uninstall.HoldsSomethingElse, installProgram = LooseProgram "p"}) {foundEveryUser = HasEveryUser, foundRoot = RootRefused grants},
+      keptBy (KeptByUser HasEveryUser (RootRefused grants)) (installing absent {installPlace = Uninstall.HoldsSomethingElse, installProgram = LooseProgram "p"}),
       Left [InstalledForEveryUser, StoreUntrusted "C:\\nix lets S-1-1-0 change it", NotAnInstall installFolder, NoRelease "p"]
     )
   ]
@@ -152,13 +207,16 @@ installs =
 
 -- | A machine as far as an install and an uninstall change it.  The files are
 -- those of the install's folder, if it is there, 'CutShort' where a release
--- arrived in part.
+-- arrived in part.  The service, where there is one, is stopped or runs a
+-- release.
 data World = World
   { worldStore :: RootFound,
     worldFiles :: Maybe InstallState,
     worldScript :: Bool,
     worldListing :: Maybe Listing,
-    worldPath :: [Text]
+    worldPath :: [Text],
+    worldService :: Maybe (Maybe Version),
+    worldLongPaths :: Bool
   }
   deriving (Eq, Show)
 
@@ -166,10 +224,19 @@ data World = World
 data From = Unpacked | Inside
   deriving (Eq, Show)
 
-foundBy :: From -> World -> Found
-foundBy from world =
-  (installing folder) {foundRoot = worldStore world}
+foundBy :: Audience -> From -> World -> Found
+foundBy audience from world = Found store keeper (Just folder)
   where
+    keeper = case audience of
+      OneUser -> KeptByUser NoEveryUser (worldStore world)
+      EveryUser ->
+        KeptByService
+          DaemonFound
+            { daemonService = maybe NoService (maybe StoppedService (RunningService . Just)) (worldService world),
+              daemonRun = if worldFiles world == Just CutShort || isNothing (worldListing world) then CutShort else Whole,
+              daemonLongPaths = worldLongPaths world,
+              daemonOneUser = False
+            }
     folder =
       absent
         { installPlace = maybe Uninstall.NoFolder (const Uninstall.HoldsInstall) (worldFiles world),
@@ -184,34 +251,46 @@ applied :: World -> Step -> World
 applied world = \case
   MakeStoreRoot _ -> world {worldStore = RootProtected}
   ProtectStoreRoot _ _ -> world {worldStore = RootProtected}
-  PlaceRelease {} -> world {worldFiles = Just Whole}
-  ListApp _ _ -> world {worldListing = Just ListedRight, worldScript = False}
+  PlaceRelease _ _ _ over ->
+    world
+      { worldFiles = Just Whole,
+        worldListing = if over == ServedUnfinished then Nothing else worldListing world,
+        worldService = case over of
+          Unserved -> worldService world
+          ServedRunning -> Just (Just release)
+          ServedStopped -> Just Nothing
+          ServedUnfinished -> Just Nothing
+      }
+  TurnOnLongPaths -> world {worldLongPaths = True}
+  SetUpService {} -> world {worldStore = RootProtected, worldListing = Nothing, worldService = Just (Just release)}
+  ListApp {} -> world {worldListing = Just ListedRight, worldScript = False}
   AddToPath entries -> world {worldPath = NE.toList entries <> worldPath world}
 
 -- | What a step leaves that is cut short part of the way.
 cutShortAt :: World -> Step -> World
 cutShortAt world = \case
   MakeStoreRoot _ -> world {worldStore = RootOpen Nothing}
-  PlaceRelease {} -> world {worldFiles = Just CutShort}
-  ListApp _ _ -> world {worldListing = Just ListedOtherwise}
+  PlaceRelease _ _ _ over -> world {worldFiles = Just CutShort, worldService = if over == Unserved then worldService world else Just Nothing}
+  SetUpService {} -> world {worldListing = Nothing, worldService = Just Nothing}
+  ListApp {} -> world {worldListing = Just ListedOtherwise}
   _ -> world
 
-planFor :: From -> World -> Either (NE.NonEmpty Refusal) Plan
-planFor from = installPlan . foundBy from
+planFor :: Audience -> From -> World -> Either (NE.NonEmpty Refusal) Plan
+planFor audience from = installPlan . foundBy audience from
 
-installedIn :: From -> World -> World
-installedIn from world = either (const world) (foldl' applied world . planSteps) (planFor from world)
+installedIn :: Audience -> From -> World -> World
+installedIn audience from world = either (const world) (foldl' applied world . planSteps) (planFor audience from world)
 
 -- | An uninstall with the store, over the same machine.
-uninstalledIn :: World -> World
-uninstalledIn world = either (const world) (foldl' removed world . Uninstall.planSteps) (Uninstall.uninstallPlan Uninstall.OneUser Uninstall.RemoveStore found)
+uninstalledIn :: Audience -> World -> World
+uninstalledIn audience world = either (const world) (foldl' removed world . Uninstall.planSteps) (Uninstall.uninstallPlan audience Uninstall.RemoveStore found)
   where
     found =
       Uninstall.Found
         { Uninstall.foundRoot = installFolder,
           Uninstall.foundOwn = maybe Uninstall.NoFolder (const Uninstall.HoldsInstall) (worldFiles world),
           Uninstall.foundOtherInstall = False,
-          Uninstall.foundService = Right (Described [] []),
+          Uninstall.foundService = Right (Described ["deleting the service" | isJust (worldService world)] []),
           Uninstall.foundStoreDir = store,
           Uninstall.foundStore = if worldStore world == NoRoot then Uninstall.NoStoreRoot else Uninstall.RootWithoutStore,
           Uninstall.foundPath = Uninstall.PathEntries (filter (`elem` worldPath world) [profileEntry, binEntry]),
@@ -221,7 +300,7 @@ uninstalledIn world = either (const world) (foldl' removed world . Uninstall.pla
         }
     removed now = \case
       Uninstall.GiveSettingsBack -> now
-      Uninstall.TakeDownService -> now
+      Uninstall.TakeDownService -> now {worldService = Nothing}
       Uninstall.RemoveStoreTree _ -> now {worldStore = NoRoot}
       Uninstall.RemoveUserState -> now
       Uninstall.EditPath _ entries -> now {worldPath = filter (`notElem` NE.toList entries) (worldPath now)}
@@ -233,48 +312,69 @@ genOthers :: QC.Gen [Text]
 genOthers = QC.listOf (QC.elements ["", "C:\\mine", "%X%\\bin"])
 
 -- | A machine and a program to run on it, the installed one only where there
--- are files.
-genWorld :: QC.Gen (From, World)
-genWorld = do
+-- are files, and a service only for every user, which has made the store.
+genWorld :: Audience -> QC.Gen (From, World)
+genWorld audience = do
   files <- QC.elements [Nothing, Just Whole, Just CutShort]
+  service <- case audience of
+    OneUser -> pure Nothing
+    EveryUser -> QC.elements [Nothing, Just Nothing, Just (Just older), Just (Just release)]
   world <-
     World
-      <$> QC.elements [NoRoot, RootOpen Nothing, RootProtected]
+      <$> maybe (QC.elements [NoRoot, RootOpen Nothing, RootProtected]) (const (pure RootProtected)) service
       <*> pure files
       <*> QC.elements (False : [True | isJust files])
       <*> QC.elements [Nothing, Just ListedRight, Just ListedOtherwise]
       <*> ((<>) <$> QC.sublistOf [profileEntry, binEntry] <*> genOthers)
+      <*> pure service
+      <*> QC.arbitrary
   from <- QC.elements (Unpacked : [Inside | isJust files])
   pure (from, world)
+
+forBoth :: (Audience -> QC.Property) -> QC.Property
+forBoth property = QC.conjoin [QC.counterexample (show audience) (property audience) | audience <- [OneUser, EveryUser]]
 
 -- | A second run changes nothing: it has no step from inside, and from the
 -- release it only places the files again.
 prop_twiceIsOnce :: QC.Property
-prop_twiceIsOnce = QC.forAll genWorld $ \(from, world) ->
-  let once = installedIn from world
+prop_twiceIsOnce = forBoth $ \audience -> QC.forAll (genWorld audience) $ \(from, world) ->
+  let once = installedIn audience from world
       again = case from of
-        Unpacked -> [placed]
+        Unpacked -> [placedOver (maybe Unserved (maybe ServedStopped (const ServedRunning)) (worldService once))]
         Inside -> []
-   in QC.conjoin [installedIn from once QC.=== once, fmap planSteps (planFor from once) QC.=== Right again]
+   in QC.conjoin [installedIn audience from once QC.=== once, fmap planSteps (planFor audience from once) QC.=== Right again]
 
+-- | A service that a whole run leaves stopped, as one stopped on purpose, may
+-- be started by the run after one that was cut short, which cannot tell.
 prop_runAgainEndsTheSame :: QC.Property
-prop_runAgainEndsTheSame = QC.forAll genWorld $ \(from, world) ->
-  case planFor from world of
+prop_runAgainEndsTheSame = forBoth $ \audience -> QC.forAll (genWorld audience) $ \(from, world) ->
+  case planFor audience from world of
     Left refusals -> QC.counterexample (show refusals) False
     Right plan ->
-      QC.conjoin
-        [ QC.counterexample (show (done, partly)) (installedIn from partly QC.=== installedIn from world)
-        | (done, rest) <- [splitAt at (planSteps plan) | at <- [0 .. length (planSteps plan)]],
-          let before = foldl' applied world done,
-          partly <- before : [cutShortAt before next | next <- take 1 rest]
-        ]
+      let wholly = installedIn audience from world
+          ends partly =
+            let again = installedIn audience from partly
+             in if worldService wholly == Just Nothing && worldService again == Just (Just release)
+                  then again {worldService = Just Nothing}
+                  else again
+       in QC.conjoin
+            [ QC.counterexample (show (done, partly)) (ends partly QC.=== wholly)
+            | (done, rest) <- [splitAt at (planSteps plan) | at <- [0 .. length (planSteps plan)]],
+              let before = foldl' applied world done,
+              partly <- before : [cutShortAt before next | next <- take 1 rest]
+            ]
 
 -- | An uninstall of a whole install, and of a first one that was cut short,
--- gives back the machine that had nothing.
+-- gives back the machine that had nothing, but for the long path setting,
+-- which stays on.
 prop_uninstallGivesBack :: QC.Property
-prop_uninstallGivesBack = QC.forAll genOthers $ \others ->
-  let bare = World NoRoot Nothing False Nothing others
-   in QC.conjoin (map (\left -> uninstalledIn left QC.=== bare) [installedIn Unpacked bare, cutShortAt bare placed])
+prop_uninstallGivesBack = forBoth $ \audience -> QC.forAll genOthers $ \others ->
+  let bare = World NoRoot Nothing False Nothing others Nothing False
+      settingAside world = world {worldLongPaths = False}
+   in QC.conjoin
+        [ settingAside (uninstalledIn audience left) QC.=== bare
+        | left <- installedIn audience Unpacked bare : [cutShortAt bare placed]
+        ]
 
 grants :: OwnStoreRefusal
 grants = OwnStoreRefusal OwnRoot "C:\\nix lets S-1-1-0 change it"
@@ -320,7 +420,7 @@ testSelfInstall = do
                 "add nova-nix to Installed apps",
                 "add %USERPROFILE%\\.nix-profile\\bin and " <> binEntry <> " to your Path"
               ]
-              (map describeStep [placed, listedApp, pathAdded]),
+              (map (describeStep OneUser) [placed, listedApp, pathAdded]),
             assertEqual "heading" (Right ["This installs nova-nix 1.2.0.0 for you:", "  add nova-nix to Installed apps"]) (worded questionLines inside {installListing = ListedOtherwise}),
             assertEqual "finished" (Right ["nova-nix 1.2.0.0 is installed. Open a new terminal to use it."]) (worded finishedLines absent),
             assertEqual "nothing" (Right ["nova-nix 1.2.0.0 is installed already, and nothing is missing; nothing was changed."]) (worded nothingLines inside),
@@ -354,7 +454,53 @@ testSelfInstall = do
             ]
               <> [("EstimatedSize", dwordValue 7), ("NoModify", dwordValue 1), ("NoRepair", dwordValue 1)]
           )
-          (appEntry release "C:\\a b" 7),
+          (appEntry OneUser release "C:\\a b" 7),
+      runTest "the entry of an install for every user says so and uninstalls it" $
+        assertEqual
+          "values"
+          [ Just (textValue "nova-nix (all users)"),
+            Just (textValue "\"C:\\a b\\bin\\nova-nix.exe\" self uninstall --daemon"),
+            Just (textValue "\"C:\\a b\\bin\\nova-nix.exe\" self uninstall --daemon --yes")
+          ]
+          (map (`lookup` appEntry EveryUser release "C:\\a b" 7) ["DisplayName", "UninstallString", "QuietUninstallString"]),
+      runTest "the plan of each install for every user" $
+        allFailures
+          [ assertEqual name expected (either (Left . NE.toList) (Right . planSteps) (installPlan found))
+          | (name, found, expected) <- daemonInstalls
+          ],
+      runTest "the words of an install for every user" $
+        allFailures
+          [ assertEqual
+              "steps"
+              [ "put nova-nix 1.2.0.0 in " <> T.pack installFolder,
+                "stop the service nova-nix, which ends any build it runs, put nova-nix 1.2.0.0 in " <> T.pack installFolder <> ", and set the service up and start it again",
+                "put nova-nix 1.2.0.0 in " <> T.pack installFolder <> " and set up the service nova-nix again, without starting it",
+                "turn on Windows' long path setting, which stays on when nova-nix is removed",
+                "set up the service nova-nix for the store in C:\\nix\\store, and start it",
+                "add %USERPROFILE%\\.nix-profile\\bin and " <> binEntry <> " to the machine's Path"
+              ]
+              (map (describeStep EveryUser) [placed, placedOver ServedRunning, placedOver ServedStopped, TurnOnLongPaths, serviceSetUp, pathAddedForAll]),
+            assertEqual
+              "heading"
+              (Right "This installs nova-nix 1.2.0.0 for every user of this machine:")
+              (either (const (Left ())) (Right . T.concat . take 1 . questionLines) (installPlan (everyUserFound unserved absent))),
+            assertEqual
+              "a service that stays stopped"
+              (Right ["Nothing was changed.", "The service nova-nix is stopped, and is not started. To start it, run: Start-Service nova-nix. A disabled one needs Set-Service nova-nix -StartupType Automatic first."])
+              (either (const (Left ())) (Right . nothingLines) (installPlan (everyUserFound stopped inside))),
+            assertEqual
+              "a service that says nothing"
+              (Right ["Nothing was changed.", "The service nova-nix runs and does not answer with its release. To start it again, run Restart-Service nova-nix, which ends any build it runs."])
+              (either (const (Left ())) (Right . nothingLines) (installPlan (everyUserFound served {daemonService = RunningService Nothing} inside))),
+            assertEqual
+              "an install for one user"
+              "nova-nix is installed for this user alone; remove that install with nova-nix self uninstall, which keeps the store, then run this again, and --daemon takes the store over"
+              (refusalText EveryUser InstalledForThisUser),
+            assertEqual
+              "no release"
+              "p is not the installed program, nor the program of a release unpacked elsewhere; unpack a release and run its bin\\nova-nix.exe self install --daemon"
+              (refusalText EveryUser (NoRelease "p"))
+          ],
       runTest "the plan of each machine" $
         allFailures
           [ assertEqual name expected (either (Left . NE.toList) (Right . planSteps) (installPlan found))
@@ -373,14 +519,14 @@ testSelfInstall = do
                 "make C:\\nix writable only by you, SYSTEM and Administrators",
                 "make C:\\nix and the root of the volume mounted there writable only by you, SYSTEM and Administrators"
               ]
-              (map describeStep [MakeStoreRoot store, ProtectStoreRoot store Nothing, ProtectStoreRoot store (Just volume)]),
+              (map (describeStep OneUser) [MakeStoreRoot store, ProtectStoreRoot store Nothing, ProtectStoreRoot store (Just volume)]),
             said questionLines NoRoot ["This sets up the store:", "  make C:\\nix for the store, which only you, SYSTEM and Administrators can change"],
             said finishedLines NoRoot ["C:\\nix is ready for your store."],
             said nothingLines RootProtected ["C:\\nix already has the access list of your store; nothing was changed."],
             assertEqual
               "every user"
-              "nova-nix is installed for every user of this machine, and its store belongs to its service; remove that install with nova-nix self uninstall --daemon, from a terminal started as an administrator, before setting up a store of your own"
-              (refusalText InstalledForEveryUser)
+              "nova-nix is installed for every user of this machine, and its store belongs to its service. From a terminal started as an administrator, nova-nix self install --daemon puts this release there, and nova-nix self uninstall --daemon removes that install, after which you can set up a store of your own"
+              (refusalText OneUser InstalledForEveryUser)
           ],
       runTest "a question that takes nothing away takes Enter for yes" $
         allFailures
@@ -393,16 +539,20 @@ testSelfInstall = do
         allFailures
           [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs ("self" : "install" : args))
           | (args, expected) <-
-              [ ([], Right (Cli.CmdSelfInstall WholeInstall AskFirst MakeChanges)),
-                (["--yes"], Right (Cli.CmdSelfInstall WholeInstall AssumeYes MakeChanges)),
+              [ ([], Right (Cli.CmdSelfInstall (WholeInstall OneUser) AskFirst MakeChanges)),
+                (["--yes"], Right (Cli.CmdSelfInstall (WholeInstall OneUser) AssumeYes MakeChanges)),
+                (["--daemon"], Right (Cli.CmdSelfInstall (WholeInstall EveryUser) AskFirst MakeChanges)),
+                (["--dry-run", "--daemon", "--yes"], Right (Cli.CmdSelfInstall (WholeInstall EveryUser) AssumeYes DryRun)),
                 (["--store-only"], Right (Cli.CmdSelfInstall StoreOnly AskFirst MakeChanges)),
                 (["--yes", "--store-only"], Right (Cli.CmdSelfInstall StoreOnly AssumeYes MakeChanges)),
                 (["--store-only", "--dry-run"], Right (Cli.CmdSelfInstall StoreOnly AskFirst DryRun)),
-                (["--store-only", "--daemon"], Left "unknown self install argument: --daemon")
+                (["--store-only", "--daemon"], Left storeOfOneUser),
+                (["--daemon", "--store-only"], Left storeOfOneUser)
               ]
           ]
     ]
   where
+    storeOfOneUser = "self install: --store-only sets up the store of one user, so it does not go with --daemon"
     said wording found expected =
       assertEqual (T.unwords expected) (Right expected) (either (const (Left ())) (Right . wording) (installPlan (foundWith NoEveryUser found)))
     worded wording folder = either (const (Left ())) (Right . wording) (installPlan (installing folder))
@@ -435,11 +585,13 @@ placesAt storeDir =
       placeEveryUser = pure NoEveryUser,
       placeInstall = Nothing,
       placeVersion = release,
-      placeRuns = const (pure (Right ())),
+      placeRuns = \_ _ -> pure (Right ()),
+      placeHive = UserHive,
       placeUninstallKey = testKey <> "\\listed",
       placeEnvironmentKey = testKey,
       placeVariables = Map.empty,
-      placeTellPath = pure ()
+      placeTellPath = pure (),
+      placeDaemon = Nothing
     }
 
 storeMachine :: FilePath -> IO (Machine () Found Step)
@@ -455,7 +607,7 @@ run places = do
   let planned = installPlan
   found <- machineLook machine ()
   case planned found of
-    Left refusals -> pure (Left (T.intercalate "\n" (map refusalText (NE.toList refusals))))
+    Left refusals -> pure (Left (T.intercalate "\n" (map (refusalText (maybe OneUser (const EveryUser) (placeDaemon places))) (NE.toList refusals))))
     Right plan -> do
       held <- holdUnchanged machine () (fmap planSteps . planned) (planSteps plan)
       case held of
@@ -611,7 +763,8 @@ testSelfInstallIO = do
           `andThen` assertEqual "read" True (all (/= Nothing) before)
           `andThen` assertEqual "unchanged" before after
   installed <- testInstall
-  pure ([made, putRightTest, madeFirst, cutShort, link, notFolder, owned, granted, unmounted, noRoot, junction] <> installed)
+  forEveryUser <- testDaemonInstall
+  pure ([made, putRightTest, madeFirst, cutShort, link, notFolder, owned, granted, unmounted, noRoot, junction] <> installed <> forEveryUser)
 
 -- ---------------------------------------------------------------------------
 -- A release and an install
@@ -674,7 +827,7 @@ onRelease name action = do
     let places =
           (placesAt storeDir)
             { placeInstall = Just (base </> "install", base </> "release\\bin\\nova-nix.exe"),
-              placeRuns = \program ->
+              placeRuns = \_ program ->
                 (\held -> if held == "this release" then Right () else Left "another release") <$> BS.readFile program,
               placeVariables = Map.fromList [(AnyCase "USERPROFILE", T.pack (base </> "home"))]
             }
@@ -693,7 +846,7 @@ binOf base = T.pack (base </> "install\\bin")
 listedValues :: Places -> IO Bool
 listedValues places = do
   let bytes = sum (map (BS.length . snd) releaseFiles)
-      wanted = appEntry release (maybe "" fst (placeInstall places)) (fromIntegral ((bytes + 1023) `div` 1024))
+      wanted = appEntry (maybe OneUser (const EveryUser) (placeDaemon places)) release (maybe "" fst (placeInstall places)) (fromIntegral ((bytes + 1023) `div` 1024))
   there <- mapM (readValue (placeUninstallKey places) . fst) wanted
   pure (there == map (Just . snd) wanted)
 
@@ -727,7 +880,7 @@ testInstall =
             `andThen` assertEqual "Path" (Just (expandingValue (T.intercalate ";" ["%USERPROFILE%\\.nix-profile\\bin", binOf base, "C:\\mine", "%X%"]))) path
             `andThen` assertEqual "listed" True listed
             `andThen` assertEqual "broadcasts" 1 broadcasts
-            `andThen` assertEqual "again" (Right ([PlaceRelease release (base </> "release") root], Finished)) again,
+            `andThen` assertEqual "again" (Right ([PlaceRelease release (base </> "release") root Unserved], Finished)) again,
       runTestM "an install over one of the script's puts its release there and removes uninstall.ps1" . onRelease "over" $ \base places -> do
         let root = base </> "install"
         writeFiles root olderFiles
@@ -777,7 +930,7 @@ testInstall =
         machine <- machineAt (const (pure ())) places
         done <-
           holding (base </> "release\\share\\nova-nix\\nix\\fetchurl.nix") fILE_SHARE_NONE $
-            machinePerform machine (PlaceRelease release (base </> "release") root)
+            machinePerform machine (PlaceRelease release (base </> "release") root Unserved)
         files <- filesIn root
         arriving <- Dir.doesPathExist (root </> "next")
         pure $
@@ -823,7 +976,7 @@ testInstall =
         writeFiles root olderFiles
         machine <- machineAt (const (pure ())) places
         Dir.removeFile (base </> "release\\NOTICE")
-        done <- machinePerform machine (PlaceRelease release (base </> "release") root)
+        done <- machinePerform machine (PlaceRelease release (base </> "release") root Unserved)
         files <- filesIn root
         pure $
           assertEqual "refused" True (either ("no longer has NOTICE" `T.isInfixOf`) (const False) done)
@@ -864,6 +1017,214 @@ testInstall =
     addsToPath = \case
       AddToPath _ -> True
       _ -> False
+
+-- ---------------------------------------------------------------------------
+-- An install for every user
+-- ---------------------------------------------------------------------------
+
+-- | A service of the test's own: the command line it is registered with, where
+-- it is, the release it runs, where it runs, and whether it starts.
+data TestService = TestService
+  { registeredAs :: IORef (Maybe String),
+    runningAs :: IORef (Maybe Text),
+    starts :: IORef Bool
+  }
+
+-- | The release that a program of the test's is.
+releaseIn :: FilePath -> IO Text
+releaseIn program =
+  (\held -> if held == "this release" then "nova-nix 1.2.0.0" else "nova-nix 1.1.0.0") <$> BS.readFile program
+
+-- | The places of an install for every user run from the release, with a
+-- service of the test's own.
+forEveryUserAt :: FilePath -> Places -> TestService -> Places
+forEveryUserAt base places service =
+  places
+    { placeDaemon =
+        Just
+          DaemonPlaces
+            { daemonOwnInstall = pure False,
+              daemonRegistered = readIORef (registeredAs service),
+              daemonServes = const (Right . found <$> readIORef (runningAs service)),
+              daemonSteps = \root _ _ -> stepsIn root,
+              daemonLongPathKey = testKey <> "\\long"
+            }
+    }
+  where
+    found running = FoundService (maybe NotRunning Answering running) (placeStoreDir places) defaultPoolSizes
+    stepsIn root =
+      Service
+        { disableIt = pure (Right (pure (Right ()))),
+          stopIt = do
+            ran <- readIORef (runningAs service)
+            writeIORef (runningAs service) Nothing
+            pure (Right (maybe ServiceNotRunning (const ServiceRunning) ran)),
+          setItUp = do
+            writeIORef (runningAs service) Nothing
+            writeIORef (registeredAs service) (Just (serviceCommandLine (root </> "bin\\nova-nix.exe") (base </> "nix\\store")))
+            pure (Right ()),
+          startOld = start root,
+          startNew = start root,
+          sayStopped = pure (),
+          byHand = "",
+          wholeAgain = ""
+        }
+    start root = do
+      does <- readIORef (starts service)
+      if does
+        then do
+          releaseIn (root </> "bin\\nova-nix.exe") >>= writeIORef (runningAs service) . Just
+          pure (Right ())
+        else pure (Left "it does not start")
+
+-- | Run a test on a release, with an install for every user run from it and a
+-- service that is not registered.
+onService :: String -> (FilePath -> Places -> TestService -> IO a) -> IO a
+onService name action = onRelease name $ \base places -> do
+  service <- TestService <$> newIORef Nothing <*> newIORef Nothing <*> newIORef True
+  makeKey (testKey <> "\\long")
+  writeValue testKey "Path" (expandingValue "C:\\mine")
+  action base (forEveryUserAt base places service) service
+
+-- | An older install for every user, listed and on the Path, with a service
+-- that runs it or is stopped.
+olderServed :: FilePath -> Places -> TestService -> Bool -> IO ()
+olderServed base places service running = do
+  let root = base </> "install"
+  writeFiles root olderFiles
+  writeIORef (registeredAs service) (Just (serviceCommandLine (root </> "bin\\nova-nix.exe") (base </> "nix\\store")))
+  writeIORef (runningAs service) (if running then Just "nova-nix 1.1.0.0" else Nothing)
+  makeKey (placeUninstallKey places)
+  writeValue (placeUninstallKey places) "InstallLocation" (textValue (T.pack root))
+  writeValue testKey "Path" (expandingValue (T.intercalate ";" ["C:\\mine", "%USERPROFILE%\\.nix-profile\\bin", binOf base]))
+
+testDaemonInstall :: IO [Bool]
+testDaemonInstall =
+  sequence
+    [ runTestM "a first install for every user sets the service up, turns long paths on and adds to the end of the Path" . onService "daemon-first" $ \base places service -> do
+        let root = base </> "install"
+        checks <- newIORef (0 :: Int)
+        ran <- run places {placeRuns = \found program -> modifyIORef' checks (+ 1) *> placeRuns places found program}
+        checked <- readIORef checks
+        files <- filesIn root
+        listed <- listedValues places
+        path <- readValue testKey "Path"
+        long <- readValue (testKey <> "\\long") "LongPathsEnabled"
+        running <- readIORef (runningAs service)
+        again <- run places {placeInstall = Just (root, root </> "bin\\nova-nix.exe")}
+        pure $
+          assertEqual "ran" (Right (Finished, 5)) (fmap (\(steps, ended) -> (ended, length steps)) ran)
+            `andThen` assertEqual "checks of the release" 1 checked
+            `andThen` assertEqual "files" releaseFiles files
+            `andThen` assertEqual "listed" True listed
+            `andThen` assertEqual "Path" (Just (expandingValue (T.intercalate ";" ["C:\\mine", "%USERPROFILE%\\.nix-profile\\bin", binOf base]))) path
+            `andThen` assertEqual "long paths" (Just (dwordValue 1)) long
+            `andThen` assertEqual "running" (Just "nova-nix 1.2.0.0") running
+            `andThen` assertEqual "again" (Right ([], Finished)) again,
+      runTestM "a release over a service that runs is exchanged in with the service started again" . onService "daemon-over" $ \base places service -> do
+        olderServed base places service True
+        ran <- run places
+        files <- filesIn (base </> "install")
+        running <- readIORef (runningAs service)
+        pure $
+          assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "files" releaseFiles files
+            `andThen` assertEqual "running" (Just "nova-nix 1.2.0.0") running,
+      runTestM "a release over a service stopped on purpose leaves it stopped" . onService "daemon-stopped" $ \base places service -> do
+        olderServed base places service False
+        ran <- run places
+        files <- filesIn (base </> "install")
+        running <- readIORef (runningAs service)
+        pure $
+          assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "files" releaseFiles files
+            `andThen` assertEqual "running" Nothing running,
+      runTestM "a release over a service that a stopped run left takes the entry out with the exchange" . onService "daemon-unfinished" $ \base places service -> do
+        let root = base </> "install"
+        olderServed base places service False
+        Dir.createDirectory (root </> "next")
+        machine <- machineAt (const (pure ())) places
+        done <- machinePerform machine (PlaceRelease release (base </> "release") root ServedUnfinished)
+        files <- filesIn root
+        listed <- readValue (placeUninstallKey places) "InstallLocation"
+        pure $
+          assertEqual "done" (Right ()) done
+            -- The script goes with the entry that is written after.
+            `andThen` assertEqual "files" releaseFiles (filter ((/= "uninstall.ps1") . fst) files)
+            `andThen` assertEqual "not listed" Nothing listed,
+      runTestM "a release that cannot set the service up changes nothing, and leaves no folder of a first install" . onService "daemon-refused" $ \base places service -> do
+        let cannot = places {placeRuns = \_ _ -> pure (Left "it cannot")}
+        first <- run cannot
+        made <- Dir.doesPathExist (base </> "install")
+        olderServed base places service True
+        over <- run cannot
+        files <- filesIn (base </> "install")
+        -- The release is in place and its service runs an older one.
+        writeFiles (base </> "install") releaseFiles
+        setUp <- run cannot {placeInstall = Just (base </> "install", base </> "install" </> "bin\\nova-nix.exe")}
+        listed <- readValue (placeUninstallKey places) "InstallLocation"
+        running <- readIORef (runningAs service)
+        pure $
+          assertEqual "stopped" [True, True, True] (map (either (const False) (stoppedSaying "it cannot" . snd)) [first, over, setUp])
+            `andThen` assertEqual "still listed" (Just (textValue (T.pack (base </> "install")))) listed
+            `andThen` assertEqual "made" False made
+            `andThen` assertEqual "files" olderFiles files
+            `andThen` assertEqual "running" (Just "nova-nix 1.1.0.0") running,
+      runTestM "a service that does not start leaves no entry, and the next run sets it up again" . onService "daemon-start" $ \base places service -> do
+        let root = base </> "install"
+            installed = places {placeInstall = Just (root, root </> "bin\\nova-nix.exe")}
+        writeIORef (starts service) False
+        failed <- run places
+        listed <- readValue (placeUninstallKey places) "InstallLocation"
+        writeIORef (starts service) True
+        again <- run installed
+        running <- readIORef (runningAs service)
+        relisted <- listedValues places
+        pure $
+          assertEqual "stopped" True (either (const False) (stoppedSaying "it does not start" . snd) failed)
+            `andThen` assertEqual "not listed" Nothing listed
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> again)
+            `andThen` assertEqual "running" (Just "nova-nix 1.2.0.0") running
+            `andThen` assertEqual "listed" True relisted,
+      runTestM "a listed install whose service is another release loses its entry until the service starts" . onService "daemon-behind" $ \base places service -> do
+        let root = base </> "install"
+            installed = places {placeInstall = Just (root, root </> "bin\\nova-nix.exe")}
+        olderServed base places service True
+        writeFiles root releaseFiles
+        writeIORef (starts service) False
+        failed <- run installed
+        listed <- readValue (placeUninstallKey places) "InstallLocation"
+        writeIORef (starts service) True
+        again <- run installed
+        running <- readIORef (runningAs service)
+        relisted <- listedValues places
+        pure $
+          assertEqual "stopped" True (either (const False) (stoppedSaying "it does not start" . snd) failed)
+            `andThen` assertEqual "not listed" Nothing listed
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> again)
+            `andThen` assertEqual "running" (Just "nova-nix 1.2.0.0") running
+            `andThen` assertEqual "listed" True relisted,
+      runTestM "a long path setting that cannot be written is said, and the step is done" . onService "daemon-long" $ \_ places _ -> do
+        said <- newIORef []
+        let unwritable = places {placeDaemon = (\daemon -> daemon {daemonLongPathKey = testKey <> "\\absent"}) <$> placeDaemon places}
+        machine <- machineAt (\line -> modifyIORef' said (line :)) unwritable
+        done <- machinePerform machine TurnOnLongPaths
+        heard <- readIORef said
+        pure $
+          assertEqual "done" (Right ()) done
+            `andThen` assertEqual "said" True (any ("could not be turned on" `T.isInfixOf`) heard),
+      runTestM "a service that runs another program is refused" . onService "daemon-another" $ \base places service -> do
+        writeIORef (registeredAs service) (Just (serviceCommandLine "C:\\elsewhere\\nova-nix.exe" (base </> "nix\\store")))
+        ran <- run places
+        made <- Dir.doesPathExist (base </> "install")
+        pure $
+          assertEqual "refused" True (either ("does not run" `T.isInfixOf`) (const False) ran)
+            `andThen` assertEqual "made" False made
+    ]
+  where
+    stoppedSaying text = \case
+      Stopped _ _ why _ -> text `T.isInfixOf` why
+      Finished -> False
 
 #else
 

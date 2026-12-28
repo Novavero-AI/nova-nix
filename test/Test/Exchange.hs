@@ -16,6 +16,7 @@ import qualified Codec.Archive.Tar.Entry as TarEntry
 import Control.Concurrent (forkOn, myThreadId, newEmptyMVar, putMVar, takeMVar, throwTo, yield)
 import Control.Exception (AsyncException (UserInterrupt), allowInterrupt, bracket_, throwIO, try)
 import Control.Monad (unless, when)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -170,7 +171,7 @@ testExchange = do
               ],
       runTest "the service is set up again with its store and its accounts" $
         allFailures
-          [ assertEqual (T.pack (show slots)) (["daemon", "install", "--store", "store"] <> counts) (setUpArguments (FoundService Answering "store" (keptPoolSizes slots)))
+          [ assertEqual (T.pack (show slots)) (["daemon", "install", "--store", "store"] <> counts) (setUpArguments (FoundService (Answering "nova-nix 0.23.0.0") "store" (keptPoolSizes slots)))
           | (slots, counts) <-
               [ ([Slot OrdinaryPool 1, Slot OrdinaryPool 3, Slot FixedOutputPool 2], ["--build-accounts", "3", "--fixed-output-accounts", "2"]),
                 ([], [])
@@ -190,7 +191,7 @@ testExchange = do
         assertEqual
           "the commands"
           "nova-nix daemon install --store \"D:\\my nix\\store\" --build-accounts 3; Start-Service nova-nix"
-          (byHand (serviceSteps (const (pure ())) "root" running newer (FoundService Answering "D:\\my nix\\store" (keptPoolSizes [Slot OrdinaryPool 3])))),
+          (byHand (serviceSteps (const (pure ())) "root" (Just running) newer (FoundService (Answering "nova-nix 0.23.0.0") "D:\\my nix\\store" (keptPoolSizes [Slot OrdinaryPool 3])))),
       runTestM "a line that cannot be written stops neither a step nor a wait" $ do
         let full = const (throwIO refusal)
             held = userError "held"
@@ -209,10 +210,10 @@ testExchange = do
         allFailures
           [ assertEqual (T.pack (show (found, answer))) expected (serviceSays running found answer)
           | (found, answer, expected) <-
-              [(found, Right "nova-nix 0.23.0.0", Right ()) | found <- [minBound .. maxBound]]
-                <> [(found, Right "nova-nix 0.22.0.0", Left "it is nova-nix 0.22.0.0, not nova-nix 0.23.0.0") | found <- [minBound .. maxBound]]
+              [(found, Right "nova-nix 0.23.0.0", Right ()) | found <- [NotRunning, Answering "nova-nix 0.22.0.0", Silent]]
+                <> [(found, Right "nova-nix 0.22.0.0", Left "it is nova-nix 0.22.0.0, not nova-nix 0.23.0.0") | found <- [NotRunning, Answering "nova-nix 0.22.0.0", Silent]]
                 <> [ (NotRunning, Left "no answer", Left "no answer"),
-                     (Answering, Left "no answer", Left "no answer"),
+                     (Answering "nova-nix 0.23.0.0", Left "no answer", Left "no answer"),
                      (Silent, Left "no answer", Right ())
                    ]
           ],
@@ -233,7 +234,7 @@ testExchange = do
       runTestM "a service that cannot be disabled is left alone, and nothing is said of it" $ do
         let untouched :: IO a
             untouched = throwIO (userError "touched")
-            service = Service {disableIt = pure (Left "refused"), stopIt = untouched, setItUp = untouched, startOld = untouched, startNew = untouched, sayStopped = untouched, byHand = ""}
+            service = Service {disableIt = pure (Left "refused"), stopIt = untouched, setItUp = untouched, startOld = untouched, startNew = untouched, sayStopped = untouched, byHand = "", wholeAgain = ""}
         assertEqual "the outcome" (Left (Whole, "refused. Nothing was changed.")) <$> exchangeServed service Whole untouched untouched untouched,
       runTestM "an exchange puts every entry of the new release in place, or none, wherever it stops" $
         quickly exchangeIsWhole,
@@ -423,7 +424,8 @@ onMachine (Before startType state) ran (Exchange moves before _) run = do
                 startOld = start "old",
                 startNew = start "new",
                 sayStopped = pure (),
-                byHand = "the commands"
+                byHand = "the commands",
+                wholeAgain = "the way back"
               }
   outcome <- run exchanged
   (outcome,,,,) <$> readIORef folder <*> readIORef runs <*> readIORef finished <*> readIORef disabled
@@ -495,7 +497,7 @@ stoppedServiceIsSaid =
             QC.conjoin
               [ ended QC.=== False,
                 QC.property (state == CutShort || after == before),
-                QC.property (state == Whole || "the installer again with -Daemon" `T.isInfixOf` why),
+                QC.property (state == Whole || "the way back" `T.isInfixOf` why),
                 QC.property (runs == ran || any (`T.isInfixOf` why) ["is not as it was before", "may not run", "is disabled until then"]),
                 QC.property (not disabled || any (`T.isInfixOf` why) ["may be disabled", "may not run", "is disabled until then"]),
                 QC.property (runs == Just "old" || not ("runs again" `T.isInfixOf` why))
@@ -603,8 +605,12 @@ testExchangeIO = do
                 "where the script removes it, or it is another install"
                 [Right (), Right (), Right ()]
                 [ keptRemovable host install runs (makeVersion [0, 20, 0, 0])
-                | (host, install, runs) <- [(WindowsHost, OwnInstall root, own), (PosixHost, OwnInstall root, none), (WindowsHost, SharedInstall root, none)]
-                ],
+                | (host, install, runs) <- [(WindowsHost, OwnInstall root, own), (PosixHost, OwnInstall root, none), (WindowsHost, SharedInstall root, own)]
+                ]
+              `andThen` assertEqual
+                "one for every user is removed by the program too"
+                (Left True)
+                (first (\why -> all (`T.isInfixOf` why) ["self uninstall --daemon", "with -Daemon"]) (keptRemovable WindowsHost (SharedInstall root) none (makeVersion [0, 25, 0, 0]))),
       runTestM "a release without its program is refused" $
         inRoot $ do
           outcome <- installRelease (stepsFor (Right (archiveOf (filter ((/= program) . fst) newRelease)))) {checkProgram = const (pure (Right ()))} root
@@ -650,7 +656,7 @@ testExchangeIO = do
       runTestM "an install with a service gets the release that its service works with, and keeps the old one otherwise" $
         inRoot $ do
           let works = pure (Right ())
-              served start = toNew {servedBy = Just Service {disableIt = pure (Right works), stopIt = pure (Right ServiceRunning), setItUp = works, startOld = works, startNew = start, sayStopped = pure (), byHand = ""}}
+              served start = toNew {servedBy = Just Service {disableIt = pure (Right works), stopIt = pure (Right ServiceRunning), setItUp = works, startOld = works, startNew = start, sayStopped = pure (), byHand = "", wholeAgain = ""}}
           refused <- installRelease (served (pure (Left "no answer"))) root
           files <- unchanged
           outcome <- installRelease (served works) root

@@ -978,7 +978,7 @@ selfUpgradeCommand config named changes = do
                   { fillRelease = unpackRelease sayLine (downloadRelease download offer),
                     checkProgram = checkRelease release service,
                     sayWaiting = sayLine,
-                    servedBy = serviceSteps sayLine root version release <$> service,
+                    servedBy = serviceSteps sayLine root (Just version) release <$> service,
                     finishUpgrade = finish,
                     runAgain = ownAgain
                   }
@@ -990,17 +990,22 @@ selfUpgradeCommand config named changes = do
     sayLine = say . (: [])
 
 -- | @self install@: install the release that this program is part of for one
--- user of a Windows machine, or with @--store-only@ set up the store alone
+-- user of a Windows machine, or with @--daemon@ for every user, or with
+-- @--store-only@ set up the store of one user alone
 -- ("Nix.Cli.Self.Windows.InstallPlan").
 selfInstallCommand :: InstallPlan.Scope -> Confirmation -> Changes -> IO ()
 selfInstallCommand scope confirmation changes = do
   (machine, warnings) <- installMachine scope version (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
-  let planned = first (refusedWith InstallPlan.refusalText) . InstallPlan.installPlan
+  let (audience, flags) = case scope of
+        InstallPlan.StoreOnly -> (OneUser, " --store-only")
+        InstallPlan.WholeInstall OneUser -> (OneUser, "")
+        InstallPlan.WholeInstall EveryUser -> (EveryUser, " --daemon")
+      planned = first (refusedWith (InstallPlan.refusalText audience)) . InstallPlan.installPlan
       shown plan =
         SelfPlan
           { selfVerb = "install",
             selfSteps = InstallPlan.planSteps plan,
-            selfDescribe = InstallPlan.describeStep,
+            selfDescribe = InstallPlan.describeStep audience,
             selfChanges = const [],
             selfNothing = InstallPlan.nothingLines plan,
             selfNotes = InstallPlan.planNotes plan,
@@ -1008,9 +1013,7 @@ selfInstallCommand scope confirmation changes = do
             selfQuestion = InstallPlan.questionLines plan,
             selfFinished = InstallPlan.finishedLines plan,
             selfAfter = warnings >>= reportWarnings,
-            selfFlags = case scope of
-              InstallPlan.StoreOnly -> " --store-only"
-              InstallPlan.WholeInstall -> ""
+            selfFlags = flags
           }
   selfCommand confirmation changes machine () planned shown
 

@@ -855,20 +855,25 @@ command name = case name of
     CommandEntry
       { commandForms =
           Form "" "Install the release this nova-nix is part of, for one user of a Windows machine"
-            :| [Form "--store-only" "Set up the store of one user of a Windows machine"],
+            :| [ Form "--daemon" "Install it for every user of a Windows machine, from a terminal started as an administrator",
+                 Form "--store-only" "Set up the store of one user of a Windows machine"
+               ],
         commandDescription =
-          "Installs the release that the program that runs is part of, unpacked in the folder above its `bin`: it makes `C:\\nix` for your store, puts the release in `%LOCALAPPDATA%\\Programs\\nova-nix`, adds nova-nix to Installed apps, and puts `%USERPROFILE%\\.nix-profile\\bin` and the install's `bin` first in your `Path`, leaving every entry that is there as it is. It says what it would do and asks first, where Enter is yes. Without a terminal to ask in, it is refused unless `--yes` is given. Open a new terminal afterwards."
-            :| [ "A release is the program and its sandbox helper in `bin`, `share\\nova-nix` and the documents beside them, and nothing else in the folder is read. Over an install that is there, one of the installer's too, it puts its own release in place, whether that is newer, older or the same, and removes the installer's `uninstall.ps1`. Files of your own in the install's folder go with the old release. The exchange is made as `self upgrade` makes it: whole or not at all. Run from the installed program, it places no file and puts the rest right, and where nothing is left to do it says so.",
-                 "`C:\\nix` gets a protected access list: full control for you, SYSTEM and Administrators, and read and execute for Users. It is passed on to what `C:\\nix` holds, but not to a store path, which has a list of its own, nor to what a volume mounted there already holds. A new `C:\\nix` is made with it, so it never has the list the drive passes down.",
-                 "It is refused, changing nothing, where `C:\\nix` is a link or not a folder, where a file in it belongs to another account or another account may change one, where nova-nix is installed for every user of the machine, where the install's folder holds something else or is a link, and where the program that runs has no whole release to install. The owner of a file is never changed.",
+          "Installs the release that the program that runs is part of, unpacked in the folder above its `bin`. For one user it makes `C:\\nix` for your store, puts the release in `%LOCALAPPDATA%\\Programs\\nova-nix`, adds nova-nix to Installed apps, and puts `%USERPROFILE%\\.nix-profile\\bin` and the install's `bin` first in your `Path`, leaving every entry that is there as it is. It says what it would do and asks first, where Enter is yes. Without a terminal to ask in, it is refused unless `--yes` is given. Open a new terminal afterwards."
+            :| [ "With `--daemon`, from a terminal started as an administrator, `--dry-run` too, it installs for every user: the release goes in `%ProgramFiles%\\nova-nix`, Windows' long path setting is turned on, `nova-nix daemon install` makes `C:\\nix` and the service `nova-nix`, the service is started and asked which release it is, and the install is added to Installed apps and at the end of the machine's `Path`. At the end it warns where Developer Mode or Windows' long paths are off.",
+                 "Over an install for every user, a service that runs is stopped, which ends the builds it runs, and started again with the new release, as `self upgrade` does it. A service that was stopped on purpose is not started. It is refused, changing nothing, where you have an install for one user (remove it with `self uninstall`, which keeps the store) and where the service `nova-nix` runs another program or serves another store. Where `daemon install` of the new release would refuse, it stops with the service as it was and puts no other release in.",
+                 "A release is the program and its sandbox helper in `bin`, `share\\nova-nix` and the documents beside them, and nothing else in the folder is read. Over an install that is there, one of the installer's too, it puts its own release in place, whether that is newer, older or the same, and removes the installer's `uninstall.ps1`. Files of your own in the install's folder go with the old release. The exchange is made as `self upgrade` makes it: whole or not at all. Run from the installed program, it places no file and puts the rest right, and where nothing is left to do it says so.",
+                 "For one user, `C:\\nix` gets a protected access list: full control for you, SYSTEM and Administrators, and read and execute for Users. It is passed on to what `C:\\nix` holds, but not to a store path, which has a list of its own, nor to what a volume mounted there already holds. A new `C:\\nix` is made with it, so it never has the list the drive passes down.",
+                 "For one user it is refused, changing nothing, where `C:\\nix` is a link or not a folder, where a file in it belongs to another account or another account may change one, where nova-nix is installed for every user of the machine, where the install's folder holds something else or is a link, and where the program that runs has no whole release to install. The owner of a file is never changed.",
                  "`C:\\nix` may be the folder an NTFS volume is mounted in, which keeps the store on another disk. The folder and the root of the volume then both get the list. The volume must be mounted nowhere else.",
-                 "With `--store-only` it sets up `C:\\nix` and installs nothing, and where `C:\\nix` has the list already, it says so and changes nothing. After an install it warns where Developer Mode or Windows' long paths are off. Where a step fails, it says what was done and what was not, and running the command again does what is left. On Linux and macOS the installer's script installs nova-nix."
+                 "With `--store-only` it sets up `C:\\nix` and installs nothing, and where `C:\\nix` has the list already, it says so and changes nothing. After an install for one user it warns where Developer Mode or Windows' long paths are off. Where a step fails, it says what was done and what was not, and running the command again does what is left. On Linux and macOS the installer's script installs nova-nix."
                ],
         commandExamples =
           Example "Install the release, from the folder it was unpacked to." ("self" :| ["install"]) []
             :| [ Example "Say what would change, without changing anything." ("self" :| ["install", "--dry-run"]) [],
                  Example "Install without being asked." ("self" :| ["install", "--yes"]) [],
-                 Example "Set up the store and install nothing." ("self" :| ["install", "--store-only"]) []
+                 Example "Set up the store and install nothing." ("self" :| ["install", "--store-only"]) [],
+                 Example "Install for every user, from an elevated terminal." ("self" :| ["install", "--daemon"]) []
                ]
       }
   SelfUpgradeCommand ->
@@ -1270,7 +1275,7 @@ flag name = case name of
   StoreOnlyFlag ->
     long "store-only" Nothing "Set up the store and install nothing" (CommandFlag (SelfInstallCommand :| []))
   DaemonFlag ->
-    long "daemon" Nothing "Act on the install for every user of the machine" (CommandFlag (SelfUninstallCommand :| []))
+    long "daemon" Nothing "Act on the install for every user of the machine" (CommandFlag (SelfInstallCommand :| [SelfUninstallCommand]))
   RemoveStoreFlag ->
     long "remove-store" Nothing "Remove the store, your profiles and what nova-nix has fetched and downloaded too" (CommandFlag (SelfUninstallCommand :| []))
   YesFlag ->
