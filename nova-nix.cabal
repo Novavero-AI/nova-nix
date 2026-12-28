@@ -539,8 +539,11 @@ library cli
     Nix.Cli.Missing
     Nix.Cli.Reference
     Nix.Cli.Release
+    Nix.Cli.Self.Install
+    Nix.Cli.Self.Plan
     Nix.Cli.Self.Run
     Nix.Cli.Self.Uninstall
+    Nix.Cli.Self.Windows.InstallPlan
     Nix.Cli.Self.Windows.Plan
   hs-source-dirs:   cli
   default-language:  Haskell2010
@@ -569,6 +572,7 @@ library cli
   if os(windows)
     exposed-modules:
         Nix.Cli.Self.Windows
+        Nix.Cli.Self.Windows.Install
     c-sources:      cbits/nn_self_delete.c
     include-dirs:   cbits
     cc-options:     -std=c99 -Wall -Wextra -pedantic
@@ -721,6 +725,7 @@ test-suite nova-nix-test
     Test.Realise
     Test.Release
     Test.SearchPath
+    Test.SelfInstall
     Test.SelfUninstall
     Test.SlotWait
     Test.Store

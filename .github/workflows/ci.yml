@@ -6279,6 +6279,12 @@ jobs:
         shell: pwsh
         run: .github/windows-exe/check-uninstall.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1
 
+      # After the steps above, which leave no C:\nix.
+      - name: nova-nix self install --store-only sets up C:\nix and a volume mounted there
+        timeout-minutes: 10
+        shell: pwsh
+        run: .github/windows-exe/check-store.ps1 -Exe $env:RUNNER_TEMP/bin/nova-nix.exe
+
       - name: Fetch the locked package set
         shell: bash
         run: bash .github/nova-pkgs/fetch.sh "$RUNNER_TEMP/bin/nova-nix.exe" 'C:\nix\store' "$RUNNER_TEMP/nova-pkgs"

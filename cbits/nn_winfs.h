@@ -110,6 +110,15 @@ unsigned long nn_descriptor_from_sddl(const wchar_t *sddl, void **descriptor);
 unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
                                       const char **failed);
 
+/* Give the open node the DACL, protected, of the security descriptor
+ * given, and pass its entries on to everything below the node, as
+ * nn_entry_set_owner_dacl does by path.  The owner and the label stay.
+ * The handle holds READ_CONTROL and WRITE_DAC.  Returns 0, or the Win32
+ * error code of the call that failed, with *failed naming that call (a
+ * static string). */
+unsigned long nn_node_set_tree_dacl(void *node, void *descriptor,
+                                    const char **failed);
+
 /* Add JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION to the limits of the
  * job whose handle is given, keeping the others, so that a process of
  * the job that meets an unhandled exception ends with the exception's

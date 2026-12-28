@@ -1492,6 +1492,50 @@
       ]
     },
     {
+      "description": "Makes `C:\\nix` for your store, or puts the access list of one that is there right, and installs nothing. The list is protected: full control for you, SYSTEM and Administrators, and read and execute for Users. It is passed on to what `C:\\nix` holds, but not to a store path, which has a list of its own, nor to what a volume mounted there already holds. A new `C:\\nix` is made with it, so it never has the list the drive passes down. It says what it would do and asks first, where Enter is yes. Without a terminal to ask in, it is refused unless `--yes` is given. Where `C:\\nix` has the list already, it says so and changes nothing.\n\nIt is refused, changing nothing, where `C:\\nix` is a link or not a folder, where a file in it belongs to another account or another account may change one, and where nova-nix is installed for every user of the machine. The owner of a file is never changed.\n\n`C:\\nix` may be the folder an NTFS volume is mounted in, which keeps the store on another disk. The folder and the root of the volume then both get the list. The volume must be mounted nowhere else.\n\nOnly the store can be set up so far, so `--store-only` is required. The installer's script installs nova-nix, and on Linux and macOS it sets up the store too.",
+      "examples": [
+        {
+          "arguments": [
+            "self",
+            "install",
+            "--store-only"
+          ],
+          "command": "nova-nix self install --store-only",
+          "description": "Set up the store.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "self",
+            "install",
+            "--store-only",
+            "--dry-run"
+          ],
+          "command": "nova-nix self install --store-only --dry-run",
+          "description": "Say what would change, without changing anything.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "self",
+            "install",
+            "--store-only",
+            "--yes"
+          ],
+          "command": "nova-nix self install --store-only --yes",
+          "description": "Set up the store without being asked.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix self install",
+      "synopsis": [
+        {
+          "summary": "Set up the store of one user of a Windows machine",
+          "usage": "nova-nix self install --store-only"
+        }
+      ]
+    },
+    {
       "description": "Downloads the release from GitHub, checks it against the hash in the release's `SHA256SUMS`, starts it once, and then puts it in the place of the one that is installed. The store, the profiles and `nix.conf` stay as they are.\n\nIt works on the install that nova-nix runs from, where the installer put that: `%LOCALAPPDATA%\\Programs\\nova-nix` on Windows and `~/.nova-nix` elsewhere for one user, and `%ProgramFiles%\\nova-nix` for every user of a Windows machine. An install for every user of a Linux or macOS machine is upgraded by the installer, and any other the way it was installed, so both are refused.\n\nAn install for every user of a Windows machine is upgraded in a terminal started as an administrator, which `--dry-run` takes too. The service `nova-nix` is stopped, which ends the builds it runs. The new release then sets the service up for the same store, with as many build accounts as there are, and starts it. Where that fails, or the service is not the new release, the old release and its service are brought back. A service that was stopped is not started.\n\nThe exchange is made whole or not at all: where Windows refuses to move a file or a folder because a program has it open, what was moved goes back. If the machine goes off or the terminal is closed meanwhile, the next upgrade puts a whole release in, the same version too. Files of your own in the install's folder go with the old release, as they do with the installer.\n\nA nova-nix that runs meanwhile, or a terminal in the install's `bin`, does not stop the upgrade. A build that is running may fail, since it starts the other release's helpers, and can be started again. A second upgrade at the same time is refused.\n\nWith `--dry-run` it finds the release, says what it would change, and downloads no archive.",
       "examples": [
         {
@@ -2826,6 +2870,7 @@
         "nova-nix pc switch",
         "nova-nix pc rollback",
         "nova-nix pc remove",
+        "nova-nix self install",
         "nova-nix self upgrade",
         "nova-nix self uninstall"
       ],
@@ -2833,6 +2878,17 @@
       "name": "--dry-run",
       "spellings": [
         "--dry-run"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix self install"
+      ],
+      "description": "Set up the store and install nothing",
+      "name": "--store-only",
+      "spellings": [
+        "--store-only"
       ]
     },
     {
@@ -2849,9 +2905,10 @@
     {
       "argument": null,
       "commands": [
+        "nova-nix self install",
         "nova-nix self uninstall"
       ],
-      "description": "Do not ask before removing",
+      "description": "Do not ask before going on",
       "name": "--yes",
       "spellings": [
         "--yes"

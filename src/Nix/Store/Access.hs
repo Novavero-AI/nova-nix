@@ -491,6 +491,11 @@ module Nix.Store.Access
 
     -- * A store its own user keeps
     checkOwnStore,
+    OwnStoreCheck (..),
+    OwnStoreRefusal (..),
+    OwnStorePart (..),
+    ownStoreRootProtected,
+    protectOwnStoreRoot,
     storeNamesService,
 
     -- * The service's executable
@@ -669,6 +674,7 @@ import Nix.Store.Node
     accessReadAttributes,
     accessReadControl,
     accessSynchronize,
+    accessWriteDac,
     errorAccessDenied,
     errorAlreadyExists,
     errorInvalidParameter,
@@ -687,6 +693,7 @@ import Nix.Store.Node
     nodeSecurity,
     nodeVolume,
     setNodeSecurity,
+    setNodeTreeDacl,
     tryNodeAtAs,
     withChildNode,
     withChildNodeRead,
@@ -2894,18 +2901,68 @@ storeRootListing :: FilePath -> IO RootListing
 -- POSIX no store is handed over, and there is none.
 mountedVolumeAt :: FilePath -> IO (Maybe FilePath)
 
--- | Why the store whose directory is given is not this user's alone to
--- remove, or 'Nothing' where it is, or where nothing is at its root.  The
--- root, which is the directory that holds the store's, the store's directory
--- and every node below the root are owned by this user, SYSTEM or
--- Administrators and grant no other account a change, but for the entry by
--- which @nixbld@ creates entries in the store's directory
+-- | The part of a store that 'checkOwnStore' refuses, which says what puts it
+-- right.
+data OwnStorePart
+  = -- | The root, or a node below it, where no volume is mounted there.
+    OwnRoot
+  | -- | The folder a volume is mounted in.
+    MountFolder
+  | -- | The root of the volume mounted at the store's root, or a node on it.
+    OnVolume
+  | -- | The volume mounted at the store's root is at another path too.
+    VolumeElsewhere
+  | -- | What could not be read.
+    Unchecked
+  deriving (Eq, Show)
+
+-- | Why 'checkOwnStore' refuses a store, naming the node.
+data OwnStoreRefusal = OwnStoreRefusal
+  { -- | The part that is refused.
+    refusedPart :: !OwnStorePart,
+    -- | What is wrong with it.
+    refusedWhy :: !String
+  }
+  deriving (Eq, Show)
+
+-- | What 'checkOwnStore' answers.
+data OwnStoreCheck
+  = -- | Nothing is at the root, so there is no store to judge.
+    NoRootThere
+  | -- | The store is this user's alone to keep or remove.
+    OwnStore
+  | NotOwnStore !OwnStoreRefusal
+  deriving (Eq, Show)
+
+-- | Whether the store whose directory is given is this user's alone to keep
+-- or remove, or has nothing at its root, the directory that holds the
+-- store's.  It is this user's where the root, the store's directory and every
+-- node below the root are owned by this user, SYSTEM or Administrators and
+-- grant no other account a change, but for the entry by which @nixbld@
+-- creates entries in the store's directory
 -- ('securityDistrust').  The root and the store's directory are directories
 -- of their own, though the root may be the folder a volume is mounted in,
 -- which is then the volume's one path.  Links are judged as themselves and
--- not followed.  A node that cannot be read is such a reason too.  On POSIX
--- nothing is checked.
-checkOwnStore :: FilePath -> IO (Maybe String)
+-- not followed.  A node that cannot be read is a reason to refuse it too.  On
+-- POSIX nothing is checked, and the answer is 'OwnStore'.
+checkOwnStore :: FilePath -> IO OwnStoreCheck
+
+-- | Whether the root of the store whose directory is given, and the root of
+-- a volume mounted there, have the protected DACL of a store its own user
+-- keeps: full control for that user, SYSTEM and Administrators and read and
+-- execute for Users, all passed down, in any order, and no other entry.  On
+-- POSIX there is no list to write, and they do.
+ownStoreRootProtected :: FilePath -> IO Bool
+
+-- | Write the DACL 'ownStoreRootProtected' looks for to the root of the
+-- store whose directory is given, given the root of the volume that
+-- 'mountedVolumeAt' found there.  The owner stays.  With no volume, the root,
+-- which has to be a directory of its own, passes the entries on to what it
+-- holds.  With one, the volume's root and then the folder are each written
+-- alone, since a volume's root holds a folder Windows closes to every account
+-- but SYSTEM, and nothing is written unless the folder still leads to that
+-- volume.  On POSIX it does nothing.
+protectOwnStoreRoot :: Maybe FilePath -> FilePath -> IO ()
 
 -- | Whether the DACL of the root of the store whose directory is given names
 -- the service @nova-nix@, as a handover to it leaves it.  A root that is not
@@ -2916,34 +2973,83 @@ storeNamesService :: FilePath -> IO Bool
 
 checkOwnStore storeDir = do
   accounts <- StoreAccounts <$> tokenUserSid <*> (maybeToList <$> localGroupSid buildersGroupName)
-  either unreadable id <$> (try (walkOwnStore accounts storeDir) :: IO (Either IOException (Maybe String)))
+  either unreadable id <$> (try (walkOwnStore accounts storeDir) :: IO (Either IOException OwnStoreCheck))
   where
-    unreadable failure = Just (storeDir <> " cannot be checked: " <> displayException failure)
+    unreadable failure = NotOwnStore (OwnStoreRefusal Unchecked (storeDir <> " cannot be checked: " <> displayException failure))
+
+ownStoreRootProtected storeDir = do
+  wanted <- map grantEntry . (`accessGrants` StateAccess) <$> ownRootAccounts
+  let root = takeDirectory storeDir
+      protected path = maybe False (matches wanted) <$> entrySecurity path
+  mounted <- mountedVolumeAt root
+  and <$> traverse protected (root : maybeToList mounted)
+  where
+    matches wanted descriptor =
+      daclProtected descriptor && case dsDacl =<< parseSecurityDescriptor descriptor of
+        Just entries -> length entries == length wanted && all (`elem` entries) wanted
+        Nothing -> False
+
+protectOwnStoreRoot mounted storeDir = do
+  accounts <- ownRootAccounts
+  withSddlDescriptor (accessSddl accounts StateAccess) $ \descriptor ->
+    withNodeAtAs writing root $ \folder -> case mounted of
+      Nothing -> do
+        ofItsOwn root folder root
+        setNodeTreeDacl root folder descriptor
+      Just volume -> do
+        leads <- volumeLedToBy root folder
+        unless (leads == Just volume) $
+          ioError (userError (volume <> " is no longer mounted at " <> root <> ", and nothing was written"))
+        withNodeAtAs writing volume $ \top -> do
+          ofItsOwn volume top ("the root of the volume mounted at " <> root)
+          setNodeSecurity volume top descriptor
+        setNodeSecurity root folder descriptor
+  where
+    root = takeDirectory storeDir
+    writing = accessReadControl .|. accessWriteDac .|. accessReadAttributes
+    ofItsOwn path node named = do
+      kind <- kindOfAttributes . niAttributes <$> nodeInfo path node
+      unless (kind == TreeDirectory) $
+        ioError (userError (named <> " is not a directory of its own"))
+
+-- | The accounts of a store its own user keeps, which has no build accounts
+-- to grant at its root.
+ownRootAccounts :: IO StoreAccounts
+ownRootAccounts = (`StoreAccounts` []) <$> tokenUserSid
 
 storeNamesService storeDir = do
   security <- (>>= parseSecurityDescriptor) <$> entrySecurity (takeDirectory storeDir)
   pure (maybe False (any (entryMayName novaNixServiceSid)) (dsDacl =<< security))
 
 -- | 'checkOwnStore' for the accounts given, with its failures to read thrown.
-walkOwnStore :: StoreAccounts -> FilePath -> IO (Maybe String)
+walkOwnStore :: StoreAccounts -> FilePath -> IO OwnStoreCheck
 walkOwnStore accounts storeDir = do
   -- The root itself is asked for, so that a link that leads nowhere is there.
   there <- (True <$ getFileAttributes root) `catchIOError` \failure -> if isDoesNotExistError failure then pure False else ioError failure
-  if not there
-    then pure Nothing
-    else do
+  if there
+    then maybe OwnStore NotOwnStore <$> firstRefusal
+    else pure NoRootThere
+  where
+    firstRefusal = do
       mounted <- mountedVolumeAt root
       atRoot <- rootItself (isJust mounted)
       case (atRoot, mounted) of
-        (Just refused, _) -> pure (Just refused)
-        (Nothing, Nothing) -> withNodeAtAs (listing True) root $ \node -> below Nothing root node
+        (Just refused, _) -> at (if isJust mounted then MountFolder else OwnRoot) (pure (Just refused))
+        (Nothing, Nothing) -> at OwnRoot (withNodeAtAs (listing True) root (below Nothing root))
         (Nothing, Just volume) -> do
-          others <- filter (not . sameDirectory root) <$> volumePaths volume
-          if null others
-            then withNodeAtAs (listing True) volume $ \node ->
-              judged StateAccess volume node >>= maybe (below (Just volumeSystemFolder) volume node) (pure . Just)
-            else pure (Just ("the volume mounted at " <> root <> " is also at " <> intercalate ", " others))
-  where
+          onVolume <- at OnVolume . withNodeAtAs (listing True) volume $ \node ->
+            judged StateAccess ("the root of the volume mounted at " <> root) node
+              >>= maybe (below (Just volumeSystemFolder) root node) (pure . Just)
+          -- The volume's other paths come last, since what its root holds is
+          -- put right through one of them.
+          maybe (at VolumeElsewhere (elsewhere volume)) (pure . Just) onVolume
+    at part = fmap (fmap (OwnStoreRefusal part))
+    elsewhere volume = do
+      others <- filter (not . sameDirectory root) <$> volumePaths volume
+      pure $
+        if null others
+          then Nothing
+          else Just ("the volume mounted at " <> root <> " is also at " <> intercalate ", " others)
     root = takeDirectory storeDir
     storeName = Windows.takeFileName storeDir
     -- The root, opened as itself: a directory of its own, or the folder a
@@ -3032,17 +3138,24 @@ storeRootListing store = case handoverLayout store of
 foreign import ccall safe "nn_winfs.h nn_mount_point_volume"
   c_nn_mount_point_volume :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
 
-mountedVolumeAt folder = do
-  leads <- tryJust (guard . isDoesNotExistError) (withNodeAtAs accessReadAttributes folder target)
-  case leads of
-    Right (Just leadsTo) | namesVolumeRoot leadsTo -> mountedVolumeRoot leadsTo <$> mountManagerVolume folder
-    _ -> pure Nothing
+mountedVolumeAt folder =
+  tryNodeAtAs accessReadAttributes folder (volumeLedToBy folder) >>= either unopened pure
   where
-    target node = do
-      linked <- nodeIsLink folder node
-      case linked of
-        NodeIsLink -> Just <$> nodeLinkTarget folder node
-        NodeIsNoLink -> pure Nothing
+    unopened failure@(_, code)
+      | code `elem` [errorFileNotFound, errorPathNotFound] = pure Nothing
+      | otherwise = failNode folder failure
+
+-- | 'mountedVolumeAt' of the folder whose node is given.
+volumeLedToBy :: FilePath -> Node -> IO (Maybe FilePath)
+volumeLedToBy folder node = do
+  linked <- nodeIsLink folder node
+  case linked of
+    NodeIsNoLink -> pure Nothing
+    NodeIsLink -> do
+      leadsTo <- nodeLinkTarget folder node
+      if namesVolumeRoot leadsTo
+        then mountedVolumeRoot leadsTo <$> mountManagerVolume folder
+        else pure Nothing
 
 -- | The volume the mount manager says is mounted in the folder, by the
 -- volume's name.  It fails for a folder that is none of its mount points.
@@ -3947,7 +4060,11 @@ storeRootListing _ = pure UsersListRoot
 
 mountedVolumeAt _ = pure Nothing
 
-checkOwnStore _ = pure Nothing
+checkOwnStore _ = pure OwnStore
+
+ownStoreRootProtected _ = pure True
+
+protectOwnStoreRoot _ _ = pure ()
 
 storeNamesService _ = pure False
 

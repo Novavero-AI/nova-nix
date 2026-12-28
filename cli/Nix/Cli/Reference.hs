@@ -126,6 +126,7 @@ data CommandName
   | PcRollbackCommand
   | PcHistoryCommand
   | PcRemoveCommand
+  | SelfInstallCommand
   | SelfUpgradeCommand
   | SelfUninstallCommand
   deriving (Eq, Ord, Show, Enum, Bounded)
@@ -226,6 +227,7 @@ commandWords name = case name of
   PcRollbackCommand -> ["pc", "rollback"]
   PcHistoryCommand -> ["pc", "history"]
   PcRemoveCommand -> ["pc", "remove"]
+  SelfInstallCommand -> ["self", "install"]
   SelfUpgradeCommand -> ["self", "upgrade"]
   SelfUninstallCommand -> ["self", "uninstall"]
 
@@ -849,6 +851,21 @@ command name = case name of
                  Example "Give back what was changed by hand since, too." ("pc" :| ["remove", "--force"]) []
                ]
       }
+  SelfInstallCommand ->
+    CommandEntry
+      { commandForms = Form "--store-only" "Set up the store of one user of a Windows machine" :| [],
+        commandDescription =
+          "Makes `C:\\nix` for your store, or puts the access list of one that is there right, and installs nothing. The list is protected: full control for you, SYSTEM and Administrators, and read and execute for Users. It is passed on to what `C:\\nix` holds, but not to a store path, which has a list of its own, nor to what a volume mounted there already holds. A new `C:\\nix` is made with it, so it never has the list the drive passes down. It says what it would do and asks first, where Enter is yes. Without a terminal to ask in, it is refused unless `--yes` is given. Where `C:\\nix` has the list already, it says so and changes nothing."
+            :| [ "It is refused, changing nothing, where `C:\\nix` is a link or not a folder, where a file in it belongs to another account or another account may change one, and where nova-nix is installed for every user of the machine. The owner of a file is never changed.",
+                 "`C:\\nix` may be the folder an NTFS volume is mounted in, which keeps the store on another disk. The folder and the root of the volume then both get the list. The volume must be mounted nowhere else.",
+                 "Only the store can be set up so far, so `--store-only` is required. The installer's script installs nova-nix, and on Linux and macOS it sets up the store too."
+               ],
+        commandExamples =
+          Example "Set up the store." ("self" :| ["install", "--store-only"]) []
+            :| [ Example "Say what would change, without changing anything." ("self" :| ["install", "--store-only", "--dry-run"]) [],
+                 Example "Set up the store without being asked." ("self" :| ["install", "--store-only", "--yes"]) []
+               ]
+      }
   SelfUpgradeCommand ->
     CommandEntry
       { commandForms =
@@ -1035,6 +1052,7 @@ data FlagName
   | ToFlag
   | OlderThanFlag
   | DryRunFlag
+  | StoreOnlyFlag
   | RemoveStoreFlag
   | YesFlag
   | RecursiveFlag
@@ -1240,11 +1258,13 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfUpgradeCommand, SelfUninstallCommand]))
+    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
+  StoreOnlyFlag ->
+    long "store-only" Nothing "Set up the store and install nothing" (CommandFlag (SelfInstallCommand :| []))
   RemoveStoreFlag ->
     long "remove-store" Nothing "Remove the store, your profiles and what nova-nix has fetched and downloaded too" (CommandFlag (SelfUninstallCommand :| []))
   YesFlag ->
-    long "yes" Nothing "Do not ask before removing" (CommandFlag (SelfUninstallCommand :| []))
+    long "yes" Nothing "Do not ask before going on" (CommandFlag (SelfInstallCommand :| [SelfUninstallCommand]))
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->

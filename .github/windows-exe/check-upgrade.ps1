@@ -18,13 +18,14 @@
   show the release, and the installer's own uninstaller has to remove
   everything.
 
-  An install for every user runs the daemon as a service.  After every upgrade,
-  the service has to run the release that is then installed, with the build
-  accounts and the nix.conf there were, and start with Windows.  An upgrade
-  whose service cannot listen has to bring the old release and its service back,
-  and Windows, which plans to start the service that failed again, must not do so
-  meanwhile.  One that was cut short leaves the service stopped and disabled, and
-  the next one sets it up and leaves it stopped.
+  An install for every user runs the daemon as a service, and refuses a store of
+  the user's own.  After every upgrade, the service has to run the release that
+  is then installed, with the build accounts and the nix.conf there were, and
+  start with Windows.  An upgrade whose service cannot listen has to bring the
+  old release and its service back, and Windows, which plans to start the
+  service that failed again, must not do so meanwhile.  One that was cut short
+  leaves the service stopped and disabled, and the next one sets it up and
+  leaves it stopped.
 
 .PARAMETER Release
   The folder with the bin and share of the nova-nix to install.
@@ -159,6 +160,17 @@ $hash = (Get-FileHash -LiteralPath "$unpacked.zip").Hash.ToLowerInvariant()
 Install-Release
 $version = "$(& $program --version)" -replace '^nova-nix '
 Assert-Service $version
+
+# The store of an install for every user is its service's, so no user sets up
+# one of their own beside it.
+if ($EveryUser) {
+  $output = @(& $program self install --store-only --yes 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  Write-Host "> nova-nix self install --store-only --yes`n$output`n"
+  Assert-Equal 'the exit code of self install --store-only' 1 $LASTEXITCODE
+  if (-not $output.Contains('nova-nix is installed for every user of this machine, and its store belongs to its service')) {
+    throw 'nova-nix self install does not say that nova-nix is installed for every user'
+  }
+}
 
 # The release to upgrade to, as it is published.
 Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v$To/$archive.zip" -OutFile (Join-Path $work 'published.zip')

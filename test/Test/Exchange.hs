@@ -97,8 +97,8 @@ testExchange = do
         allFailures
           [ assertEqual (T.pack (unwords args)) (Left expected) (Cli.optCommand <$> Cli.parseArgs args)
           | (args, expected) <-
-              [ (["self"], "self: expected a subcommand (upgrade, uninstall)"),
-                (["self", "update"], "unknown self subcommand: update (expected: upgrade, uninstall)"),
+              [ (["self"], "self: expected a subcommand (install, upgrade, uninstall)"),
+                (["self", "update"], "unknown self subcommand: update (expected: install, upgrade, uninstall)"),
                 (["upgrade"], "unknown argument: upgrade (run nova-nix --help for usage)")
               ]
           ],

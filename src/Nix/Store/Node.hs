@@ -78,6 +78,7 @@ module Nix.Store.Node
 
     -- * Changing a node
     setNodeSecurity,
+    setNodeTreeDacl,
     setNodeCaseSensitivity,
     ReadOnlyAttribute (..),
     setNodeReadOnly,
@@ -247,6 +248,9 @@ foreign import ccall safe "nn_winfs.h nn_node_security"
 
 foreign import ccall safe "nn_winfs.h nn_node_set_security"
   c_nn_node_set_security :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_set_tree_dacl"
+  c_nn_node_set_tree_dacl :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_node_is_link"
   c_nn_node_is_link :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
@@ -797,6 +801,13 @@ nodeCaseSensitivity path (Node handle) = alloca $ \sensitiveOut -> do
 setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
 setNodeSecurity path (Node handle) descriptor =
   nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)
+
+-- | Give a node the DACL of a security descriptor, protected, and pass its
+-- entries on to everything below the node, which takes as long as the tree
+-- is large.  The owner stays.
+setNodeTreeDacl :: FilePath -> Node -> Ptr () -> IO ()
+setNodeTreeDacl path (Node handle) descriptor =
+  nodeCall path "nn_node_set_tree_dacl" (c_nn_node_set_tree_dacl handle descriptor)
 
 -- | Make the directory a node is one that holds names that differ in case
 -- only as distinct entries, or not, which NTFS allows of a directory with

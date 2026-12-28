@@ -10,6 +10,10 @@ module Nix.Cli.Self.Windows
     thisMachine,
     finishSelfDelete,
 
+    -- * What the install looks at too
+    everyUserMarks,
+    storeDirectory,
+
     -- * A machine at places of its own
     installAt,
     Places (..),
@@ -39,10 +43,10 @@ import Foreign.Storable (peek)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (UnsatisfiedConstraints))
 import Nix.Cli.Exchange (binFolder, lockName, patiently, programEntry, uninstallerName)
+import Nix.Cli.Self.Plan (EveryUser, everyUserOf)
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.Windows.Plan
-  ( EveryUser,
-    Folder (..),
+  ( Folder (..),
     Found (..),
     Kept (..),
     PathFound (..),
@@ -55,7 +59,6 @@ import Nix.Cli.Self.Windows.Plan
     UserFolders (..),
     binPathEntry,
     emptiedFolders,
-    everyUserOf,
     insideFolder,
     linkHop,
     offDriveFolders,
@@ -78,7 +81,7 @@ import Nix.Pc.Win32 (Hive (..), keyThereIn, readValue, removeKeyTree, removeValu
 import Nix.Pc.Windows (readRecord, userPlaces, withPc)
 import Nix.Profile.Generation (ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
 import qualified Nix.Profile.Generation as Profile
-import Nix.Store.Access (checkOwnStore, mountedVolumeAt, storeNamesService)
+import Nix.Store.Access (OwnStoreCheck (..), OwnStoreRefusal (..), checkOwnStore, mountedVolumeAt, storeNamesService)
 import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..), attributeDirectory, kindOfAttributes)
 import Numeric (showHex)
@@ -159,7 +162,6 @@ thisMachine say = do
     Left why -> pure (Left why)
     Right localAppData -> do
       program <- getExecutablePath >>= Dir.canonicalizePath
-      programFiles <- lookupEnv "ProgramW6432"
       listed <- listedFolder uninstallKey
       profile <- lookupEnv "USERPROFILE"
       (root, running) <- installAt localAppData listed program
@@ -172,19 +174,23 @@ thisMachine say = do
             placeVariables = Map.fromList [(AnyCase "USERPROFILE", T.pack folder) | Just folder <- [profile]],
             placeFolders = readUserFolders,
             placeProgram = running,
-            placeEveryUser = everyUser ((</> "nova-nix") <$> programFiles),
+            placeEveryUser = everyUserMarks,
             placeSettings = pcSettings,
             placeTellPath = tellSettingsChanged "Environment"
           }
   where
     localAppDataFolder = Profile.localAppDataFolder >>= either (pure . Left) (fmap Right . OP.decodeFS)
-    everyUser folder =
-      everyUserOf
-        [ serviceInstalled,
-          maybe (pure False) Dir.doesDirectoryExist folder,
-          keyThereIn MachineHive uninstallKey,
-          storeNamesService storeDirectory `catch` \(_ :: IOException) -> pure False
-        ]
+
+-- | Whether this machine has a mark of an install for every user.
+everyUserMarks :: IO EveryUser
+everyUserMarks = do
+  folder <- fmap (</> "nova-nix") <$> lookupEnv "ProgramW6432"
+  everyUserOf
+    [ serviceInstalled,
+      maybe (pure False) Dir.doesDirectoryExist folder,
+      keyThereIn MachineHive uninstallKey,
+      storeNamesService storeDirectory `catch` \(_ :: IOException) -> pure False
+    ]
 
 -- | Where nova-nix keeps the user's files, as the commands that write them
 -- find those places.
@@ -350,7 +356,11 @@ storeAt storeDir fate =
     Just _ -> case fate of
       -- One that stays and cannot be looked at is there.
       KeepStore -> present `catch` \(_ :: IOException) -> pure StoreThere
-      RemoveStore -> checkOwnStore storeDir >>= maybe present (pure . StoreNotOurs . T.pack)
+      RemoveStore ->
+        checkOwnStore storeDir >>= \case
+          NoRootThere -> pure NoStoreRoot
+          OwnStore -> present
+          NotOwnStore refusal -> pure (StoreNotOurs (T.pack (refusedWhy refusal)))
   where
     present = maybe RootWithoutStore (const StoreThere) <$> kindAt storeDir
 
