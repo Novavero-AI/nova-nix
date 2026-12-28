@@ -34,6 +34,7 @@ module Nix.Pc.Win32
     tellSettingsChanged,
     setMouse,
     isElevatedHalf,
+    isLimitedHalf,
   )
 where
 
@@ -240,14 +241,26 @@ setMouse (threshold1, threshold2, speed) =
 -- started as administrator by a user who otherwise has the limited half.
 -- Where there is no split, there is no other half, and it is not.
 isElevatedHalf :: IO Bool
-isElevatedHalf = alloca $ \kindOut -> alloca $ \sizeOut -> do
-  failIf_ (== 0) "GetTokenInformation" (c_GetTokenInformation ownToken tokenElevationType kindOut (fromIntegral (sizeOf fullHalf)) sizeOut)
-  (== fullHalf) <$> peek kindOut
+isElevatedHalf = (== fullHalf) <$> elevationType
+  where
+    fullHalf = 2
+
+-- | Whether the process is the limited half of an administrator's split
+-- token, so that the same account has a full one to be asked for.
+isLimitedHalf :: IO Bool
+isLimitedHalf = (== limitedHalf) <$> elevationType
+  where
+    limitedHalf = 3
+
+-- | The @TOKEN_ELEVATION_TYPE@ of the process's token.
+elevationType :: IO CInt
+elevationType = alloca $ \kindOut -> alloca $ \sizeOut -> do
+  failIf_ (== 0) "GetTokenInformation" (c_GetTokenInformation ownToken tokenElevationType kindOut (fromIntegral (sizeOf (0 :: CInt))) sizeOut)
+  peek kindOut
   where
     -- What GetCurrentProcessToken gives: a handle that is always open.
     ownToken = intPtrToPtr (-4)
     tokenElevationType = 18
-    fullHalf = 2 :: CInt
 
 -- ---------------------------------------------------------------------------
 -- The calls

@@ -539,6 +539,7 @@ library cli
     Nix.Cli.Missing
     Nix.Cli.Reference
     Nix.Cli.Release
+    Nix.Cli.Self.Elevate
     Nix.Cli.Self.Install
     Nix.Cli.Self.Plan
     Nix.Cli.Self.Run
@@ -568,12 +569,17 @@ library cli
   -- floor the library holds Win32 to.  Elsewhere, Nix.Cli.Exchange reads an
   -- install's owner and sets the mode of a release's programs, with the
   -- library's floor for unix.  Nix.Cli.Self.Windows removes an install, and
-  -- cbits/nn_self_delete.c the program that runs.
+  -- cbits/nn_self_delete.c the program that runs.  cbits/nn_elevate.c has
+  -- shell32 and Windows' prompt start the program with administrator rights
+  -- (Nix.Cli.Self.Elevate), with COM from ole32.
   if os(windows)
     exposed-modules:
         Nix.Cli.Self.Windows
         Nix.Cli.Self.Windows.Install
-    c-sources:      cbits/nn_self_delete.c
+    c-sources:      cbits/nn_elevate.c cbits/nn_self_delete.c
+    extra-libraries:
+        ole32
+        shell32
     include-dirs:   cbits
     cc-options:     -std=c99 -Wall -Wextra -pedantic
     build-depends:

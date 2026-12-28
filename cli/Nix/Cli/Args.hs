@@ -1,3 +1,5 @@
+{-# LANGUAGE LambdaCase #-}
+
 -- | The command line's grammar: the argument vector parsed into the
 -- command to run and the flags that shape it.
 --
@@ -38,6 +40,7 @@ module Nix.Cli.Args
     JsonLayout (..),
     parseArgs,
     parseArgsMatching,
+    commandQuestion,
   )
 where
 
@@ -291,6 +294,14 @@ data Command
     CmdHelp
   | CmdVersion
   deriving (Eq, Show)
+
+-- | For a command that asks before it changes anything, whether it was told
+-- not to.  A dry run changes nothing and asks nothing.
+commandQuestion :: Command -> Maybe Confirmation
+commandQuestion = \case
+  CmdSelfInstall _ confirmation MakeChanges -> Just confirmation
+  CmdSelfUninstall _ _ confirmation MakeChanges -> Just confirmation
+  _ -> Nothing
 
 -- | What @init@ is given.
 data InitArgs = InitArgs

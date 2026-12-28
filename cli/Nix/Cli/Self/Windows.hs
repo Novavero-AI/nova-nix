@@ -43,6 +43,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, toList, traverse_)
+import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -59,7 +60,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (UnsatisfiedConstraints))
 import Nix.Cli.Exchange (InstallState (..), binFolder, everyUserFolder, installState, lockName, nextName, oneUserFolder, patiently, programEntry, servedStore, uninstallerName)
 import Nix.Cli.Self.Plan (EveryUser (..), everyUserOf)
-import Nix.Cli.Self.Run (Machine (..))
+import Nix.Cli.Self.Run (Machine (..), Rights (..))
 import Nix.Cli.Self.Windows.Plan
   ( Audience (..),
     Folder (..),
@@ -85,11 +86,12 @@ import Nix.Cli.Self.Windows.Plan
     profilePathEntry,
     refusalText,
     sameFolderPath,
+    unreadChanges,
     userFolders,
   )
 import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Daemon.Service (serviceName)
-import Nix.Daemon.ServiceInstall (Removal (..), actAsAdministrators, describeUninstall, planUninstall, registeredCommand, sameDirectory, serviceInstalled, uninstallService)
+import Nix.Daemon.ServiceInstall (Removal (..), describeUninstall, planUninstall, registeredCommand, sameDirectory, serviceInstalled, uninstallService)
 import Nix.Fetch.Cache (downloadCacheName)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, readCacheHome)
 import Nix.Logger (Logger, plainLogger)
@@ -100,7 +102,7 @@ import Nix.Pc.Registry (valueText, withText)
 import Nix.Pc.Run (Purpose (..))
 import Nix.Pc.State (State (..), heldItems)
 import Nix.Pc.User (userSessionRefusal)
-import Nix.Pc.Win32 (Hive (..), keyThereIn, readValueIn, removeKeyTreeIn, removeValueIn, tellSettingsChanged, writeValueIn)
+import Nix.Pc.Win32 (Hive (..), keyThereIn, peekValueIn, readValueIn, removeKeyTreeIn, removeValueIn, tellSettingsChanged, writeValueIn)
 import Nix.Pc.Windows (PcPlaces (..), removeRecord, userPlaces, withPcSession)
 import Nix.Profile.Generation (Changes (..), ProfileEnvironment (..), StateHome (..), readHome, readProfileEnvironment, stateDirectory)
 import Nix.Store.Access (OwnStoreCheck (..), OwnStoreRefusal (..), checkOwnStore, mountedVolumeAt, storeNamesService)
@@ -146,6 +148,8 @@ data Places = Places
     placeProgram :: !FilePath,
     -- | Whether there is an install for the other 'Audience'.
     placeOtherInstall :: !(IO Bool),
+    -- | The rights of this process.
+    placeRights :: !Rights,
     -- | The service, where the install is one that has it.
     placeService :: !(Maybe DaemonService),
     -- | Where @nova-nix pc@ keeps the user's settings, or why that cannot be
@@ -181,6 +185,11 @@ daemonService =
       NotInstalled _ _ passedOver -> passedOver
       Removed _ _ passedOver -> passedOver
 
+-- | The service as a process without rights knows it: by its registration
+-- alone, since what taking it down changes takes rights to read.
+unreadService :: DaemonService
+unreadService = daemonService {serviceChanges = \_ -> Right . unreadChanges <$> registeredCommand}
+
 -- | The folder of an install and the running program as the steps compare it,
 -- given the folder the installer uses, the folder the entry in Installed apps
 -- names, and the canonical path of the program.
@@ -204,14 +213,12 @@ installAt standard listed program = do
 samePlace :: FilePath -> FilePath -> IO Bool
 samePlace left right = sameFolderPath <$> Dir.canonicalizePath left <*> Dir.canonicalizePath right
 
--- | This machine, for the install of the audience given, and given where to
--- say what a step passes over or leaves.  An install for every user takes an
--- elevated process, which then acts for the machine's administrators.
-thisMachine :: Audience -> (Text -> IO ()) -> IO (Either Text UninstallMachine)
-thisMachine audience say = runExceptT $ do
-  case audience of
-    OneUser -> pure ()
-    EveryUser -> ExceptT actAsAdministrators
+-- | This machine, for the install of the audience given, and given the rights
+-- of this process and where to say what a step passes over or leaves.  Without
+-- rights the machine is looked at, and only the steps on the user's own
+-- settings can be done.
+thisMachine :: Audience -> Rights -> (Text -> IO ()) -> IO (Either Text UninstallMachine)
+thisMachine audience rights say = runExceptT $ do
   (root, running) <- ExceptT (findInstall audience)
   variables <- liftIO userPathVariables
   let places =
@@ -225,6 +232,7 @@ thisMachine audience say = runExceptT $ do
             placeFolders = readUserFolders,
             placeProgram = running,
             placeOtherInstall = (== HasEveryUser) <$> everyUserMarks,
+            placeRights = rights,
             placeService = Nothing,
             placePc = userPlaces,
             placePcRefusal = userSessionRefusal,
@@ -237,7 +245,7 @@ thisMachine audience say = runExceptT $ do
         { placeHive = MachineHive,
           placeEnvironmentKey = machineEnvironmentKey,
           placeOtherInstall = oneUserInstall,
-          placeService = Just daemonService
+          placeService = Just (if rights == RightsHeld then daemonService else unreadService)
         }
 
 -- | The folder of the install of an audience and the running program, as
@@ -332,10 +340,17 @@ pcSettings places =
       sessionState session >>= traverse (heldIn session)
     heldIn session state
       | null (heldItems (stateHeld state)), isNothing (statePending state) = pure NoSettings
-      | otherwise = placePcRefusal places >>= maybe (preview session) (pure . refused)
+      | otherwise = placePcRefusal places >>= maybe (preview session) (refusedUnlessByHand session state)
     preview session = either SettingsRefused HoldsSettings <$> giveBackLeavingHandChanges session DryRun
-    refused why = SettingsRefused (why <> "; " <> remedy)
-    -- A service is taken down from an elevated window alone.
+    -- Where giving back would leave all that is held, there is nothing this
+    -- process has to change: as after the run without rights that asked for
+    -- this one, which gave back the rest.
+    refusedUnlessByHand session state why =
+      giveBackLeavingHandChanges session DryRun <&> \case
+        Right named
+          | isNothing (statePending state), length named == length (heldItems (stateHeld state)) -> SettingsKeptByHand named
+        _ -> SettingsRefused (why <> "; " <> remedy)
+    -- A service is taken down with administrator rights alone.
     remedy = case placeService places of
       Nothing -> "run this command again in a window that does not run as administrator"
       Just _ -> "run nova-nix pc remove in a window that does not, then run this again"
@@ -425,7 +440,7 @@ look places fate = do
   store <- storeAt (placeStoreDir places) $ case service of
     Right (Described [] _) -> fate
     _ -> KeepStore
-  path <- readValueIn (placeHive places) (placeEnvironmentKey places) "Path"
+  path <- peekValueIn (placeHive places) (placeEnvironmentKey places) "Path"
   listed <- listedFolder (placeHive places) (placeUninstallKey places)
   -- The entry may spell the folder another way than the steps do.
   listedAs <- for listed $ \folder -> do
@@ -440,6 +455,7 @@ look places fate = do
       { foundRoot = root,
         foundOwn = own,
         foundOtherInstall = other,
+        foundRights = placeRights places,
         foundService = service,
         foundStoreDir = placeStoreDir places,
         foundStore = store,
@@ -458,7 +474,7 @@ look places fate = do
 
 listedFolder :: Hive -> String -> IO (Maybe FilePath)
 listedFolder hive key = do
-  value <- readValueIn hive key "InstallLocation"
+  value <- peekValueIn hive key "InstallLocation"
   pure (value >>= valueText >>= nonEmptyText)
   where
     nonEmptyText text = if T.null text then Nothing else Just (T.unpack text)

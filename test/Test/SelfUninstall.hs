@@ -3,7 +3,8 @@
 
 -- | @nova-nix self uninstall@: the plans and their words
 -- ("Nix.Cli.Self.Windows.Plan"), the order they are carried out in
--- ("Nix.Cli.Self.Run") over a model of a machine, and on Windows the steps
+-- ("Nix.Cli.Self.Run") and the way to administrator rights over a model of a
+-- machine, and on Windows the steps
 -- themselves ("Nix.Cli.Self.Windows") on a folder and a registry key of the
 -- test's own.
 module Test.SelfUninstall
@@ -21,9 +22,12 @@ import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Version (makeVersion)
 import qualified Nix.Cli.Args as Cli
-import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), EveryUser (..), agreed, everyUserOf, stoppedWith)
-import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
+import Nix.Cli.Self.Elevate (Again (..), RelayRefusal (..), againArguments, readRelay, relayLine, relayRefusal)
+import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), Console (..), EveryUser (..), Input (..), agreed, everyUserOf, givenBackText, noRightsText, stoppedWith, waitsForEnter)
+import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Prompted (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
+import Nix.Cli.Self.Windows.InstallPlan (Scope (..))
 import Nix.Cli.Self.Windows.Plan
   ( Audience (..),
     Folder (..),
@@ -46,6 +50,7 @@ import Nix.Cli.Self.Windows.Plan
     insideFolder,
     linkHop,
     offDriveFolders,
+    otherAccountText,
     pathEntriesIn,
     pathWithout,
     planChanges,
@@ -57,6 +62,7 @@ import Nix.Cli.Self.Windows.Plan
     refusalText,
     refusedLines,
     uninstallPlan,
+    unreadChanges,
     userFolders,
   )
 import Nix.Daemon.BuildAccounts (Described (..))
@@ -115,6 +121,7 @@ installed =
     { foundRoot = T.unpack root,
       foundOwn = HoldsInstall,
       foundOtherInstall = False,
+      foundRights = RightsHeld,
       foundService = Right (Described [] []),
       foundStoreDir = T.unpack store,
       foundStore = StoreThere,
@@ -198,7 +205,12 @@ everyUserPlans =
     ("an install for one user alone", KeepStore, bare {foundOtherInstall = True, foundStore = StoreThere}, Left [NoInstallForEveryUser]),
     ("the store of an install for one user alone", RemoveStore, bare {foundOtherInstall = True, foundStore = StoreThere}, Left [NoInstallForEveryUser]),
     ("one for this user beside it", RemoveStore, shared {foundOtherInstall = True}, Right (takeDown : storeSteps <> programStepsFor EveryUser)),
-    ("a program in the store that is to go", RemoveStore, shared {foundProgram = FromStore Nothing}, Left [RunsFromStore EveryUser Nothing])
+    ("a program in the store that is to go", RemoveStore, shared {foundProgram = FromStore Nothing}, Left [RunsFromStore EveryUser Nothing]),
+    ("rights that Windows is still to give", KeepStore, shared {foundRights = RightsOfOwnAccount}, Right (takeDown : programStepsFor EveryUser)),
+    ("an account that is no administrator", KeepStore, shared {foundRights = RightsOfOtherAccount}, Left [NoAdministratorRights]),
+    ("settings that stay as they were changed", KeepStore, shared {foundSettings = SettingsKeptByHand ["  the file x"]}, Right (takeDown : programStepsFor EveryUser)),
+    ("a service that is read by its registration", KeepStore, shared {foundService = Right (unreadChanges (Just ()))}, Right (takeDown : programStepsFor EveryUser)),
+    ("no service registered", KeepStore, shared {foundService = Right (unreadChanges (Nothing :: Maybe ()))}, Right (programStepsFor EveryUser))
   ]
 
 -- ---------------------------------------------------------------------------
@@ -407,10 +419,85 @@ testSelfUninstall = do
             "  remove the profiles, fetches and downloads nova-nix keeps for you, and the record of nova-nix pc where nothing of yours depends on it",
             "Not done:",
             "  remove nova-nix from Installed apps",
-            "  remove the program and the folder C:\\x",
-            "To carry on, run: again"
+            "  remove the program and the folder C:\\x"
           ]
-          (stoppedWith describeStep (Just "again") (Stopped [RemoveUserState] UnlistApp "why" [RemoveProgram "C:\\x"])),
+          (stoppedWith describeStep (Stopped [RemoveUserState] UnlistApp "why" [RemoveProgram "C:\\x"])),
+      runTest "Windows is asked for rights only where steps are left to do with them" $
+        let rights = [RightsHeld, RightsOfOwnAccount, RightsOfOtherAccount]
+            courses changes steps = map (\held -> courseOf changes held steps) rights
+         in assertEqual "nothing to do" (replicate 3 NothingToDo) (courses MakeChanges ([] :: [Step]))
+              `andThen` assertEqual "a dry run" (replicate 3 SayOnly) (courses DryRun programSteps)
+              `andThen` assertEqual "a run" [DoHere, DoElevated, DoElevated] (courses MakeChanges programSteps),
+      runTest "the user's own steps come before the prompt, and each answer to it is told apart" $
+        let done step = ([step], Right ())
+            run before answer = elevate done before (["asked"], answer) :: ([Text], Elevation Text)
+            own = ["settings"]
+         in allFailures
+              [ assertEqual "yes" (["settings", "asked"], WithRights own ExitSuccess) (run own (PromptRan ExitSuccess)),
+                assertEqual "yes, and it failed" (["asked"], WithRights [] (ExitFailure 7)) (run [] (PromptRan (ExitFailure 7))),
+                assertEqual "no" (["asked"], NoRights [] Nothing) (run [] PromptDeclined),
+                assertEqual "no, once the settings are back" (["settings", "asked"], NoRights own Nothing) (run own PromptDeclined),
+                assertEqual "another account's password" (["settings", "asked"], OtherAccount own) (run own PromptOtherAccount),
+                assertEqual "no prompt" (["asked"], NoRights [] (Just "why")) (run [] (PromptFailed "why")),
+                assertEqual "a step that fails asks nothing" (["settings"], Unfinished (Stopped [] "settings" "why" [])) (elevate (\step -> ([step], Left "why")) own (["asked"], PromptDeclined))
+              ],
+      runTest "without rights it says what is true of the machine" $
+        allFailures
+          [ assertEqual "no" "nothing was changed" (noRightsText ([] :: [Step]) Nothing),
+            assertEqual "no, after the settings" "your settings are given back, and nova-nix is still installed" (noRightsText [GiveSettingsBack] Nothing),
+            assertEqual "no prompt" "error: Windows did not give administrator rights: why\nnothing was changed; run this from a terminal started as an administrator" (noRightsText ([] :: [Step]) (Just "why"))
+          ],
+      runTest "what Windows is asked to start is a relay of the same command, which asks nothing" $
+        allFailures
+          [ assertEqual (T.pack (unwords (againArguments again))) (Just (asked, againArguments again)) (readRelay (relayLine "S-1-5-21-1" again))
+              `andThen` assertEqual "the command" (Right command) (Cli.optCommand <$> Cli.parseArgs (againArguments again))
+          | (again, asked, command) <-
+              [ (InstallEveryUser, Nothing, Cli.CmdSelfInstall (WholeInstall EveryUser) AssumeYes MakeChanges),
+                (UninstallEveryUser KeepStore, Just "S-1-5-21-1", Cli.CmdSelfUninstall EveryUser KeepStore AssumeYes MakeChanges),
+                (UninstallEveryUser RemoveStore, Just "S-1-5-21-1", Cli.CmdSelfUninstall EveryUser RemoveStore AssumeYes MakeChanges),
+                (UpgradeEveryUser (makeVersion [0, 26, 0, 0]), Nothing, Cli.CmdSelfUpgrade (Just "0.26.0.0") MakeChanges)
+              ]
+          ],
+      runTest "a command line of another shape is no relay" $
+        assertEqual "none" [Nothing, Nothing] (map readRelay [[], ["self", "uninstall", "--daemon"]]),
+      runTest "a relay runs nothing without rights, or as another account than the one that has to" $
+        assertEqual
+          "refusals"
+          [Nothing, Nothing, Just AsAnotherAccount, Just WithoutRights, Just WithoutRights]
+          [ relayRefusal RightsHeld Nothing "S-1-5-21-2",
+            relayRefusal RightsHeld (Just "S-1-5-21-2") "S-1-5-21-2",
+            relayRefusal RightsHeld (Just "S-1-5-21-1") "S-1-5-21-2",
+            relayRefusal RightsOfOwnAccount Nothing "S-1-5-21-2",
+            relayRefusal RightsOfOtherAccount (Just "S-1-5-21-2") "S-1-5-21-2"
+          ],
+      runTest "rights of another account are refused with what is true of the machine" $
+        let why = "the store goes to the account that removes the install, and Windows gave the rights to another account; run this again with your own account's password, or signed in as the account that is to have the store"
+         in allFailures
+              [ assertEqual "nothing done" ("nothing was changed:\n  " <> why) (otherAccountText ([] :: [Step])),
+                assertEqual "settings given back" (why <> "\nyour settings are given back, and nova-nix is still installed") (otherAccountText [GiveSettingsBack])
+              ],
+      runTest "a run with rights that fails is followed by what was done before it" $
+        assertEqual
+          "added"
+          [Just "Before that, your settings were given back.", Nothing, Nothing]
+          [ givenBackText [GiveSettingsBack] (ExitFailure 1),
+            givenBackText [GiveSettingsBack] ExitSuccess,
+            givenBackText ([] :: [Step]) (ExitFailure 1)
+          ],
+      runTest "only self install and self uninstall ask, so only they can wait for Enter" $
+        assertEqual
+          "questions"
+          [Right (Just AskFirst), Right (Just AssumeYes), Right (Just AskFirst), Right Nothing, Right Nothing, Right Nothing]
+          (map (fmap (Cli.commandQuestion . Cli.optCommand) . Cli.parseArgs) [["self", "install"], ["self", "install", "--yes"], ["self", "uninstall", "--daemon"], ["self", "install", "--dry-run"], ["self", "uninstall", "--dry-run"], ["self", "upgrade"]]),
+      runTest "only a run that asks, alone in its console, waits for Enter" $
+        assertEqual
+          "waits"
+          [True, False, False, False]
+          [ waitsForEnter AskFirst TerminalInput OwnConsole,
+            waitsForEnter AssumeYes TerminalInput OwnConsole,
+            waitsForEnter AskFirst OtherInput OwnConsole,
+            waitsForEnter AskFirst TerminalInput SharedConsole
+          ],
       runTestM "a step that fails ends the run" $ do
         let step number = Right (if number == (2 :: Int) then Left "no" else Right ())
         pure $ case (runSteps step [1, 2, 3], runSteps step [1, 3]) of
@@ -527,6 +614,7 @@ placesIn base program =
       placeService = Nothing,
       placePc = pure (Right (pcIn base)),
       placePcRefusal = pure Nothing,
+      placeRights = RightsHeld,
       placeTellPath = pure ()
     }
 
@@ -851,6 +939,20 @@ testSelfUninstallIO = do
             `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
             `andThen` assertEqual "taken back" True (saidIn "is taken back first" ran)
             `andThen` assertEqual "given back" ("theirs", False) given,
+      runTestM "what pc remove left as changed by hand does not hold up a window that takes no change" . onFolder "window-by-hand" $ \base -> do
+        let places = (placesIn base elsewhere) {placePcRefusal = pure (Just "not from this window")}
+        switched <- installWithSettings base
+        BS.writeFile (replacedIn base) "mine now"
+        refused <- uninstallAt KeepStore places
+        -- It gives the registry value back and answers that the file stays.
+        _ <- removePc base
+        ran <- uninstallAt KeepStore places
+        given <- settingsAt base
+        pure $
+          assertEqual "switched" (Right ()) switched
+            `andThen` assertEqual "refused while there is something to give back" True (either ("not from this window" `T.isInfixOf`) (const False) refused)
+            `andThen` assertEqual "ran" (Right Finished) (snd <$> ran)
+            `andThen` assertEqual "left" ("mine now", False) given,
       runTestM "a window that takes no change of settings is refused only where there are some" . onFolder "window" $ \base -> do
         let places = (placesIn base elsewhere) {placePcRefusal = pure (Just "not from this window")}
         switched <- installWithSettings base

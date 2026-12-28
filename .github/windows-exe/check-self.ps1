@@ -34,6 +34,13 @@
   --remove-store the store stays and is the account's own, and with it C:\nix
   goes.
 
+  A run without administrator rights has Windows start the program again with
+  them. This account has them and gets no prompt, so what Windows would start
+  is started here: its output has to be in the console that asked, and its
+  exit status that of the command it ran. For a standard user a dry run has to
+  work, the program that is started without rights has to refuse, a real run
+  has to change nothing and end, and an uninstall has to be refused.
+
 .PARAMETER Release
   The folder with the bin and share of the nova-nix to install.
 
@@ -132,6 +139,69 @@ function Assert-NoLeftover([string]$Folder = $programs) {
   throw "left behind: $($left.FullName -join ', ')"
 }
 
+# Run what Windows starts for a run that asks for administrator rights, in a
+# console of its own, and hold it to its exit code and to texts that console
+# has to show. It joins the console of its parent, which is read afterwards.
+function Assert-Relayed([int]$ExitCode, [string]$Arguments, [string[]]$Says, [string]$Exe) {
+  $script = Join-Path $work 'relay.ps1'
+  $screen = Join-Path $work 'screen'
+  [IO.File]::WriteAllText($script, @'
+param([string]$Exe, [string]$Screen, [string]$Arguments)
+$ui = $Host.UI.RawUI
+$ui.BufferSize = [Management.Automation.Host.Size]::new(200, 3000)
+& $Exe self-elevated @($Arguments -split ' ')
+$status = $LASTEXITCODE
+$cells = $ui.GetBufferContents([Management.Automation.Host.Rectangle]::new(0, 0, 199, $ui.CursorPosition.Y))
+$lines = foreach ($row in 0..($cells.GetLength(0) - 1)) {
+  (-join $(foreach ($column in 0..($cells.GetLength(1) - 1)) { $cells[$row, $column].Character })).TrimEnd()
+}
+[IO.File]::WriteAllText($Screen, $lines -join "`n")
+exit $status
+'@)
+  $relay = Start-Process -FilePath pwsh -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile', '-File', "`"$script`"", '-Exe', "`"$Exe`"", '-Screen', "`"$screen`"", '-Arguments', "`"$Arguments`""
+  $output = [IO.File]::ReadAllText($screen)
+  Write-Host "> $Exe self-elevated $Arguments`n$output`n"
+  if ($relay.ExitCode -ne $ExitCode) { throw "self-elevated $Arguments exited $($relay.ExitCode), not $ExitCode" }
+  foreach ($text in $Says) {
+    if (-not $output.Contains($text)) { throw "the console does not show '$text'" }
+  }
+  # The runtime warns so where its console handler went with a console it left.
+  if ($output.Contains('console handler')) { throw 'the console shows a warning of the runtime' }
+  Remove-Item -LiteralPath $screen
+}
+
+# What the Task Scheduler answers of a task that has not run, and of one that
+# runs.
+$taskNotRun = 0x41303
+$taskRunning = 0x41301
+
+# Run the unpacked program as the standard user, and hold it to its exit code
+# and to texts it has to print. A scheduled task starts it, which works from a
+# session without a desktop too. It has two minutes to end, since a prompt for
+# rights would wait for an answer that nobody here can give.
+function Assert-StandardUser([int]$ExitCode, [string[]]$Arguments, [string[]]$Says) {
+  $out = Join-Path $public 'standard.out'
+  $task = $standard.UserName
+  $line = "/d /s /c `"`"$(Join-Path $public 'bin\nova-nix.exe')`" $Arguments > `"$out`" 2>&1`""
+  $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $line -WorkingDirectory $public
+  [void](Register-ScheduledTask -TaskName $task -Action $action -User $task -Password $standard.GetNetworkCredential().Password -RunLevel Limited)
+  Start-ScheduledTask -TaskName $task
+  $deadline = (Get-Date).AddMinutes(2)
+  do {
+    Start-Sleep -Milliseconds 200
+    $result = (Get-ScheduledTaskInfo -TaskName $task).LastTaskResult
+  } while ($result -in $taskNotRun, $taskRunning -and (Get-Date) -lt $deadline)
+  Unregister-ScheduledTask -TaskName $task -Confirm:$false
+  $output = @(if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out }) -join "`n"
+  Write-Host "> as a standard user: $Arguments`n$output`n"
+  if ($result -in $taskNotRun, $taskRunning) { throw "$Arguments as a standard user did not end within two minutes" }
+  if ($result -ne $ExitCode) { throw "$Arguments as a standard user exited $result, not $ExitCode" }
+  foreach ($text in $Says) {
+    if (-not $output.Contains($text)) { throw "$Arguments as a standard user does not say '$text'" }
+  }
+  Remove-Item -LiteralPath $out
+}
+
 # The files of a folder, by their path in it.
 function Get-Files([string]$Folder) {
   $base = (Get-Item -LiteralPath $Folder).FullName
@@ -195,7 +265,7 @@ Assert-Equal 'the Path after what changes nothing' $installed (Get-PathValue)
 
 $held = [IO.File]::Open((Join-Path $root 'share\nova-nix\nix\fetchurl.nix'), 'Open', 'Read', 'None')
 try {
-  Assert-Self 1 @('uninstall', '--yes') @('Waiting for another program to let go of', "could not remove nova-nix's files", 'Done:', 'Not done:', 'To carry on, run:')
+  Assert-Self 1 @('uninstall', '--yes') @('Waiting for another program to let go of', "could not remove nova-nix's files", 'Done:', 'Not done:', 'To carry on, run this again.')
 } finally {
   $held.Dispose()
 }
@@ -290,11 +360,36 @@ Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
 Assert-Equal "the machine's Path after the uninstall with the store" $machinePath (Get-MachinePathValue)
 Assert-NoLeftover $env:ProgramW6432
 
+# A standard user, over nothing. With User Account Control off Windows starts
+# the program for them with no more rights, which refuses with its own status,
+# the mark of a relay with ERROR_ELEVATION_REQUIRED.
+$public = Join-Path $env:PUBLIC 'nova-nix-check-self'
+Copy-Item -LiteralPath $unpacked -Destination $public -Recurse
+$password = ConvertTo-SecureString "Aa1!$([Guid]::NewGuid().ToString('N'))" -AsPlainText -Force
+$standard = [pscredential]::new('nova-check', $password)
+[void](New-LocalUser -Name $standard.UserName -Password $password)
+Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $standard.UserName
+# Performance Log Users, which Windows Server lets run as a scheduled task.
+Add-LocalGroupMember -SID 'S-1-5-32-559' -Member $standard.UserName
+Assert-StandardUser 0 @('self', 'install', '--daemon', '--dry-run') @('Nothing was changed.', 'set up the service nova-nix')
+Assert-StandardUser 0x200002E4 @('self-elevated', 'self', 'install', '--daemon', '--yes') @()
+Assert-StandardUser 1 @('self', 'install', '--daemon', '--yes') @("Windows will ask for an administrator's rights.", 'nothing was changed')
+Assert-Equal 'the nova-nix still running after that run' '' "$(Get-Process -Name nova-nix -ErrorAction SilentlyContinue | ForEach-Object Id)"
+Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
+
 # By the program of the unpacked release, over nothing.
 Assert-Self 0 @('install', '--daemon', '--dry-run') @('Nothing was changed.', 'set up the service nova-nix') $unpackedProgram
 Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
-Assert-Self 0 @('install', '--daemon', '--yes') @("nova-nix $version is installed.") $unpackedProgram
+Assert-Relayed 0 'self install --daemon --yes' @("nova-nix $version is installed.") $unpackedProgram
 Assert-InstalledForEveryUser $version
+# Asked to uninstall for another account than its own, a relay runs nothing:
+# its own status, the mark of a relay with ERROR_NOT_SAME_OBJECT.
+Assert-Relayed 0x20000678 'S-1-5-18 self uninstall --daemon --yes' @() $sharedProgram
+Assert-There @($sharedProgram, $sharedApp) $true
+Assert-Relayed 1 'self install --store-only --yes' @('nova-nix is installed for every user of this machine') $unpackedProgram
+Assert-StandardUser 1 @('self', 'uninstall', '--daemon', '--yes') @('this account is no administrator')
+Assert-There @($sharedProgram, $sharedApp) $true
+Remove-LocalUser -Name $standard.UserName
 Assert-Self 0 @('uninstall', '--daemon', '--yes', '--remove-store') @('nova-nix is uninstalled.') $sharedProgram
 Assert-Equal 'the services, accounts and groups after the last uninstall' '' ((Get-ServiceParts) -join ' ')
 Assert-There @($sharedRoot, $sharedApp, 'C:\nix') $false
@@ -302,4 +397,5 @@ Assert-Equal "the machine's Path after the last uninstall" $machinePath (Get-Mac
 Assert-NoLeftover $env:ProgramW6432
 
 Remove-Item -LiteralPath $settings -Recurse -Force
+Remove-Item -LiteralPath $public -Recurse -Force
 Remove-Item -LiteralPath $work -Recurse -Force

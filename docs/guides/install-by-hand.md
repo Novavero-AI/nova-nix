@@ -61,8 +61,8 @@ Expand-Archive nova-nix-windows-x64.zip -DestinationPath .
 .\nova-nix-windows-x64\bin\nova-nix.exe self install
 ```
 
-To install for every user of the machine, run it with `--daemon`, in a terminal
-started as an administrator:
+To install for every user of the machine, run it with `--daemon`. Windows then
+asks for an administrator's rights:
 
 ```powershell
 .\nova-nix-windows-x64\bin\nova-nix.exe self install --daemon

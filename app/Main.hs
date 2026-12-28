@@ -109,6 +109,7 @@ import Nix.Cli.Args
     Target (..),
     TrustFormat (..),
     ValueOutput (..),
+    commandQuestion,
     evaluatesPurelyByDefault,
     numberedLink,
     outLinkFor,
@@ -137,7 +138,6 @@ import Nix.Cli.Exchange
     unlinkedFolder,
     unpackRelease,
     upgradable,
-    upgradeAgain,
     upgradeByInstall,
     upgradedLines,
     wantedRelease,
@@ -160,16 +160,19 @@ import Nix.Cli.Release
     releaseName,
     saysRelease,
   )
+import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
 import Nix.Cli.Self.Install (installMachine)
-import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), agreed, questionPrompt, refusedWith, stoppedWith)
-import Nix.Cli.Self.Run (Ended (..), Machine (..), holdUnchanged, runSteps)
+import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), Input (..), agreed, carryOnText, givenBackText, noRightsText, questionPrompt, refusedWith, stoppedWith, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
 import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallMachine)
 import qualified Nix.Cli.Self.Windows.InstallPlan as InstallPlan
 import Nix.Cli.Self.Windows.Plan
   ( Audience (..),
+    Step (GiveSettingsBack),
     StoreFate (..),
     describeStep,
     finishedLines,
+    otherAccountText,
     planChanges,
     planNotes,
     planPreviewNotes,
@@ -713,9 +716,13 @@ main = do
     -- The copy that deletes an uninstalled program reads nothing and sets
     -- nothing up.
     Just finish -> finish >>= exitWith
-    Nothing -> case parseArgs args of
-      Right opts | CmdDaemonGrantDevices <- optCommand opts -> grantDevicesCommand
-      _ -> runCommand
+    Nothing -> case relayWithRights args of
+      -- The process that brings a run with administrator rights to the window
+      -- that asked for them reads and sets up nothing either.
+      Just relay -> relay >>= exitWith
+      Nothing -> case parseArgs args of
+        Right opts | CmdDaemonGrantDevices <- optCommand opts -> grantDevicesCommand
+        _ -> runCommand
 
 -- | Run every command but the one 'main' runs first.
 runCommand :: IO ()
@@ -752,7 +759,8 @@ runCommand = withUtf8Console $ \console -> do
   -- handler, which prints an "Uncaught exception" report with a backtrace.
   -- Upstream logs each as one error line and exits 1, an interrupt like any
   -- other failure.
-  handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure . handle reportDatabaseFailure $ case optCommand opts of
+  let window = maybe id keptOpen (commandQuestion (optCommand opts))
+  window . handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure . handle reportDatabaseFailure $ case optCommand opts of
     CmdEval target -> case optOutput opts of
       OutputAterm -> chosenStore >>= \store -> evalAterm config opts store openings dataDir target
       OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir target
@@ -952,7 +960,12 @@ selfUpgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
 selfUpgradeCommand config named changes = do
   install <- runningInstall
   root <- orStop (upgradable currentHost install)
-  mayUpgrade install root >>= orStop
+  -- An install for every user of a Windows machine is looked at without
+  -- rights, which Windows is asked for once there is something to do.
+  rights <- case install of
+    SharedInstall _ | currentHost == WindowsHost -> rightsFor EveryUser
+    _ -> pure RightsHeld
+  when (rights == RightsHeld) (mayUpgrade install root >>= orStop)
   when (currentHost == WindowsHost) $ do
     standard <- case install of
       SharedInstall _ -> everyUserFolder
@@ -980,6 +993,9 @@ selfUpgradeCommand config named changes = do
       offer <- findRelease download archive release >>= orStop
       case changes of
         DryRun -> dryRunReport "upgrade" (describeUpgrade currentHost install root version offer) (stateWarnings state)
+        MakeChanges | rights /= RightsHeld -> do
+          say ["This puts " <> releaseName release <> " in the place of " <> releaseName version <> ".", windowsAsksText]
+          withRights (const "") (const (pure (Right ()))) [] (UpgradeEveryUser release)
         MakeChanges -> do
           reportWarnings (stateWarnings state)
           say ["Downloading " <> releaseName release <> "."]
@@ -1011,11 +1027,13 @@ selfUpgradeCommand config named changes = do
 -- ("Nix.Cli.Self.Windows.InstallPlan").
 selfInstallCommand :: InstallPlan.Scope -> Confirmation -> Changes -> IO ()
 selfInstallCommand scope confirmation changes = do
+  rights <- case scope of
+    InstallPlan.WholeInstall audience -> rightsFor audience
+    InstallPlan.StoreOnly -> pure RightsHeld
   (machine, warnings) <- installMachine scope version (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
-  let (audience, flags) = case scope of
-        InstallPlan.StoreOnly -> (OneUser, " --store-only")
-        InstallPlan.WholeInstall OneUser -> (OneUser, "")
-        InstallPlan.WholeInstall EveryUser -> (EveryUser, " --daemon")
+  let audience = case scope of
+        InstallPlan.StoreOnly -> OneUser
+        InstallPlan.WholeInstall chosen -> chosen
       planned = first (refusedWith (InstallPlan.refusalText audience)) . InstallPlan.installPlan
       shown plan =
         SelfPlan
@@ -1029,19 +1047,21 @@ selfInstallCommand scope confirmation changes = do
             selfQuestion = InstallPlan.questionLines plan,
             selfFinished = InstallPlan.finishedLines plan,
             selfAfter = warnings >>= reportWarnings,
-            selfFlags = flags
+            selfOwn = const False,
+            selfAgain = InstallEveryUser
           }
-  selfCommand confirmation changes machine () planned shown
+  selfCommand confirmation changes rights machine () planned shown
 
 -- | @self uninstall@: remove an install of a Windows machine, the one for one
 -- user or for every user ("Nix.Cli.Self.Windows.Plan").
 selfUninstallCommand :: Audience -> StoreFate -> Confirmation -> Changes -> IO ()
 selfUninstallCommand audience fate confirmation changes = do
-  machine <- uninstallMachine audience (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
+  rights <- rightsFor audience
+  machine <- uninstallMachine audience rights (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
   let planned = first refusedLines . uninstallPlan audience fate
-      (whose, ofAudience) = case audience of
-        OneUser -> ("you", "")
-        EveryUser -> ("every user", " --daemon")
+      whose = case audience of
+        OneUser -> "you"
+        EveryUser -> "every user"
       shown plan =
         SelfPlan
           { selfVerb = "uninstall",
@@ -1054,9 +1074,11 @@ selfUninstallCommand audience fate confirmation changes = do
             selfQuestion = questionLines plan,
             selfFinished = finishedLines plan,
             selfAfter = pure (),
-            selfFlags = ofAudience <> if fate == RemoveStore then " --remove-store" else ""
+            -- The user's settings, which take no rights.
+            selfOwn = (== GiveSettingsBack),
+            selfAgain = UninstallEveryUser fate
           }
-  selfCommand confirmation changes machine fate planned shown
+  selfCommand confirmation changes rights machine fate planned shown
 
 -- | What a @self@ command that shows its plan and asks says of a plan, and
 -- the steps it has.
@@ -1077,14 +1099,19 @@ data SelfPlan step = SelfPlan
     -- | What is done after the last line of a run that changed nothing or did
     -- every step.
     selfAfter :: !(IO ()),
-    -- | The flags the command that carries on takes.
-    selfFlags :: !T.Text
+    -- | Whether a step is one that is done without rights before Windows is
+    -- asked for them.
+    selfOwn :: !(step -> Bool),
+    -- | The command that does the rest with them.
+    selfAgain :: !Again
   }
 
--- | Look, plan, ask, hold, look again and carry the plan out, given what is
--- asked, the plan or the words of its refusal, and what is said of a plan.
-selfCommand :: (Eq step) => Confirmation -> Changes -> Machine asked found step -> asked -> (found -> Either T.Text plan) -> (plan -> SelfPlan step) -> IO ()
-selfCommand confirmation changes machine asked planned shown = do
+-- | Look, plan, ask, and then carry the plan out: held and looked at again
+-- where this process has the rights for it, and by another run that has them
+-- where it has not.  It is given the rights, what is asked, the plan or the
+-- words of its refusal, and what is said of a plan.
+selfCommand :: (Eq step) => Confirmation -> Changes -> Rights -> Machine asked found step -> asked -> (found -> Either T.Text plan) -> (plan -> SelfPlan step) -> IO ()
+selfCommand confirmation changes rights machine asked planned shown = do
   -- Read before an uninstall renames the program.
   program <- getExecutablePath
   found <- machineLook machine asked
@@ -1092,45 +1119,71 @@ selfCommand confirmation changes machine asked planned shown = do
   let wording = shown plan
       steps = selfSteps wording
       name = "nova-nix self " <> selfVerb wording
-  if null steps
-    then say (selfNothing wording) >> selfAfter wording
-    else case changes of
-      DryRun -> do
-        let lined one = selfDescribe wording one : map ("  " <>) (selfChanges wording one)
-        dryRunReport (selfVerb wording) (concatMap lined steps) []
-        say (selfNotes wording)
-      MakeChanges -> do
-        when (confirmation == AskFirst) (ask name wording)
-        let step one = say [selfDescribe wording one <> "."] >> machinePerform machine one
-            -- The program that carries on, while it is where this one read it.
-            again = case upgradeAgain version program of
-              Just command -> pure (Just command)
-              Nothing -> do
-                there <- doesFileExist program
-                pure (if there then Just (carryOn program wording) else Nothing)
-            interrupted = again >>= mapM_ (TIO.hPutStrLn stderr . ("To carry on, run: " <>))
-            held = holdUnchanged machine asked (fmap (selfSteps . shown) . planned) steps >>= either (failWith . ("error: " <>)) pure
-        ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
-        case ended of
-          Finished -> say (selfFinished wording) >> selfAfter wording
-          Stopped {} -> do
-            command <- again
-            failWith ("error: " <> T.intercalate "\n" (stoppedWith (selfDescribe wording) command ended))
+      step one = say [selfDescribe wording one <> "."] >> machinePerform machine one
+      agreement asks = case confirmation of
+        AskFirst -> ask name wording asks
+        AssumeYes -> say asks
+  case courseOf changes rights steps of
+    NothingToDo -> say (selfNothing wording) >> selfAfter wording
+    SayOnly -> do
+      let lined one = selfDescribe wording one : map ("  " <>) (selfChanges wording one)
+      dryRunReport (selfVerb wording) (concatMap lined steps) []
+      say (selfNotes wording)
+    DoElevated -> do
+      agreement [windowsAsksText]
+      withRights (selfDescribe wording) step (filter (selfOwn wording) steps) (selfAgain wording)
+    DoHere -> do
+      agreement []
+      let -- Said while the program is where this run read it.
+          again = (\there -> [carryOnText | there]) <$> doesFileExist program
+          interrupted = again >>= mapM_ (TIO.hPutStrLn stderr)
+          held = holdUnchanged machine asked (fmap (selfSteps . shown) . planned) steps >>= either (failWith . ("error: " <>)) pure
+      ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
+      case ended of
+        Finished -> say (selfFinished wording) >> selfAfter wording
+        Stopped {} -> do
+          carried <- again
+          failWith ("error: " <> T.intercalate "\n" (stoppedWith (selfDescribe wording) ended <> carried))
   where
-    ask name wording = do
+    ask name wording asks = do
       terminal <- hIsTerminalDevice stdin
       unless terminal . failWith $
         "error: " <> name <> " asks before it changes anything, and there is no terminal to ask in; give --yes to go on without being asked, or --dry-run to see what it would do"
-      say (selfQuestion wording)
+      say (selfQuestion wording <> asks)
       TIO.putStr (questionPrompt (selfConsent wording))
       hFlush stdout
       -- An input that ends is no answer, which Enter is not.
       ended <- isEOF
       consented <- if ended then pure False else agreed (selfConsent wording) <$> TIO.getLine
       unless consented (failWith "nothing was changed")
-    -- The command that carries on, as PowerShell runs it.
-    carryOn program wording = "& '" <> T.replace "'" "''" (T.pack program) <> "' self " <> selfVerb wording <> selfFlags wording
     say = toStdout . mapM_ TIO.putStrLn
+
+-- | Do the user's own steps, have Windows give the rights that the rest
+-- takes to another run of the command, and exit as that run does.
+withRights :: (step -> T.Text) -> (step -> IO (Either T.Text ())) -> [step] -> Again -> IO ()
+withRights describe perform own again =
+  elevate perform own (askForRights again) >>= \case
+    WithRights done status -> do
+      for_ (givenBackText done status) (TIO.hPutStrLn stderr)
+      unless (status == ExitSuccess) (exitWith status)
+    Unfinished ended -> failWith ("error: " <> T.intercalate "\n" (stoppedWith describe ended))
+    NoRights done why -> failWith (noRightsText done why)
+    OtherAccount done -> failWith ("error: " <> otherAccountText done)
+
+-- | Run a command and, where it fails and its window would close with it,
+-- wait for Enter first ('waitsForEnter').
+keptOpen :: Confirmation -> IO a -> IO a
+keptOpen confirmation command =
+  command `catch` \status -> do
+    when (status /= ExitSuccess) $ do
+      terminal <- hIsTerminalDevice stdin
+      console <- consoleNow
+      when (waitsForEnter confirmation (if terminal then TerminalInput else OtherInput) console) $ do
+        TIO.hPutStr stderr "Press Enter to close this window."
+        hFlush stderr
+        ended <- isEOF
+        unless ended (void TIO.getLine)
+    throwIO status
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names

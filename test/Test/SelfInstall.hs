@@ -20,6 +20,7 @@ import Data.Version (Version, makeVersion)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Exchange (InstallState (..))
 import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), EveryUser (..), agreed, questionPrompt)
+import Nix.Cli.Self.Run (Rights (..))
 import Nix.Cli.Self.Windows.InstallPlan
   ( DaemonFound (..),
     Found (..),
@@ -290,6 +291,7 @@ uninstalledIn audience world = either (const world) (foldl' removed world . Unin
         { Uninstall.foundRoot = installFolder,
           Uninstall.foundOwn = maybe Uninstall.NoFolder (const Uninstall.HoldsInstall) (worldFiles world),
           Uninstall.foundOtherInstall = False,
+          Uninstall.foundRights = RightsHeld,
           Uninstall.foundService = Right (Described ["deleting the service" | isJust (worldService world)] []),
           Uninstall.foundStoreDir = store,
           Uninstall.foundStore = if worldStore world == NoRoot then Uninstall.NoStoreRoot else Uninstall.RootWithoutStore,
@@ -494,7 +496,7 @@ testSelfInstall = do
               (either (const (Left ())) (Right . nothingLines) (installPlan (everyUserFound served {daemonService = RunningService Nothing} inside))),
             assertEqual
               "an install for one user"
-              "nova-nix is installed for this user alone; remove that install with nova-nix self uninstall, which keeps the store, then run this again, and --daemon takes the store over"
+              "nova-nix is installed for one user, the account that runs this; remove that install with nova-nix self uninstall, which keeps the store, then run this again, and --daemon takes the store over"
               (refusalText EveryUser InstalledForThisUser),
             assertEqual
               "no release"
@@ -525,7 +527,7 @@ testSelfInstall = do
             said nothingLines RootProtected ["C:\\nix already has the access list of your store; nothing was changed."],
             assertEqual
               "every user"
-              "nova-nix is installed for every user of this machine, and its store belongs to its service. From a terminal started as an administrator, nova-nix self install --daemon puts this release there, and nova-nix self uninstall --daemon removes that install, after which you can set up a store of your own"
+              "nova-nix is installed for every user of this machine, and its store belongs to its service. nova-nix self install --daemon puts this release there, and nova-nix self uninstall --daemon removes that install, after which you can set up a store of your own"
               (refusalText OneUser InstalledForEveryUser)
           ],
       runTest "a question that takes nothing away takes Enter for yes" $
