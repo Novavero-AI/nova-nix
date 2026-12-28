@@ -62,10 +62,16 @@ nova-nix self upgrade VERSION
 ```
 
 On Windows a release has to have `self install`, which 0.25.0.0 and the
-releases before it do not. To go to one of them, run the installer with
-`-Version`, and with `-Daemon` for an install for every user. On Linux and
-macOS, `self upgrade` goes to them, but they have no `self upgrade` command of
-their own: to come back, run the installer again.
+releases before it do not. Version 1.9.2 of the installer goes to one of them.
+For an install for every user, add `-Daemon` and run it in a PowerShell window
+that runs as administrator:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.ps1))) -Version 0.25.0.0
+```
+
+On Linux and macOS, `self upgrade` goes to them, but they have no
+`self upgrade` command of their own: to come back, run the installer again.
 
 ## When an upgrade stops
 

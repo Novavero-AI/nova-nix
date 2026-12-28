@@ -139,12 +139,12 @@ testExchange = do
             assertEqual "to one without, for every user" ["nova-nix 0.25.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.25.0.0 has no self upgrade command. To come back, run the installer with -Daemon: https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md"] (upgradedLines (SharedInstall "shared") running (makeVersion [0, 25, 0, 0])),
             assertEqual "to the same one" ["nova-nix 0.23.0.0 is installed again, whole."] (upgradedLines own running running)
           ],
-      runTest "on Windows a release with no self install is refused, naming the installer" $
+      runTest "on Windows a release with no self install is refused, with the command that installs it" $
         let to host install = installsItself host install . makeVersion
             refusedSaying parts = first (\why -> all (`T.isInfixOf` why) parts)
          in allFailures
-              [ assertEqual "up to the last without" (Left True) (refusedSaying ["no self install command", "-Version 0.25.0.0 to the installer's script: https"] (to WindowsHost own [0, 25, 0, 0])),
-                assertEqual "for every user" (Left True) (refusedSaying ["-Version 0.20.0.0 to the installer's script with -Daemon: https"] (to WindowsHost (SharedInstall "shared") [0, 20, 0, 0])),
+              [ assertEqual "up to the last without" (Left True) (refusedSaying ["no self install command", "run in PowerShell: & ([scriptblock]::Create((irm https://", "/v1.9.2/install.ps1))) -Version 0.25.0.0"] (to WindowsHost own [0, 25, 0, 0])),
+                assertEqual "for every user" (Left True) (refusedSaying ["run in an elevated PowerShell: ", "-Version 0.20.0.0 -Daemon"] (to WindowsHost (SharedInstall "shared") [0, 20, 0, 0])),
                 assertEqual "a later one" (Right ()) (to WindowsHost own [0, 26, 0, 0]),
                 assertEqual "on POSIX" (Right ()) (to PosixHost own [0, 20, 0, 0])
               ],
