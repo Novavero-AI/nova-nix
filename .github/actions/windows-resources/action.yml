@@ -1,15 +1,14 @@
 name: Windows resources
 description: >-
-  Link the icon and the version details into the Windows executables the job
-  builds next.  cabal's Simple build type compiles no resource script, so
-  this compiles windows/nova-nix.rc with the windres GHC's toolchain ships,
-  once for each executable, and turns on the package's windows-resources
-  flag in cabal.project.local, which each cabal command of the job after this
-  step reads.  The linker merges the resource section with the manifest GHC
-  embeds, so an executable carries both
-  (.github/windows-exe/check-resources.ps1 checks that it does).  Run after
-  GHC's setup and before the first build of the executables in the job.  A
-  build outside CI leaves the flag off and links neither.
+  Link the icon, the version details and the manifest into the Windows
+  executables the job builds next.  cabal's Simple build type compiles no
+  resource script, so this compiles windows/nova-nix.rc with the windres GHC's
+  toolchain ships, once for each executable, and turns on the package's
+  windows-resources flag in cabal.project.local, which each cabal command of
+  the job after this step reads (.github/windows-exe/check-resources.ps1 checks
+  what an executable then carries).  Run after GHC's setup and before the first
+  build of the executables in the job.  A build outside CI leaves the flag off,
+  and has the manifest GHC writes and nothing else of these.
 runs:
   using: composite
   steps:

@@ -1,16 +1,24 @@
-// The resources of an executable: the icon, and the details that Windows shows
-// in the file's Properties and in Task Manager.  cabal's Simple build type
-// compiles no resource script, so CI compiles this one with GHC's windres,
-// once for each executable (.github/actions/windows-resources).  It gives the
-// executable's name as NOVA_NIX_PROGRAM, and the release as NOVA_NIX_VERSION
-// (four numbers between dots) and NOVA_NIX_VERSION_NUMBERS (the same between
-// commas).  GHC embeds the manifest on its own.
+// The resources of an executable: the icon, the details that Windows shows in
+// the file's Properties and in Task Manager, and the manifest.  cabal's Simple
+// build type compiles no resource script, so CI compiles this one with GHC's
+// windres, once for each executable (.github/actions/windows-resources).  It
+// gives the executable's name as NOVA_NIX_PROGRAM, and the release as
+// NOVA_NIX_VERSION (four numbers between dots) and NOVA_NIX_VERSION_NUMBERS
+// (the same between commas).
+//
+// The manifest stands in the place of the one GHC writes, which names no
+// Windows version.  Windows' Program Compatibility Assistant takes a program
+// without one for an old program, and says that it might not have uninstalled
+// correctly where the user answers no to an uninstall.
+#include <winuser.h>
 #include <winver.h>
 
 #define TEXT_OF(name) #name
 #define TEXT_OF_VALUE(name) TEXT_OF(name)
 
 1 ICON "nova-nix.ico"
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "nova-nix.manifest"
 
 1 VERSIONINFO
 FILEVERSION NOVA_NIX_VERSION_NUMBERS

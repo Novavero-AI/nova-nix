@@ -53,7 +53,7 @@ data-dir: data
 -- CI turns it on and compiles the objects it names from windows/nova-nix.rc
 -- (.github/actions/windows-resources), which cabal's Simple build type cannot.
 flag windows-resources
-  description: Link the icon and the version details that CI compiles into the Windows executables
+  description: Link the icon, the version details and the manifest that CI compiles into the Windows executables
   default:     False
   manual:      True
 
@@ -610,7 +610,7 @@ executable nova-nix
   c-sources:        app/out-of-heap.c
   cc-options:       -Wall -Wextra
   if os(windows) && flag(windows-resources)
-    ghc-options:    -optl-l:nova-nix.res.o
+    ghc-options:    -fno-gen-manifest -optl-l:nova-nix.res.o
 
   -- file-io reads a config file, and on Linux /proc/mounts,
   -- /proc/self/cgroup and a cgroup's cpu.max, by the bytes of its path.  0.1.1 is the first whose read does not create a
@@ -672,7 +672,7 @@ executable nova-nix-sandbox
         advapi32
         user32
     if flag(windows-resources)
-      ghc-options:  -optl-l:nova-nix-sandbox.res.o
+      ghc-options:  -fno-gen-manifest -optl-l:nova-nix-sandbox.res.o
   else
     buildable: False
 

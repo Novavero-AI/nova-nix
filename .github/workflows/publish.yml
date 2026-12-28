@@ -91,8 +91,8 @@ jobs:
           ghc-version: "9.14.2"
           cabal-version: "latest"
 
-      # The Windows executables are linked with their icon and version details,
-      # which those of the archive carry beside the manifest GHC embeds.
+      # The Windows executables are linked with their icon, version details and
+      # manifest, which those of the archive carry.
       - name: Prepare the executables' icon and details (Windows)
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-resources
