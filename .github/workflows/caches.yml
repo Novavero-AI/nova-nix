@@ -41,6 +41,7 @@ on:
       - .github/actions/cabal-store/action.yml
       - .github/actions/macos-ghc/action.yml
       - .github/actions/third-party-notices/action.yml
+      - .github/actions/windows-resources/action.yml
       - .github/executables/stage.sh
       - .github/executables/third-party-notices.sh
       - .github/executables/third-party/**
@@ -312,6 +313,12 @@ jobs:
         with:
           ghc-version: "9.14.2"
           cabal-version: "latest"
+
+      # A plan records the package's flags, and ci.yml's build job stages the
+      # Windows executables with the one that links their resources on.
+      - name: Prepare the executables' icon and details (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-resources
 
       - name: Plan the install
         run: cabal install exe:nova-nix exe:nova-nix-sandbox --dry-run

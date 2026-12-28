@@ -1,21 +1,24 @@
 <#
 .SYNOPSIS
-  Fails unless a Windows executable carries an icon and an application manifest.
+  Fails unless each Windows executable carries an icon, its version details and
+  an application manifest.
 
 .DESCRIPTION
   Maps the file's resource section as a data file, which runs nothing in it,
-  and looks for what nova-nix.exe ships with: an icon group and its images
-  (RT_GROUP_ICON and RT_ICON, which Windows shows in Installed apps,
-  Explorer and the taskbar) and the application manifest the process loader
-  reads as resource 1 (RT_MANIFEST).
+  and looks for what an executable of a release ships with: an icon group and
+  its images (RT_GROUP_ICON and RT_ICON, which Windows shows in Installed apps,
+  Explorer and the taskbar), the application manifest the process loader
+  reads as resource 1 (RT_MANIFEST), and the details that Windows shows in the
+  file's Properties and in Task Manager, with the version that nova-nix.cabal
+  names.
 
 .PARAMETER Path
-  The executable to check.
+  The executables to check. The details of each have to name it by its file name.
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)]
-  [string]$Path
+  [string[]]$Path
 )
 
 $ErrorActionPreference = 'Stop'
@@ -103,21 +106,42 @@ public static class NovaNixResources
 }
 '@
 
-$exe = (Resolve-Path -LiteralPath $Path).ProviderPath
-
-$groups = [NovaNixResources]::Count($exe, [NovaNixResources]::RT_GROUP_ICON)
-$images = [NovaNixResources]::Count($exe, [NovaNixResources]::RT_ICON)
-$manifest = [NovaNixResources]::Has($exe, [NovaNixResources]::RT_MANIFEST, [NovaNixResources]::CREATEPROCESS_MANIFEST_RESOURCE_ID)
-Write-Host "${exe}: $groups icon group(s), $images icon image(s), manifest: $manifest"
-
+$version = (Select-String -LiteralPath "$PSScriptRoot/../../nova-nix.cabal" -Pattern '^version:\s*(\S+)').Matches[0].Groups[1].Value
 $failed = $false
-if ($groups -eq 0 -or $images -eq 0) {
-  Write-Host "::error::$Path carries no icon (RT_GROUP_ICON and RT_ICON), so Windows shows its placeholder"
-  $failed = $true
-}
-if (-not $manifest) {
-  Write-Host "::error::$Path carries no application manifest (RT_MANIFEST 1)"
-  $failed = $true
+foreach ($file in $Path) {
+  $exe = (Resolve-Path -LiteralPath $file).ProviderPath
+  $program = [IO.Path]::GetFileNameWithoutExtension($exe)
+  $groups = [NovaNixResources]::Count($exe, [NovaNixResources]::RT_GROUP_ICON)
+  $images = [NovaNixResources]::Count($exe, [NovaNixResources]::RT_ICON)
+  $manifest = [NovaNixResources]::Has($exe, [NovaNixResources]::RT_MANIFEST, [NovaNixResources]::CREATEPROCESS_MANIFEST_RESOURCE_ID)
+  Write-Host "${exe}: $groups icon group(s), $images icon image(s), manifest: $manifest"
+  if ($groups -eq 0 -or $images -eq 0) {
+    Write-Host "::error::$file carries no icon (RT_GROUP_ICON and RT_ICON), so Windows shows its placeholder"
+    $failed = $true
+  }
+  if (-not $manifest) {
+    Write-Host "::error::$file carries no application manifest (RT_MANIFEST 1)"
+    $failed = $true
+  }
+  $details = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+  $numbers = '{0}.{1}.{2}.{3}' -f $details.FileMajorPart, $details.FileMinorPart, $details.FileBuildPart, $details.FilePrivatePart
+  foreach ($detail in @(
+      @('FileDescription', $details.FileDescription, $program),
+      @('InternalName', $details.InternalName, $program),
+      @('OriginalFilename', $details.OriginalFilename, "$program.exe"),
+      @('ProductName', $details.ProductName, 'nova-nix'),
+      @('CompanyName', $details.CompanyName, 'Novavero AI Inc.'),
+      @('FileVersion', $details.FileVersion, $version),
+      @('ProductVersion', $details.ProductVersion, $version),
+      @('FILEVERSION', $numbers, $version)
+    )) {
+    $name, $found, $expected = $detail
+    Write-Host "${name}: $found"
+    if ($found -cne $expected) {
+      Write-Host "::error::$file has '$found' as its $name (VERSIONINFO), not '$expected'"
+      $failed = $true
+    }
+  }
 }
 if ($failed) { exit 1 }
 # Explicit, so that a stale $LASTEXITCODE of an earlier command is not the

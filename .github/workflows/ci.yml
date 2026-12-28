@@ -573,15 +573,15 @@ jobs:
           ghc-version: ${{ steps.setup.outputs.ghc-version }}
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
 
-      # The executable staged after the tests is linked with the icon the
-      # release build links (.github/actions/windows-icon), so every pull
-      # request checks the step publish.yml runs.  The step comes before the
-      # build, the first link of the executable: on Windows an executable
+      # The executables staged after the tests are linked with the resources
+      # the release build links (.github/actions/windows-resources), so every
+      # pull request checks the step publish.yml runs.  The step comes before
+      # the build, the first link of the executables: on Windows an executable
       # already linked is not linked again for a changed -optl, since the
       # flags cannot be read back out of it.
-      - name: Prepare the executable's icon (Windows)
+      - name: Prepare the executables' icon and details (Windows)
         if: runner.os == 'Windows'
-        uses: ./.github/actions/windows-icon
+        uses: ./.github/actions/windows-resources
 
       # --enable-tests compiles the test suite under -Werror too (a bare
       # `cabal build` skips test components entirely, so test-code warnings
@@ -5557,10 +5557,10 @@ jobs:
       - name: The third-party notices
         uses: ./.github/actions/third-party-notices
 
-      - name: The executable carries its icon and manifest (Windows)
+      - name: The executables carry their icon, details and manifest (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe
+        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe, staged/bin/nova-nix-sandbox.exe
 
       # A rooted path with no drive names the store's drive, C: for the
       # default C:\nix\store, so it reads the same file from every current
@@ -6177,10 +6177,10 @@ jobs:
           ghc-version: ${{ steps.setup.outputs.ghc-version }}
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
 
-      # The executable is linked with the icon the release build links
-      # (.github/actions/windows-icon), as the Windows build job's is.
-      - name: Prepare the executable's icon
-        uses: ./.github/actions/windows-icon
+      # The executables are linked with the resources the release build links
+      # (.github/actions/windows-resources), as the Windows build job's are.
+      - name: Prepare the executables' icon and details
+        uses: ./.github/actions/windows-resources
 
       # bin/ beside share/, the layout a release archive ships, which
       # .github/executables/stage.sh lays out: the data dir Cabal compiles in
@@ -6193,9 +6193,9 @@ jobs:
         shell: bash
         run: .github/executables/stage.sh staged
 
-      - name: The executable carries its icon and manifest
+      - name: The executables carry their icon, details and manifest
         shell: pwsh
-        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe
+        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe, staged/bin/nova-nix-sandbox.exe
 
       # Kept for the 30 days a run can be re-run in: a re-run of the failed
       # Stage0 legs or of E2E (Windows) alone does not run this job again.
