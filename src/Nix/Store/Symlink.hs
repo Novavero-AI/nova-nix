@@ -27,16 +27,19 @@ module Nix.Store.Symlink
     createSymlinkOfKind,
     createSymlinkProbing,
     createSymlinkAs,
+    linkRightHint,
 
     -- * Removal
     unlinkIfExists,
   )
 where
 
-import Control.Exception (IOException, catch, try)
+import Control.Exception (catch, try)
 import Data.ByteString (ByteString)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
+import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import Nix.Store.Exclusive (symlinkTakenMessage)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
@@ -49,20 +52,18 @@ import Data.Bits ((.&.), (.|.))
 import Data.Bool (bool)
 import Data.List (isPrefixOf, isSuffixOf)
 import Data.Word (Word32)
-import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
 import Nix.Store.Node (Child (..), Node, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, deleteNode, errorAccessDenied, errorReparseTagInvalid, failNode, isLinkNode, nodeBytes, nodeChildren, nodeInfo, tryNodeAtAs, tryNodeLinkTarget)
 import Nix.Store.TreeWalk (attributeDirectory)
 import System.FilePath (splitPath, takeDrive)
-import System.IO.Error (isAlreadyExistsError)
+import System.IO.Error (isAlreadyExistsError, isPermissionError)
 
 #else
 
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Foreign.C.Error (Errno (..), eACCES, eNOENT, eNOTDIR)
-import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (ioe_errno, ioe_type))
-import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError)
+import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError, isPermissionError)
 import qualified System.Posix.Files as Posix
 
 #endif
@@ -250,7 +251,17 @@ createSymlinkAs kind linkPath target = do
               <> T.pack shownTarget
               <> ": "
               <> T.pack (show e)
-              <> " (on Windows this needs Developer Mode or elevation)"
+              <> linkRightHint e
+
+-- | What is added to the failure to make a link where Windows did not let
+-- the user make links at all, and nothing for any other failure, such as a
+-- folder the user may not write to.  Both are permission errors.  The
+-- @directory@ package makes the first itself, with no error number, and
+-- every other one carries an error number.
+linkRightHint :: IOException -> Text
+linkRightHint failure
+  | isPermissionError failure && isNothing (ioe_errno failure) = " (this needs Developer Mode or an elevated shell)"
+  | otherwise = ""
 
 -- | Remove the link or the file at the path as itself, as an unlink
 -- does, and do nothing where nothing is there.  What a link leads to is

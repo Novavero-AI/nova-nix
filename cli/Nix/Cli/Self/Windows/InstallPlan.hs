@@ -495,9 +495,11 @@ symlinkWarning :: Text
 symlinkWarning = "nova-nix makes symbolic links, which Windows allows only in Developer Mode or an elevated shell. Turn on Developer Mode in Settings, under For developers, or building a path that holds a link fails."
 
 -- | What is warned of where Developer Mode is off and an install is for every
--- user, whose builds run as accounts that are no administrator's.
+-- user.  The service stores links all the same.  Its builds run as accounts
+-- that are no administrator's, and the result link of a build and the links of
+-- a profile are made with the rights of the window the command runs in.
 daemonSymlinkWarning :: Text
-daemonSymlinkWarning = "The accounts nova-nix builds as may make symbolic links only in Developer Mode. Turn on Developer Mode in Settings, under For developers, or a build whose own tool makes a symbolic link fails."
+daemonSymlinkWarning = "Developer Mode is off, so a build whose own tool makes a symbolic link fails, and only an elevated shell can make the result link of a build or change a profile. Turn on Developer Mode in Settings, under For developers."
 
 -- | What is warned of where Windows' long paths are off.
 longPathWarning :: Text

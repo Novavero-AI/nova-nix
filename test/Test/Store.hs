@@ -67,6 +67,7 @@ import qualified Data.Text.IO as TIO
 import Data.Word (Word16, Word32, Word8)
 import qualified Database.SQLite.Simple as SQL
 import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, linkDacl, processUserSid, withFileHeldOpen)
+import Foreign.C.Error (eACCES, eNOENT, errnoToIOError)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import GHC.Stats (RTSStats (max_mem_in_use_bytes), getRTSStats)
 import HttpFixture (Reply (..), httpResponse, withBinaryCache)
@@ -103,7 +104,7 @@ import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePa
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Size (renderSize)
-import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, unlinkIfExists)
+import Nix.Store.Symlink (LinkKind (..), WalkNode (..), classifyWalkNode, createSymlinkAs, linkRightHint, unlinkIfExists)
 import Nix.Store.Tree (removeTree)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
 import qualified Nix.Substituter as Subst
@@ -120,7 +121,7 @@ import System.Environment (getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import qualified System.FileLock as FileLock
 import System.FilePath (dropDrive, joinPath, pathSeparator, splitDirectories, takeDirectory, takeDrive, takeFileName, (</>))
-import System.IO.Error (ioeGetErrorString, ioeGetFileName, isAlreadyExistsError, isUserError)
+import System.IO.Error (ioeGetErrorString, ioeGetFileName, isAlreadyExistsError, isUserError, mkIOError, permissionErrorType)
 import qualified System.Info as SI
 import System.Mem (performMajorGC)
 import qualified System.OsPath as OP
@@ -6778,6 +6779,18 @@ testStoreGC = do
                           <> "\") in the Nix store is forbidden (are you running nova-nix build inside the store?)" ->
                         Pass
                   other -> Fail ("wrong outcomes: " <> T.pack (show (other, target))),
+              runTest "a link that cannot be made names Developer Mode where the right to make links is missing, and not where a folder is refused" $
+                let right = mkIOError permissionErrorType "CreateSymbolicLink" Nothing Nothing
+                    folder = errnoToIOError "CreateSymbolicLink" eACCES Nothing Nothing
+                    absent = errnoToIOError "CreateSymbolicLink" eNOENT Nothing Nothing
+                 in assertEqual "hints" [" (this needs Developer Mode or an elevated shell)", "", ""] (map linkRightHint [right, folder, absent]),
+              runTestM "a link in a folder that is not there fails with no word of Developer Mode" $ do
+                link <- OP.encodeFS (linkDir </> "absent" </> "link")
+                target <- OP.encodeFS "target"
+                made <- createSymlinkAs FileLink link target
+                pure $ case made of
+                  Left said | "cannot create symlink " `T.isPrefixOf` said, not ("Developer Mode" `T.isInfixOf` said) -> Pass
+                  other -> Fail ("wrong outcome: " <> T.pack (show other)),
               runTestM "an out-link made over any rooting holds the path after the refusals that need no store and before the link is looked at, readies and then records the link once it exists, and answers a hold or a record that fails" $ do
                 held <- newIORef []
                 recorded <- newIORef []
