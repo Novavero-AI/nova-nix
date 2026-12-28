@@ -1,13 +1,13 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TupleSections #-}
 
--- | @nova-nix upgrade@ ("Nix.Cli.Upgrade"): the releases it reads and goes
--- to, the installs it works on, and the exchange of a release for another,
--- on a model of a folder, with and without a service that runs from it, and on
--- folders of its own.
-module Test.Upgrade
-  ( testUpgrade,
-    testUpgradeIO,
+-- | @nova-nix upgrade@ ("Nix.Cli.Exchange"): the releases it goes to, the
+-- installs it works on, and the exchange of a release for another, on a model
+-- of a folder, with and without a service that runs from it, and on folders of
+-- its own.
+module Test.Exchange
+  ( testExchange,
+    testExchangeIO,
   )
 where
 
@@ -27,41 +27,32 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
-import Data.Version (Version, makeVersion, showVersion)
+import Data.Version (Version, makeVersion)
 import GHC.Conc (BlockReason (BlockedOnException), ThreadStatus (ThreadBlocked), threadStatus)
 import qualified Nix.Cli.Args as Cli
-import Nix.Cli.Upgrade
+import Nix.Cli.Exchange
   ( FoundService (..),
     Install (..),
     InstallFolders (..),
     InstallState (..),
     Move (..),
-    Offer (..),
     RefusedMove (..),
     Service (..),
     Steps (..),
     Wanted (..),
     WhenFound (..),
     describeUpgrade,
-    downloadRelease,
     exchangeMoves,
     exchangeServed,
-    findRelease,
     installOf,
     installRelease,
     installState,
-    listedHash,
     nothingToDo,
-    parseRelease,
     patiently,
-    programSays,
     recordIn,
-    releaseOfTag,
     runMoves,
     saying,
-    saysRelease,
     servedStore,
     serviceSays,
     serviceSteps,
@@ -70,25 +61,24 @@ import Nix.Cli.Upgrade
     upgradable,
     upgradedLines,
   )
+import Nix.Cli.Release (Offer (..))
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), keptPoolSizes)
 import Nix.Daemon.ServiceInstall (ServiceState (..))
-import Nix.Hash (sha256Digest, sha256Hex)
 import Nix.Host (Host (..), currentHost)
 import Nix.Profile.Generation (Changes (..))
 import qualified System.Directory as Dir
-import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath (isPathSeparator, makeRelative, takeDirectory, (<.>), (</>))
 import System.IO.Error (mkIOError, permissionErrorType)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, forceRemoveIfExists, quickly, runTest, runTestM)
+import Test.Harness (allFailures, andThen, assertEqual, assertLeft, forceRemoveIfExists, quickly, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
--- Releases and installs
+-- Upgrades and installs
 -- ---------------------------------------------------------------------------
 
-testUpgrade :: IO [Bool]
-testUpgrade = do
+testExchange :: IO [Bool]
+testExchange = do
   putStrLn "upgrade:"
   sequence
     [ runTest "the command takes a version and --dry-run, in any order" $
@@ -103,55 +93,6 @@ testUpgrade = do
                 (["--force"], Left "unknown upgrade flag: --force")
               ]
           ],
-      runTestM "a version reads back as it is printed, with and without a tag's v" $
-        quickly $
-          QC.forAll (QC.listOf1 (QC.getNonNegative <$> QC.arbitrary)) $ \numbers ->
-            let version = makeVersion numbers
-                printed = T.pack (showVersion version)
-             in (parseRelease printed, parseRelease ("v" <> printed)) QC.=== (Just version, Just version),
-      runTest "what is no version is refused" $
-        allFailures [assertEqual text Nothing (parseRelease text) | text <- ["", "v", "0.21.", ".21", "0..1", "latest", "0.21.0.0-rc1", "vv1", "-1", "0.21/../..", "1.99999999999999999999"]],
-      runTest "the newest release is read from the page GitHub leads to" $
-        allFailures
-          [ assertEqual url expected (releaseOfTag url)
-          | (url, expected) <-
-              [ ("https://github.com/Novavero-AI/nova-nix/releases/tag/v0.21.0.0", Just (makeVersion [0, 21, 0, 0])),
-                ("https://github.com/Novavero-AI/nova-nix/releases", Nothing),
-                ("https://github.com/Novavero-AI/nova-nix/releases/latest", Nothing),
-                ("https://example.org/releases/tag/v0.21.0.0", Nothing)
-              ]
-          ],
-      runTest "a file's hash is the one line of the list that names it" $
-        let digest = sha256Digest "archive"
-            hex = sha256Hex "archive"
-            other = sha256Hex "other"
-         in allFailures
-              [ assertEqual label expected (listedHash "a.zip" list)
-              | (label, expected, list) <-
-                  [ ("text mode", Just digest, other <> "  b.zip\n" <> hex <> "  a.zip\n"),
-                    ("binary mode, with carriage returns", Just digest, hex <> " *a.zip\r\n" <> other <> " *b.zip\r\n"),
-                    ("upper case", Just digest, T.toUpper hex <> "  a.zip\n"),
-                    ("not listed", Nothing, other <> "  b.zip\n"),
-                    ("listed twice", Nothing, hex <> "  a.zip\n" <> other <> "  a.zip\n"),
-                    ("part of another name", Nothing, hex <> "  a.zip.sig\n"),
-                    ("no hash", Nothing, "archive  a.zip\n")
-                  ]
-              ],
-      runTestM "a release is taken only with the hash it lists" $ do
-        let version = makeVersion [1, 2]
-            serve files url = pure (maybe (Left "HTTP error 404") Right (Map.lookup url files))
-            place name = "https://github.com/Novavero-AI/nova-nix/releases/download/v1.2/" <> name
-            listing = (place "SHA256SUMS", TE.encodeUtf8 (sha256Hex "archive" <> "  a.zip\n"))
-            taken files = findRelease (serve files) "a.zip" version >>= either (pure . Left) (downloadRelease (serve files))
-        right <- taken (Map.fromList [listing, (place "a.zip", "archive")])
-        wrong <- taken (Map.fromList [listing, (place "a.zip", "changed")])
-        unlisted <- taken (Map.fromList [(place "SHA256SUMS", "")])
-        missing <- taken Map.empty
-        pure $
-          assertEqual "the right bytes" (Right "archive") right
-            `andThen` assertEqual "other bytes" (Left (place "a.zip" <> " does not have the hash that the release lists for it")) wrong
-            `andThen` assertLeft "an archive that is not listed" unlisted
-            `andThen` assertEqual "a release that is not there" (Left "cannot find nova-nix 1.2: HTTP error 404") missing,
       runTest "only a named release is ever an older one" $
         allFailures
           [ assertEqual (T.pack (show wanted)) expected (isNothing (nothingToDo Whole running wanted))
@@ -175,16 +116,6 @@ testUpgrade = do
             assertEqual "to one without" ["nova-nix 0.22.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.22.0.0 has no upgrade command. To come back, run the installer: https://github.com/Novavero-AI/install-nova-nix"] (upgradedLines running older),
             assertEqual "to the same one" ["nova-nix 0.23.0.0 is installed again, whole."] (upgradedLines running running)
           ],
-      runTestM "a program is the release only if it runs and says so" $ do
-        let says = programSays running
-            printed = "nova-nix 0.23.0.0\n"
-        absent <- saysRelease running ("nowhere" </> programName)
-        pure $
-          assertEqual "the release" (Right ()) (says (Right (ExitSuccess, printed, "")))
-            `andThen` assertEqual "another one" (Left "nova-nix 0.23.0.0 does not run on this machine, so nothing was changed: nova-nix 0.22.0.0") (says (Right (ExitSuccess, "nova-nix 0.22.0.0\n", "")))
-            `andThen` assertLeft "one that fails after saying so" (says (Right (ExitFailure 1, printed, "")))
-            `andThen` assertLeft "one that cannot be started" (says (Left refusal))
-            `andThen` assertLeft "none" absent,
       runTestM "the list of installed apps shows a release where it has this install, and nowhere else" $ do
         folder <- Dir.getTemporaryDirectory >>= Dir.canonicalizePath
         let written location = do
@@ -567,8 +498,8 @@ oldRelease, newRelease :: Files
 oldRelease = sort [(program, "old program"), ("bin" </> "old-helper", "old"), ("share" </> "data", "old"), ("uninstall.ps1", "the installer's")]
 newRelease = sort [(program, "new program"), ("bin" </> "new-helper", "new"), ("share" </> "data", "new"), ("LICENSE", "new")]
 
-testUpgradeIO :: IO [Bool]
-testUpgradeIO = do
+testExchangeIO :: IO [Bool]
+testExchangeIO = do
   putStrLn "upgrade of a folder:"
   tmpBase <- Dir.getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-upgrade"
@@ -608,16 +539,6 @@ testUpgradeIO = do
               `andThen` assertLeft "an archive with a link" linked
               `andThen` assertEqual "a program that is another release's" (Left "not the new program") other
               `andThen` files,
-      runTestM "a program that says it is the release is, whatever bytes it writes besides" $
-        inRoot $ do
-          let version = makeVersion [0, 23, 0, 0]
-              speaks = root </> "speaks"
-          writeFiles root [("speaks", "#!/bin/sh\nprintf 'nova-nix 0.23.0.0\\n'\nprintf '\\377' >&2\n")]
-          Dir.getPermissions speaks >>= Dir.setPermissions speaks . Dir.setOwnerExecutable True
-          -- Windows runs no such script.
-          case currentHost of
-            WindowsHost -> pure Pass
-            PosixHost -> assertEqual "the answer" (Right ()) <$> saysRelease version speaks,
       runTestM "a release without its program is refused" $
         inRoot $ do
           outcome <- installRelease (stepsFor (Right (archiveOf (filter ((/= program) . fst) newRelease)))) {checkProgram = const (pure (Right ()))} root

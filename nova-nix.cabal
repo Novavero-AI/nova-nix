@@ -535,9 +535,10 @@ library cli
   exposed-modules:
     Nix.Cli.Args
     Nix.Cli.Console
+    Nix.Cli.Exchange
     Nix.Cli.Missing
     Nix.Cli.Reference
-    Nix.Cli.Upgrade
+    Nix.Cli.Release
   hs-source-dirs:   cli
   default-language:  Haskell2010
   default-extensions:
@@ -558,7 +559,7 @@ library cli
 
   -- On Windows, Nix.Cli.Console reads and sets the console's output code
   -- page through System.Win32.Console, which has both calls at 2.12, the
-  -- floor the library holds Win32 to.  Elsewhere, Nix.Cli.Upgrade reads an
+  -- floor the library holds Win32 to.  Elsewhere, Nix.Cli.Exchange reads an
   -- install's owner and sets the mode of a release's programs, with the
   -- library's floor for unix.
   if os(windows)
@@ -686,6 +687,7 @@ test-suite nova-nix-test
     Test.Eval
     Test.EvalOutput
     Test.Exceptions
+    Test.Exchange
     Test.Fetch
     Test.FetchCache
     Test.Fetchzip
@@ -708,6 +710,7 @@ test-suite nova-nix-test
     Test.Proxy
     Test.Push
     Test.Realise
+    Test.Release
     Test.SearchPath
     Test.SlotWait
     Test.Store
@@ -719,7 +722,6 @@ test-suite nova-nix-test
     Test.TreeRemoval
     Test.TreeWalk
     Test.Trust
-    Test.Upgrade
     Test.WindowsSandbox
     Test.Zip
     UserResources

@@ -117,6 +117,24 @@ import Nix.Cli.Args
     storeFlagOf,
   )
 import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
+import Nix.Cli.Exchange
+  ( Steps (..),
+    Wanted (..),
+    checkRelease,
+    describeUpgrade,
+    findService,
+    installRelease,
+    installState,
+    mayUpgrade,
+    nothingToDo,
+    recordRelease,
+    runningInstall,
+    serviceSteps,
+    stateWarnings,
+    upgradable,
+    upgradedLines,
+    wantedRelease,
+  )
 import Nix.Cli.Missing (missingLines)
 import Nix.Cli.Reference
   ( SystemConfDirSource (..),
@@ -124,29 +142,13 @@ import Nix.Cli.Reference
     renderIndentedJson,
     systemConfDirSource,
   )
-import Nix.Cli.Upgrade
-  ( Steps (..),
-    Wanted (..),
-    archiveFor,
-    checkRelease,
-    describeUpgrade,
+import Nix.Cli.Release
+  ( archiveFor,
     downloadRelease,
     findRelease,
-    findService,
-    installRelease,
-    installState,
-    mayUpgrade,
     newestRelease,
-    nothingToDo,
     parseRelease,
-    recordRelease,
     releaseName,
-    runningInstall,
-    serviceSteps,
-    stateWarnings,
-    upgradable,
-    upgradedLines,
-    wantedRelease,
   )
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -910,7 +912,7 @@ pcCommand config opts chosenStore openings dataDir asked =
         else orStop (Left ("there is no file of settings at " <> T.pack file <> "; write one there, or name another after the command"))
 
 -- | Put another release in the place of the install this nova-nix runs from
--- ("Nix.Cli.Upgrade"): the one that is named, or the newest.
+-- ("Nix.Cli.Exchange"): the one that is named, or the newest.
 upgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
 upgradeCommand config named changes = do
   install <- runningInstall
