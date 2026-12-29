@@ -20,12 +20,14 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Self.Posix.VolumePlan
   ( Boot (..),
     DiskInfo (..),
+    Encryption (..),
     Facts (..),
     Held (..),
     NixFolder (..),
     Refusal (..),
     Step (..),
     Volume (..),
+    VolumeWork (..),
     Whose (..),
     bootPlist,
     bootScript,
@@ -39,20 +41,23 @@ import Nix.Cli.Self.Posix.VolumePlan
     removeSteps,
     selfPlan,
     setUpSteps,
+    setUpWork,
     whoseRoot,
   )
 import Nix.Profile.Generation (Changes (..))
 #if !defined(mingw32_HOST_OS)
 import Control.Exception (bracket)
 import Control.Monad (void, when)
+import Data.Bits ((.&.))
 import qualified Data.ByteString.Char8 as BC
+import Data.Char (isHexDigit)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (elemIndex, find, isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Traversable (for)
 import Data.Version (makeVersion)
-import Nix.Cli.Self.Plan (Confirmation (..), Scope (..), SelfPlan (..), StoreFate (..), StorePart (..), storePartArguments)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Scope (..), SelfPlan (..), StoreFate (..), StorePart (..), storePartArguments)
 import qualified Nix.Cli.Self.Posix as Uninstall
 import qualified Nix.Cli.Self.Posix.Install as Install
 import qualified Nix.Cli.Self.Posix.InstallPlan as Installing
@@ -62,15 +67,17 @@ import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
 import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))
+import System.FileLock (SharedExclusive (..), tryLockFile, unlockFile)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Error (mkIOError, permissionErrorType)
+import qualified System.Posix.Files as Posix
 import qualified System.Posix.Temp as Temp
 import System.Posix.Types (UserID)
 import qualified System.Posix.User as User
 import Test.Harness (allFailures, andThen, assertEqual, runTest, runTestM)
 import Text.Read (readMaybe)
 #else
-import Nix.Cli.Self.Plan (Confirmation (..), SelfPlan (..), StorePart (..), storePartArguments)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Scope (..), SelfPlan (..), StorePart (..), storePartArguments)
 import Test.Harness (allFailures, assertEqual, runTest)
 #endif
 
@@ -84,7 +91,7 @@ secondUuid = "0D3E416B-CD98-4EE9-B1DA-6D9315C14EF1"
 
 -- | Of @diskutil info -plist@ of a volume just made, as JSON.
 newVolumeInfo :: BS.ByteString
-newVolumeInfo = "{\"APFSContainerReference\":\"disk2\",\"DeviceIdentifier\":\"disk2s7\",\"GlobalPermissionsEnabled\":false,\"Locked\":false,\"MountPoint\":\"\",\"SMARTDeviceSpecificKeysMayVaryNotGuaranteed\":{},\"Size\":343073095680,\"VolumeName\":\"Nova Probe\",\"VolumeUUID\":\"68A027F7-ABEC-4621-AB52-391E6311B96C\"}"
+newVolumeInfo = "{\"APFSContainerReference\":\"disk2\",\"DeviceIdentifier\":\"disk2s7\",\"Encryption\":false,\"GlobalPermissionsEnabled\":false,\"Locked\":false,\"MountPoint\":\"\",\"SMARTDeviceSpecificKeysMayVaryNotGuaranteed\":{},\"Size\":343073095680,\"VolumeName\":\"Nova Probe\",\"VolumeUUID\":\"68A027F7-ABEC-4621-AB52-391E6311B96C\"}"
 
 listedByLsof :: BS.ByteString
 listedByLsof = "p1171\nctail\nf3\nn/nix/held\n"
@@ -92,6 +99,10 @@ listedByLsof = "p1171\nctail\nf3\nn/nix/held\n"
 -- ---------------------------------------------------------------------------
 -- Plans
 -- ---------------------------------------------------------------------------
+
+setUp, encryptAnyway :: StorePart
+setUp = SetUpStore WhereFileVault
+encryptAnyway = SetUpStore EncryptAnyway
 
 line, scriptLine :: BS.ByteString
 line = fstabLine "/nix" storeUuid
@@ -101,11 +112,11 @@ held :: Whose -> Held
 held whose = Held True whose False
 
 theirs :: Volume
-theirs = Volume storeUuid (Just "/nix") (Just (held Theirs))
+theirs = Volume storeUuid (Just "/nix") Plain (Just (held Theirs))
 
 nothing, ready :: Facts
-nothing = Facts NoNix False False [] Nothing [] [] (Boot False Nothing) False
-ready = Facts NixIsFolder False True [theirs] Nothing [line] [] (Boot True (Just storeUuid)) False
+nothing = Facts NoNix False False [] Nothing [] [] (Boot False Nothing) False False False False
+ready = Facts NixIsFolder False True [theirs] Nothing [line] [] (Boot True (Just storeUuid)) False True False False
 
 setUps :: [(Text, Facts, Either [Refusal] [Step])]
 setUps =
@@ -113,9 +124,14 @@ setUps =
     ("all in place", ready, Right []),
     ("the script's install", ready {factSyntheticFile = False, factSyntheticLine = True, factFstab = [scriptLine], factBoot = Boot True Nothing}, Right [RecordVolume, StartAtBoot]),
     ("an update removed every record", ready {factSyntheticFile = False, factFstab = [], factBoot = Boot False Nothing}, Right [MakeNixFolder, RecordVolume, StartAtBoot]),
-    ("an unmounted volume a user sees", ready {factVolumes = [Volume storeUuid Nothing Nothing]}, Right [MountVolume]),
+    ("an unmounted volume a user sees", ready {factVolumes = [Volume storeUuid Nothing Plain Nothing]}, Right [MountVolume]),
     ("root's and empty", ready {factVolumes = [theirs {volumeHeld = Just (held Unclaimed)}]}, Right [MountVolume]),
     ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True)}]}, Right []),
+    ("FileVault on, and nothing there", nothing {factFileVault = True}, Right [MakeNixFolder, CreateVolume, RecordVolume, MountVolume, EncryptVolume, StartAtBoot]),
+    ("FileVault on, and a plain volume that is there", ready {factFileVault = True, factVolumes = [theirs {volumeHeld = Just (Held True Theirs False)}]}, Right [EncryptVolume, StartAtBoot]),
+    ("encrypted, with its password", ready {factFileVault = True, factPassword = True, factVolumes = [theirs {volumeEncryption = Unlocked}]}, Right []),
+    ("encrypted, with no password", ready {factVolumes = [theirs {volumeEncryption = Unlocked}]}, Left [PasswordMissing storeUuid]),
+    ("locked, with no password", ready {factVolumes = [Volume storeUuid Nothing Locked Nothing]}, Left [PasswordMissing storeUuid]),
     ("a line of ours whose volume is gone", nothing {factFstab = [line], factGone = [storeUuid]}, Right whole),
     ("a line of that form whose volume is there", nothing {factFstab = [line]}, Left [FstabMounts (TE.decodeUtf8Lenient line)]),
     ("a line of another form whose volume is gone", nothing {factFstab = [scriptLine], factGone = [storeUuid]}, Left [FstabMounts (TE.decodeUtf8Lenient scriptLine)]),
@@ -125,7 +141,7 @@ setUps =
         { factNix = NixIsLink,
           factFstab = ["LABEL=Nix\\040Store /nix apfs rw"],
           factOther = Just (Held False Anothers False),
-          factVolumes = [theirs {volumeHeld = Just (held Anothers)}, Volume secondUuid Nothing (Just (held RootsOwn))],
+          factVolumes = [theirs {volumeHeld = Just (held Anothers)}, Volume secondUuid Nothing Plain (Just (held RootsOwn))],
           factEveryUser = True
         },
       Left [NixLinked, FstabMounts "LABEL=Nix\\040Store /nix apfs rw", AnotherAtNix, OwnershipOff "/nix", EveryUserStore, TwoVolumes [storeUuid, secondUuid], VolumeAnothers storeUuid, VolumeRootsOwn secondUuid]
@@ -138,15 +154,24 @@ setUps =
 removals :: [(Text, Facts, Either [Refusal] [Step])]
 removals =
   [ ("nothing is there", nothing, Right []),
-    ("all of it, the volume last", ready, Right [StopBootJob, ForgetNixFolder, ForgetVolume [line], DeleteVolume storeUuid]),
+    ("all of it, the volume last", ready, Right [StopBootJob, ForgetNixFolder, ForgetVolume [line], DeleteVolume storeUuid, RemoveSupport]),
     ("a volume nothing records", nothing {factVolumes = [theirs]}, Right [DeleteVolume storeUuid]),
     ("the script's line in synthetic.conf alone", nothing {factSyntheticLine = True}, Right []),
     ("a line that stayed after its volume went", nothing {factSyntheticLine = True, factFstab = [line], factGone = [storeUuid]}, Right [ForgetNixFolder, ForgetVolume [line]]),
-    ("another volume keeps the folder", ready {factOther = Just (held Theirs)}, Right [StopBootJob, ForgetVolume [line], DeleteVolume storeUuid]),
+    ("another volume keeps the folder", ready {factOther = Just (held Theirs)}, Right [StopBootJob, ForgetVolume [line], DeleteVolume storeUuid, RemoveSupport]),
     ("another's line in fstab stays", nothing {factSyntheticFile = True, factFstab = [line]}, Right []),
     ("another account's volume", ready {factVolumes = [theirs {volumeHeld = Just (held Anothers)}]}, Left [VolumeAnothers storeUuid]),
     ("root's volume that holds something", ready {factVolumes = [theirs {volumeHeld = Just (held RootsOwn)}]}, Left [VolumeRootsOwn storeUuid]),
-    ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True)}]}, Left [UpstreamStore storeUuid])
+    ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True)}]}, Left [UpstreamStore storeUuid]),
+    ("the password goes after its volume", ready {factPassword = True}, Right [StopBootJob, ForgetNixFolder, ForgetVolume [line], DeleteVolume storeUuid, RemoveSupport]),
+    ("a password that was left", nothing {factSupport = True, factPassword = True}, Right [RemoveSupport]),
+    ("a folder that was left", nothing {factSupport = True}, Right [RemoveSupport]),
+    ("a password, and another volume at the folder", nothing {factSupport = True, factPassword = True, factOther = Just (held Theirs)}, Right []),
+    ("a password, and a line of fstab that is not ours", nothing {factSupport = True, factPassword = True, factFstab = [line]}, Right []),
+    ("a folder with no password, beside another volume", nothing {factSupport = True, factOther = Just (held Theirs)}, Right [RemoveSupport]),
+    ("a mounted volume with no password", nothing {factVolumes = [theirs {volumeEncryption = Unlocked}]}, Right [DeleteVolume storeUuid]),
+    ("an unmounted encrypted volume with no password", nothing {factVolumes = [Volume storeUuid Nothing Unlocked Nothing]}, Left [PasswordMissing storeUuid]),
+    ("a locked one with no password", nothing {factVolumes = [Volume storeUuid Nothing Locked Nothing]}, Left [PasswordMissing storeUuid])
   ]
 
 testSelfVolume :: IO [Bool]
@@ -155,11 +180,28 @@ testSelfVolume = do
   let listed = either (Left . NE.toList) Right
       tables plan = allFailures . map (\(label, facts, expected) -> assertEqual label expected (listed (plan facts)))
   sequence
-    [ runTest "the plans that set it up" $ tables (setUpSteps "/nix") setUps,
+    [ runTest "the plans that set it up" $ tables (setUpSteps "/nix" WhereFileVault) setUps,
+      runTest "--encrypt encrypts with FileVault off" $
+        assertEqual "steps" (Right [EncryptVolume, StartAtBoot]) (listed (setUpSteps "/nix" EncryptAnyway ready)),
+      runTest "--encrypt is refused where a volume of the user's own is at /nix" $
+        assertEqual "steps" (Left [EncryptsOwnAlone]) (listed (setUpSteps "/nix" EncryptAnyway nothing {factNix = NixIsFolder, factOther = Just (held Theirs)})),
+      runTest "what the user's plan calls the work" $
+        assertEqual
+          "work"
+          [PlainVolume, EncryptedVolume, EncryptionAlone, EncryptedVolume]
+          [ setUpWork nothing [CreateVolume, MountVolume],
+            setUpWork nothing [CreateVolume, MountVolume, EncryptVolume, StartAtBoot],
+            setUpWork ready [EncryptVolume, StartAtBoot],
+            setUpWork ready {factVolumes = [Volume storeUuid Nothing Locked Nothing]} [MountVolume]
+          ],
       runTest "the plans that remove it" $ tables (removeSteps "/nix") removals,
       runTest "what diskutil and lsof print" $
         allFailures
-          [ assertEqual "info" (Just (DiskInfo storeUuid "Nova Probe" (Just "disk2") Nothing False)) (readDiskInfo newVolumeInfo),
+          [ assertEqual "info" (Just (DiskInfo storeUuid "Nova Probe" (Just "disk2") Nothing False (Just Plain))) (readDiskInfo newVolumeInfo),
+            assertEqual
+              "encryption"
+              [Just Locked, Just Unlocked, Nothing, Nothing]
+              (map ((>>= diskEncryption) . readDiskInfo . ("{\"VolumeUUID\":\"u\",\"VolumeName\":\"n\"" <>)) [",\"Encryption\":true,\"Locked\":true}", ",\"Encryption\":true,\"Locked\":false}", ",\"Encryption\":true}", "}"]),
             assertEqual "holders" ["tail (process 1171)"] (holders listedByLsof),
             assertEqual "volumes" (Just [("A", storeUuid)]) (readVolumes "{\"Containers\":[{\"Volumes\":[{\"Name\":\"A\",\"APFSVolumeUUID\":\"68A027F7-ABEC-4621-AB52-391E6311B96C\"}]}]}"),
             assertEqual "another shape" (Nothing, Nothing) (readVolumes "{}", readVolumes "{\"Containers\":[{}]}"),
@@ -179,7 +221,8 @@ testSelfVolume = do
       runTest "the files, to the letter" $
         allFailures
           [ assertEqual "fstab" "UUID=68A027F7-ABEC-4621-AB52-391E6311B96C /nix apfs rw,noatime,noauto,nobrowse,nosuid,owners" line,
-            assertEqual "script" "#!/bin/sh\n# Mounts the nova-nix store when macOS starts.\nexec /usr/sbin/diskutil mount -mountPoint /nix 68A027F7-ABEC-4621-AB52-391E6311B96C\n" (bootScript "/nix" storeUuid),
+            assertEqual "script" "#!/bin/sh\n# Mounts the nova-nix store when macOS starts.\nexec /usr/sbin/diskutil mount -mountPoint /nix 68A027F7-ABEC-4621-AB52-391E6311B96C\n" (bootScript "/nix" Nothing storeUuid),
+            assertEqual "an encrypted volume's script" "#!/bin/sh\n# Mounts the nova-nix store when macOS starts.\n/usr/sbin/diskutil apfs unlockVolume 68A027F7-ABEC-4621-AB52-391E6311B96C -nomount -stdinpassphrase <'/a b/volume-password'\nexec /usr/sbin/diskutil mount -mountPoint /nix 68A027F7-ABEC-4621-AB52-391E6311B96C\n" (bootScript "/nix" (Just "/a b/volume-password") storeUuid),
             assertEqual "the job runs the script" True ("<string>/s/nova-nix-mount</string>" `BS.isInfixOf` bootPlist "/s/nova-nix-mount"),
             assertEqual "the volume of a line" [Just storeUuid, Nothing] (map lineUuid [line, "LABEL=Nix /nix apfs rw"]),
             assertEqual "comments and other folders" [] (fstabLines "/nix" "# UUID=x /nix apfs rw\nUUID=x /nixos apfs rw\n")
@@ -190,20 +233,25 @@ testSelfVolume = do
             folderGoes = "macOS removes the empty /nix at the next restart."
          in assertEqual
               "closing"
-              (map Right [[], [], [volumeGone], [folderGoes], [volumeGone, folderGoes]])
-              ( closing SetUpStore [CreateVolume]
+              (map Right [[], ["macOS goes on encrypting the volume in the background."], [], [volumeGone], [folderGoes], [volumeGone, folderGoes]])
+              ( closing setUp [CreateVolume]
+                  : closing setUp [EncryptVolume]
                   : map (closing TakeDownStore) [[StopBootJob], [DeleteVolume storeUuid], [ForgetNixFolder], [ForgetNixFolder, DeleteVolume storeUuid]]
               ),
       runTest "the command line of root's part" $
         allFailures
           ( [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs args)
-            | part <- [SetUpStore, TakeDownStore],
+            | part <- [setUp, encryptAnyway, TakeDownStore],
               let args = storePartArguments part 501
                   expected = Right (Cli.CmdSelfStorePart part 501 AssumeYes MakeChanges)
             ]
+              <> [ assertEqual (T.pack (unwords args)) (Right (Cli.CmdSelfInstall (WholeInstall audience) EncryptAnyway AskFirst MakeChanges)) (Cli.optCommand <$> Cli.parseArgs args)
+                 | (args, audience) <- [(["self", "install", "--encrypt"], OneUser), (["self", "install", "--encrypt", "--daemon"], EveryUser)]
+                 ]
               <> [ assertEqual (T.pack (unwords args)) True (either (const True) (const False) (Cli.parseArgs args))
                  | args <-
-                     [ ["self", "install", "--store-only", "--owner", "0"],
+                     [ ["self", "uninstall", "--encrypt"],
+                       ["self", "install", "--store-only", "--owner", "0"],
                        ["self", "install", "--store-only", "--owner", "-1"],
                        ["self", "install", "--store-only", "--owner"],
                        ["self", "install", "--owner", "501"],
@@ -227,7 +275,10 @@ data Fake = Fake
     fakeMount :: !(Maybe FilePath),
     fakeOwner :: !UserID,
     fakeOwnership :: !Bool,
-    fakeHeld :: ![(FilePath, UserID)]
+    fakeHeld :: ![(FilePath, UserID)],
+    -- | The password of an encrypted volume, and whether it is locked.
+    fakePassword :: !(Maybe BS.ByteString),
+    fakeLocked :: !Bool
   }
   deriving (Eq, Show)
 
@@ -244,18 +295,42 @@ data World = World
     -- | The programs run that change something.
     worldRan :: ![(FilePath, [String])],
     worldPauses :: ![Int],
-    worldSaid :: ![Text]
+    worldSaid :: ![Text],
+    -- | How @fdesetup isactive@ ends.
+    worldFileVault :: !ExitCode,
+    -- | Whether an encryption fails, and whether diskutil leaves it unsaid.
+    worldEncryptFails, worldSilent :: !Bool
   }
 
 emptyWorld :: World
-emptyWorld = World [] False False 0 False Nothing [] [] []
+emptyWorld = World [] False False 0 False Nothing [] [] [] (ExitFailure 1) False False
 
 user, root :: UserID
 user = 501
 root = 0
 
 store :: UserID -> [(FilePath, UserID)] -> Maybe FilePath -> Fake
-store owner holds at = Fake storeUuid "nova-nix Store" "disk3" at owner True holds
+store owner holds at = Fake storeUuid "nova-nix Store" "disk3" at owner True holds Nothing False
+
+password :: BS.ByteString
+password = BC.replicate 64 'a'
+
+-- | The store's volume, encrypted under 'password', locked where it is not
+-- mounted.
+encrypted :: Maybe FilePath -> Fake
+encrypted at = (store user [] at) {fakePassword = Just password, fakeLocked = null at}
+
+passwordFile :: System -> FilePath
+passwordFile system = systemSupport system </> "volume-password"
+
+keepPassword :: System -> BS.ByteString -> IO ()
+keepPassword system bytes = do
+  Dir.createDirectoryIfMissing True (systemSupport system)
+  BS.writeFile (passwordFile system) bytes
+  Posix.setFileMode (passwordFile system) 0o600
+
+modeOf :: FilePath -> IO Int
+modeOf path = fromIntegral . (.&. 0o777) . Posix.fileMode <$> Posix.getFileStatus path
 
 -- | What is mounted at a folder, on top.
 topAt :: FilePath -> [Fake] -> Maybe Fake
@@ -265,13 +340,14 @@ topAt folder = find ((== Just folder) . fakeMount) . reverse
 answer :: IORef World -> System -> FilePath -> [String] -> BS.ByteString -> IO (ExitCode, BS.ByteString)
 answer world system program arguments input = case (takeFileName program, arguments) of
   ("plutil", _) -> ok input
-  ("diskutil", ["info", "-plist", "/"]) -> ok (info (Fake "B0000000-0000-0000-0000-000000000000" "Macintosh HD" "disk3" (Just "/") root True []))
+  ("fdesetup", ["isactive"]) -> (\now -> (worldFileVault now, "")) <$> readIORef world
+  ("diskutil", ["info", "-plist", "/"]) -> info (Fake "B0000000-0000-0000-0000-000000000000" "Macintosh HD" "disk3" (Just "/") root True [] Nothing False)
   ("diskutil", ["info", "-plist", named]) -> do
     volumes <- worldVolumes <$> readIORef world
     let found = case find ((== T.pack named) . fakeUuid) volumes of
           Nothing -> topAt named volumes
           byUuid -> byUuid
-    pure (maybe (ExitFailure 1, "") (\volume -> (ExitSuccess, info volume)) found)
+    maybe (pure (ExitFailure 1, "")) info found
   ("diskutil", ["apfs", "list", "-plist", _]) -> do
     volumes <- worldVolumes <$> readIORef world
     ok ("{\"Containers\":[{\"Volumes\":[" <> BS.intercalate "," ["{\"Name\":\"" <> fakeLabel volume <> "\",\"APFSVolumeUUID\":\"" <> TE.encodeUtf8 (fakeUuid volume) <> "\"}" | volume <- volumes] <> "]}]}")
@@ -284,11 +360,16 @@ answer world system program arguments input = case (takeFileName program, argume
   where
     ok printed = pure (ExitSuccess, printed)
     refused = pure (ExitFailure 1, "refused")
-    info volume =
+    info volume = do
+      silent <- worldSilent <$> readIORef world
+      ok (described silent volume)
+    described silent volume =
       "{\"APFSContainerReference\":\""
         <> fakeContainer volume
-        <> "\",\"GlobalPermissionsEnabled\":"
-        <> (if fakeOwnership volume then "true" else "false")
+        <> "\""
+        <> (if silent then "" else ",\"Encryption\":" <> flag (isJust (fakePassword volume)) <> ",\"Locked\":" <> flag (fakeLocked volume))
+        <> ",\"GlobalPermissionsEnabled\":"
+        <> flag (fakeOwnership volume)
         <> ",\"MountPoint\":\""
         <> maybe "" BC.pack (fakeMount volume)
         <> "\",\"VolumeName\":\""
@@ -296,20 +377,24 @@ answer world system program arguments input = case (takeFileName program, argume
         <> "\",\"VolumeUUID\":\""
         <> TE.encodeUtf8 (fakeUuid volume)
         <> "\"}"
+    flag set = if set then "true" else "false"
     each uuid with now = now {worldVolumes = [if fakeUuid volume == uuid then with volume else volume | volume <- worldVolumes now]}
     holding uuid = filter ((== uuid) . fakeUuid) . worldVolumes <$> readIORef world
     mount named at = do
       let uuid = T.pack named
       volumes <- holding uuid
-      for_ volumes $ \volume -> traverse_ (Dir.createDirectoryIfMissing True . (at </>) . fst) (fakeHeld volume)
-      modifyIORef' world (each uuid (\volume -> volume {fakeMount = Just at}))
-      ok ""
+      if any fakeLocked volumes
+        then refused
+        else do
+          for_ volumes $ \volume -> traverse_ (Dir.createDirectoryIfMissing True . (at </>) . fst) (fakeHeld volume)
+          modifyIORef' world (each uuid (\volume -> volume {fakeMount = Just at}))
+          ok ""
     unmount named = do
       let uuid = T.pack named
       volumes <- holding uuid
       for_ volumes $ \volume ->
         for_ (fakeMount volume) $ \at -> traverse_ (removeTree . (at </>) . takeWhile (/= '/') . fst) (fakeHeld volume)
-      modifyIORef' world (each uuid (\volume -> volume {fakeMount = Nothing}))
+      modifyIORef' world (each uuid (\volume -> volume {fakeMount = Nothing, fakeLocked = isJust (fakePassword volume)}))
       ok ""
     change = case (takeFileName program, arguments) of
       ("apfs.util", _) -> do
@@ -319,6 +404,23 @@ answer world system program arguments input = case (takeFileName program, argume
       ("diskutil", "apfs" : "addVolume" : _) -> do
         modifyIORef' world (\now -> now {worldVolumes = worldVolumes now <> [store root [(".Trashes", root)] Nothing]})
         ok ""
+      ("diskutil", ["apfs", "unlockVolume", uuid, "-nomount", "-stdinpassphrase"]) -> do
+        volumes <- holding (T.pack uuid)
+        if all (\volume -> fakeLocked volume && fakePassword volume == Just input) volumes
+          then modifyIORef' world (each (T.pack uuid) (\volume -> volume {fakeLocked = False})) >> ok ""
+          else refused
+      -- Encrypted only where mounted and plain, and here only where the
+      -- password is on the disk for root alone, under the lock.
+      ("diskutil", ["apfs", "encryptVolume", uuid, "-user", "disk", "-stdinpassphrase"]) -> do
+        volumes <- holding (T.pack uuid)
+        fails <- worldEncryptFails <$> readIORef world
+        kept <- Dir.doesFileExist (passwordFile system)
+        onDisk <- if kept then (,) <$> BS.readFile (passwordFile system) <*> modeOf (passwordFile system) else pure ("", 0)
+        free <- tryLockFile (systemLock system) Exclusive
+        traverse_ unlockFile free
+        if not fails && null free && onDisk == (input, 0o600) && all (\volume -> isJust (fakeMount volume) && null (fakePassword volume)) volumes
+          then modifyIORef' world (each (T.pack uuid) (\volume -> volume {fakePassword = Just input})) >> ok ""
+          else refused
       ("diskutil", ["mount", "-mountPoint", at, uuid]) -> mount uuid at
       ("diskutil", ["mount", "readOnly", "nobrowse", "-mountOptions", "owners", "-mountPoint", at, uuid]) -> do
         modifyIORef' world (each (T.pack uuid) (\volume -> volume {fakeOwnership = True}))
@@ -359,7 +461,7 @@ edited commands lined = case commands of
 -- | A model of a Mac below a folder of the test's own.
 onMac :: World -> (FilePath -> IORef World -> System -> IO a) -> IO a
 onMac start action = bracket (Temp.mkdtemp "/tmp/nova-volume-" >>= Dir.canonicalizePath) removeTree $ \base -> do
-  traverse_ (Dir.createDirectoryIfMissing True . (base </>)) ["etc", "Library/LaunchDaemons", "Library/Application Support", "private/var/root"]
+  traverse_ (Dir.createDirectoryIfMissing True . (base </>)) ["etc", "Library/LaunchDaemons", "Library/Application Support", "private/var/root", "private/var/run"]
   world <- newIORef start
   let bare = systemAt base (\said -> modifyIORef' world (\now -> now {worldSaid = worldSaid now <> [said]}))
       system =
@@ -386,7 +488,7 @@ planned system part =
   lookVolume system AsRoot user >>= \case
     Left why -> pure (Left why)
     Right facts -> pure $ either (Left . T.pack . show . NE.toList) Right $ case part of
-      SetUpStore -> setUpSteps (systemNix system) facts
+      SetUpStore asked -> setUpSteps (systemNix system) asked facts
       TakeDownStore -> removeSteps (systemNix system) facts
 
 -- | Do so many steps of a part, and answer how that ended.
@@ -409,6 +511,7 @@ state world system = do
 changes :: World -> [(String, [String])]
 changes world = unlooked [(takeFileName program, arguments) | (program, arguments) <- worldRan world]
   where
+    unlooked (("diskutil", "apfs" : "unlockVolume" : _) : rest@(("diskutil", "mount" : "readOnly" : _) : _)) = unlooked rest
     unlooked (("diskutil", "mount" : "readOnly" : _) : ("diskutil", ["unmount", _]) : rest) = unlooked rest
     unlooked (ran : rest) = ran : unlooked rest
     unlooked [] = []
@@ -436,10 +539,10 @@ testSelfVolumeIO = do
   putStrLn "the store's volume on a model of a Mac:"
   sequence
     [ runTestM "set up over nothing, in order, and nothing to do again" . onMac emptyWorld $ \_ world system -> do
-        ending <- doing system SetUpStore maxBound
+        ending <- doing system setUp maxBound
         now <- readIORef world
         (volumes, loaded, files) <- state world system
-        again <- planned system SetUpStore
+        again <- planned system setUp
         let nix = systemNix system
             uuid = T.unpack storeUuid
         pure $
@@ -455,10 +558,10 @@ testSelfVolumeIO = do
               ]
               (changes now)
             `andThen` assertEqual "volume" ([store user [(".Trashes", root)] (Just nix)], True) (volumes, loaded)
-            `andThen` assertEqual "files" [Just (fstabLine nix storeUuid <> "\n"), Just (bootPlist (systemSupport system </> "nova-nix-mount")), Just (bootScript nix storeUuid), Just "nix\n", Nothing] files
+            `andThen` assertEqual "files" [Just (fstabLine nix storeUuid <> "\n"), Just (bootPlist (systemSupport system </> "nova-nix-mount")), Just (bootScript nix Nothing storeUuid), Just "nix\n", Nothing] files
             `andThen` assertEqual "again" (Right []) again,
       runTestM "removed, past a volume in use and a kernel that holds it" . onMac emptyWorld $ \_ world system -> do
-        _ <- doing system SetUpStore maxBound
+        _ <- doing system setUp maxBound
         modifyIORef' world (\now -> now {worldRan = [], worldBusy = True, worldKept = 2})
         ending <- doing system TakeDownStore maxBound
         now <- readIORef world
@@ -488,19 +591,21 @@ testSelfVolumeIO = do
             `andThen` assertEqual "the folder stays" True folder
             `andThen` assertEqual "again" (Right []) again,
       runTestM "either part cut short after any step and run again ends where a whole one does" $ do
-        let run part count = onMac emptyWorld $ \base world system -> do
-              when (part == TakeDownStore) $ void (doing system SetUpStore maxBound)
+        let run fileVault part count = onMac emptyWorld {worldFileVault = fileVault} $ \base world system -> do
+              when (part == TakeDownStore) $ void (doing system setUp maxBound)
               _ <- doing system part count
               _ <- doing system part maxBound
               left <- planned system part
               (volumes, loaded, files) <- state world system
               -- Each run has a folder of its own.
               let inBase = T.replace (T.pack base) "" . TE.decodeUtf8Lenient
-              pure (left, map (\volume -> (fakeOwner volume, fmap (drop (length base)) (fakeMount volume))) volumes, loaded, map (fmap inBase) files)
-        results <- for [(SetUpStore, 5), (TakeDownStore, 4)] $ \(part, steps) -> do
-          end <- run part maxBound
-          cut <- traverse (run part) [0 .. steps]
-          pure (assertEqual (T.pack (show part)) (replicate (steps + 1) end) cut)
+              kept <- Dir.doesFileExist (passwordFile system)
+              pure (left, map (\volume -> (fakeOwner volume, fmap (drop (length base)) (fakeMount volume), isJust (fakePassword volume))) volumes, loaded, map (fmap inBase) files, kept)
+            off = ExitFailure 1
+        results <- for [(off, setUp, 5), (off, TakeDownStore, 5), (ExitSuccess, setUp, 6), (ExitSuccess, TakeDownStore, 5)] $ \(fileVault, part, steps) -> do
+          end <- run fileVault part maxBound
+          cut <- traverse (run fileVault part) [0 .. steps]
+          pure (assertEqual (T.pack (show (fileVault, part))) (replicate (steps + 1) end) cut)
         pure (allFailures results),
       runTestM "the installer's script's volume keeps its store" $
         let holds = [("store", user)]
@@ -511,8 +616,8 @@ testSelfVolumeIO = do
               BS.writeFile (systemSyntheticConf system) "nix\n"
               BS.writeFile (systemFstab system) ("# mine\nUUID=" <> TE.encodeUtf8 storeUuid <> " " <> BC.pack nix <> " apfs rw,noauto,nobrowse,suid,owners\n")
               BS.writeFile (systemPlist system) "the script's"
-              steps <- planned system SetUpStore
-              ending <- doing system SetUpStore maxBound
+              steps <- planned system setUp
+              ending <- doing system setUp maxBound
               (volumes, _, files) <- state world system
               pure $
                 assertEqual "steps" (Right [RecordVolume, StartAtBoot]) steps
@@ -522,14 +627,14 @@ testSelfVolumeIO = do
       runTestM "a volume in use elsewhere is not moved, and its holder is named" . onMac emptyWorld $ \base world system -> do
         modifyIORef' world (\now -> now {worldVolumes = [store user [] (Just (base </> "elsewhere"))], worldBusy = True})
         Dir.createDirectoryIfMissing True (base </> "elsewhere")
-        ending <- doing system SetUpStore maxBound
+        ending <- doing system setUp maxBound
         now <- readIORef world
         pure $
           assertEqual "stopped" True (case ending of Stopped _ MountVolume why _ -> "in use by tail (process 1171)" `T.isInfixOf` why; _ -> False)
             `andThen` assertEqual "not moved" [Just (base </> "elsewhere")] (map fakeMount (worldVolumes now)),
       runTestM "a volume that is not the user's, two of them, or ownership off are refused and nothing is run" $ do
         let refusedIn volumes = onMac emptyWorld {worldVolumes = volumes} $ \_ world system -> do
-              answers <- traverse (planned system) [SetUpStore, TakeDownStore]
+              answers <- traverse (planned system) [setUp, TakeDownStore]
               now <- readIORef world
               pure (all (either (const True) (const False)) answers, changes now)
         results <-
@@ -542,7 +647,7 @@ testSelfVolumeIO = do
             ]
         pure (assertEqual "refused" (replicate 4 (True, [])) results),
       runTestM "a deletion looks again at whose the volume is, and deletes another's never" . onMac emptyWorld $ \_ world system -> do
-        _ <- doing system SetUpStore maxBound
+        _ <- doing system setUp maxBound
         modifyIORef' world (\now -> now {worldRan = [], worldVolumes = [volume {fakeOwner = 502} | volume <- worldVolumes now]})
         ended <- machinePerform (volumeMachine system user) (DeleteVolume storeUuid)
         now <- readIORef world
@@ -580,7 +685,7 @@ testSelfVolumeIO = do
         let other = (store user [] Nothing) {fakeUuid = secondUuid}
             -- Whether an install and an uninstall are refused, over a volume
             -- mounted as said below the folder of the test.
-            over volumes = for [SetUpStore, TakeDownStore] $ \part -> onMac emptyWorld $ \_ world system -> do
+            over volumes = for [setUp, TakeDownStore] $ \part -> onMac emptyWorld $ \_ world system -> do
               let placed = [volume {fakeMount = systemNix system <$ fakeMount volume} | volume <- volumes]
               Dir.createDirectoryIfMissing True (systemNix system)
               for_ placed $ \volume -> for_ (fakeMount volume) $ \at -> traverse_ (Dir.createDirectoryIfMissing True . (at </>) . fst) (fakeHeld volume)
@@ -608,7 +713,7 @@ testSelfVolumeIO = do
             `andThen` assertEqual "mounted over ours" [(True, True, []), (True, True, [])] mountedOver
             `andThen` assertEqual "upstream's database" [False, True] [refused | (refused, _, _) <- upstream],
       runTestM "a volume that has come to hold upstream's database is not deleted" . onMac emptyWorld $ \_ world system -> do
-        _ <- doing system SetUpStore maxBound
+        _ <- doing system setUp maxBound
         modifyIORef' world (\now -> now {worldRan = [], worldVolumes = map (\volume -> volume {fakeHeld = ("var/nix/db/db.sqlite", user) : fakeHeld volume}) (worldVolumes now)})
         Dir.createDirectoryIfMissing True (systemNix system </> "var/nix/db/db.sqlite")
         ended <- machinePerform (volumeMachine system user) (DeleteVolume storeUuid)
@@ -623,7 +728,7 @@ testSelfVolumeIO = do
             with volumes before = onMac emptyWorld {worldVolumes = volumes} $ \_ world system -> do
               let fstab = before (systemNix system)
               BS.writeFile (systemFstab system) fstab
-              install <- planned system SetUpStore
+              install <- planned system setUp
               _ <- doing system TakeDownStore maxBound
               kept <- BS.readFile (systemFstab system)
               now <- readIORef world
@@ -639,7 +744,7 @@ testSelfVolumeIO = do
               machine <-
                 Install.machineAt
                   (\_ -> pure ())
-                  (Install.Places common StoreOnly [] Nothing (makeVersion [1, 2]) Nothing (\_ -> pure (Right ())))
+                  (Install.Places common StoreOnly WhereFileVault [] Nothing (makeVersion [1, 2]) Nothing (\_ -> pure (Right ())))
               found <- machineLook machine ()
               steps <- either (ioError . userError . show) (pure . Installing.planSteps) (Installing.installPlan found)
               (,) steps <$> runSteps (machinePerform machine) steps
@@ -654,14 +759,14 @@ testSelfVolumeIO = do
         let program = base </> "release/bin/nova-nix"
             arguments = ["self", "install", "--store-only", "--owner", show me, "--yes"]
         pure $
-          assertEqual "steps" [Installing.SetUpVolume] (fst rootRefused)
+          assertEqual "steps" [Installing.SetUpVolume PlainVolume] (fst rootRefused)
             `andThen` assertEqual "no sudo" (why sudoRefused) (why noSudo)
             `andThen` assertEqual "sudo" (replicate 3 ("/usr/bin/sudo", ["--set-home", "--", program] <> arguments)) calls
             `andThen` assertEqual "root's" "the part that takes root did not finish, for the reason above" (why rootRefused)
             `andThen` assertEqual "sudo's" ("sudo did not run it; to do it another way, run as root: " <> T.pack (unwords (program : arguments))) (why sudoRefused),
       runTestM "an uninstall has root remove the volume, and not the tree in it" . onMac emptyWorld $ \base world system -> do
         me <- User.getEffectiveUserID
-        _ <- doing system SetUpStore maxBound
+        _ <- doing system setUp maxBound
         modifyIORef' world (\now -> now {worldVolumes = [volume {fakeOwner = me} | volume <- worldVolumes now]})
         Dir.createDirectoryIfMissing True (systemNix system </> "store")
         ran <- newIORef []
@@ -701,6 +806,148 @@ testSelfVolumeIO = do
           assertEqual "told" [Uninstalling.RemoveStoreVolume (Just (storeUuid, Uninstalling.NotAtNix)), Uninstalling.RemoveUserState] steps
             `andThen` assertEqual "ended" Finished ending
             `andThen` assertEqual "the other stays" [other] (worldVolumes now),
+      runTestM "with FileVault on a new volume is encrypted, under a password root alone reads" . onMac emptyWorld {worldFileVault = ExitSuccess} $ \_ world system -> do
+        ending <- doing system setUp maxBound
+        now <- readIORef world
+        kept <- BS.readFile (passwordFile system)
+        mode <- modeOf (passwordFile system)
+        script <- BS.readFile (systemSupport system </> "nova-nix-mount")
+        again <- planned system setUp
+        let uuid = T.unpack storeUuid
+        pure $
+          assertEqual "ended" Finished ending
+            `andThen` assertEqual "encrypted" [(Just kept, False)] [(fakePassword volume, fakeLocked volume) | volume <- worldVolumes now]
+            `andThen` assertEqual "the password" (64, True, 0o600) (BS.length kept, BC.all isHexDigit kept, mode)
+            `andThen` assertEqual "after the mount, before the job" ["mount", "chown", "apfs", "bootstrap"] (drop 3 [if program == "diskutil" || program == "launchctl" then unwords (take 1 arguments) else program | (program, arguments) <- changes now])
+            `andThen` assertEqual "run" True (("diskutil", ["apfs", "encryptVolume", uuid, "-user", "disk", "-stdinpassphrase"]) `elem` changes now)
+            `andThen` assertEqual "the script" (bootScript (systemNix system) (Just (passwordFile system)) storeUuid) script
+            `andThen` assertEqual "in no argument and nothing said" False (kept `BS.isInfixOf` BC.pack (show (worldRan now, worldSaid now, ending, again)))
+            `andThen` assertEqual "again" (Right []) again,
+      runTestM "a plain volume with a store is encrypted in place, and its job rewritten" . onMac emptyWorld $ \_ world system -> do
+        _ <- doing system setUp maxBound
+        modifyIORef' world (\now -> now {worldVolumes = [volume {fakeHeld = [("store", user)]} | volume <- worldVolumes now]})
+        Dir.createDirectoryIfMissing True (systemNix system </> "store")
+        steps <- planned system encryptAnyway
+        ending <- doing system encryptAnyway maxBound
+        now <- readIORef world
+        script <- BS.readFile (systemSupport system </> "nova-nix-mount")
+        again <- planned system encryptAnyway
+        pure $
+          assertEqual "steps" (Right [EncryptVolume, StartAtBoot]) steps
+            `andThen` assertEqual "ended" Finished ending
+            `andThen` assertEqual "encrypted" [True] (map (isJust . fakePassword) (worldVolumes now))
+            `andThen` assertEqual "unlocks" True ("unlockVolume" `BS.isInfixOf` script)
+            `andThen` assertEqual "again" (Right []) again,
+      runTestM "a locked volume is unlocked to be looked at, and again to be mounted" . onMac emptyWorld {worldVolumes = [encrypted Nothing]} $ \_ world system -> do
+        keepPassword system password
+        ending <- doing system setUp maxBound
+        now <- readIORef world
+        pure $
+          assertEqual "ended" Finished ending
+            `andThen` assertEqual "mounted" [(Just (systemNix system), False)] [(fakeMount volume, fakeLocked volume) | volume <- worldVolumes now]
+            -- The look that is planned by, the step's own, and its mount.
+            `andThen` assertEqual "unlocks" True (length [() | (_, "apfs" : "unlockVolume" : _) <- worldRan now] >= 3),
+      runTestM "an encrypted volume mounted elsewhere is unlocked where it moves to" . onMac emptyWorld $ \base world system -> do
+        let elsewhere = base </> "elsewhere"
+        Dir.createDirectoryIfMissing True elsewhere
+        keepPassword system password
+        modifyIORef' world (\now -> now {worldVolumes = [encrypted (Just elsewhere)]})
+        ending <- doing system setUp maxBound
+        now <- readIORef world
+        pure $
+          assertEqual "ended" Finished ending
+            `andThen` assertEqual "moved" [(Just (systemNix system), False)] [(fakeMount volume, fakeLocked volume) | volume <- worldVolumes now],
+      runTestM "a locked volume with no password is left, by an install and an uninstall" . onMac emptyWorld {worldVolumes = [encrypted Nothing]} $ \_ world system -> do
+        answers <- traverse (planned system) [setUp, TakeDownStore]
+        asUser <- lookVolume system AsUser user
+        now <- readIORef world
+        pure $
+          assertEqual "refused" [True, True] [either (T.isInfixOf "PasswordMissing") (const False) answered | answered <- answers]
+            `andThen` assertEqual "the user's look agrees" (Right False) (factPassword <$> asUser)
+            `andThen` assertEqual "nothing run" [] (worldRan now),
+      runTestM "a password that does not open the volume fails with what diskutil said" . onMac emptyWorld {worldVolumes = [encrypted Nothing]} $ \_ _ system -> do
+        keepPassword system (BC.replicate 64 'b')
+        answered <- planned system TakeDownStore
+        let said why = all (`T.isInfixOf` why) ["unlockVolume", "failed: refused", "its password is read from " <> T.pack (passwordFile system)]
+        pure (assertEqual "failed" True (either said (const False) answered)),
+      runTestM "a password is on the disk before diskutil has it, and the next run uses it" . onMac emptyWorld {worldEncryptFails = True} $ \_ world system -> do
+        first <- doing system encryptAnyway maxBound
+        kept <- BS.readFile (passwordFile system)
+        plain <- map fakePassword . worldVolumes <$> readIORef world
+        modifyIORef' world (\now -> now {worldEncryptFails = False})
+        ending <- doing system encryptAnyway maxBound
+        now <- readIORef world
+        pure $
+          assertEqual "stopped" True (case first of Stopped _ EncryptVolume why _ -> not (TE.decodeUtf8Lenient kept `T.isInfixOf` why); _ -> False)
+            `andThen` assertEqual "plain" [Nothing] plain
+            `andThen` assertEqual "ended" Finished ending
+            `andThen` assertEqual "the same password" [Just kept] (map fakePassword (worldVolumes now)),
+      runTestM "a password that is there is kept, of any form, and an empty file is not one" $ do
+        let encryptedOver there = onMac emptyWorld $ \_ world system -> do
+              keepPassword system there
+              _ <- doing system encryptAnyway maxBound
+              map fakePassword . worldVolumes <$> readIORef world
+        typed <- encryptedOver "typed by hand"
+        empty <- encryptedOver ""
+        pure $
+          assertEqual "kept" [Just "typed by hand"] typed
+            `andThen` assertEqual "made" [Just 64] (map (fmap BS.length) empty),
+      runTestM "no password is written for a volume that is encrypted" . onMac emptyWorld $ \_ world system -> do
+        _ <- doing system encryptAnyway maxBound
+        BS.writeFile (passwordFile system) "the user's"
+        modifyIORef' world (\now -> now {worldRan = []})
+        ended <- machinePerform (volumeMachine system user) EncryptVolume
+        kept <- BS.readFile (passwordFile system)
+        now <- readIORef world
+        pure $
+          assertEqual "ended" (Right ()) ended
+            `andThen` assertEqual "kept" "the user's" kept
+            `andThen` assertEqual "nothing run" [] (changes now),
+      runTestM "nova-nix's folder stays while a volume does, and goes whole after it" . onMac emptyWorld $ \_ _ system -> do
+        _ <- doing system encryptAnyway maxBound
+        -- What a run that was killed leaves.
+        BS.writeFile (passwordFile system <> ".new1") "half"
+        early <- machinePerform (volumeMachine system user) RemoveSupport
+        stayed <- Dir.doesFileExist (passwordFile system)
+        _ <- doing system TakeDownStore 4
+        left <- planned system TakeDownStore
+        _ <- doing system TakeDownStore maxBound
+        support <- Dir.doesDirectoryExist (systemSupport system)
+        pure $
+          assertEqual "refused" True (either (const True) (const False) early)
+            `andThen` assertEqual "stayed" True stayed
+            `andThen` assertEqual "left" (Right [RemoveSupport]) left
+            `andThen` assertEqual "no folder" False support,
+      runTestM "the look fails where FileVault or the encryption cannot be told" $ do
+        let failed start = onMac start $ \_ world system -> do
+              looked <- lookVolume system AsRoot user
+              now <- readIORef world
+              pure (either (const True) (const False) looked, changes now)
+        results <- traverse failed [emptyWorld {worldFileVault = ExitFailure 2}, emptyWorld {worldSilent = True, worldVolumes = [store user [] Nothing]}]
+        pure (assertEqual "failed" (replicate 2 (True, [])) results),
+      runTestM "the user's plan says the volume will be encrypted, and passes --encrypt on" . onMac emptyWorld $ \base world system -> do
+        ran <- newIORef []
+        common <- userPlaces base system ran (pure (ExitFailure 1))
+        let stepsFor asked = do
+              machine <- Install.machineAt (\_ -> pure ()) (Install.Places common StoreOnly asked [] Nothing (makeVersion [1, 2]) Nothing (\_ -> pure (Right ())))
+              found <- machineLook machine ()
+              steps <- either (ioError . userError . show) (pure . Installing.planSteps) (Installing.installPlan found)
+              void (runSteps (machinePerform machine) steps)
+              pure steps
+        new <- stepsFor EncryptAnyway
+        modifyIORef' world (\now -> now {worldFileVault = ExitSuccess})
+        fileVault <- stepsFor WhereFileVault
+        calls <- readIORef ran
+        pure $
+          assertEqual "steps" (replicate 2 [Installing.SetUpVolume EncryptedVolume]) [new, fileVault]
+            `andThen` assertEqual
+              "words"
+              [ "set up an APFS volume of its own for your store at /nix, which takes root",
+                "set up an encrypted APFS volume of its own for your store at /nix, which takes root",
+                "encrypt nova-nix's volume, which takes root"
+              ]
+              (map (Installing.describeStep . Installing.SetUpVolume) [PlainVolume, EncryptedVolume, EncryptionAlone])
+            `andThen` assertEqual "--encrypt" [True, False] ["--encrypt" `elem` arguments | (_, arguments) <- calls],
       runTestM "a program's errors are part of its answer where it failed, however long" $ do
         let sh script = systemRun (macSystem (\_ -> pure ())) "/bin/sh" ["-c", script] ""
             long = "i=0; while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; echo 0123456789012345678901234567890123456789 >&2; i=$((i+1)); done"

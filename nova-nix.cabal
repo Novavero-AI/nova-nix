@@ -585,7 +585,8 @@ library cli
   -- library's floor for unix.  Nix.Cli.Self.Windows removes an install, and
   -- cbits/nn_self_delete.c the program that runs.  cbits/nn_elevate.c has
   -- shell32 and Windows' prompt start the program with administrator rights
-  -- (Nix.Cli.Self.Elevate), with COM from ole32.
+  -- (Nix.Cli.Self.Elevate), with COM from ole32.  Nix.Cli.Self.Posix.Volume
+  -- makes the password of an encrypted volume with crypton.
   if os(windows)
     exposed-modules:
         Nix.Cli.Self.Windows
@@ -605,7 +606,8 @@ library cli
         Nix.Cli.Self.Posix.Install
         Nix.Cli.Self.Posix.Volume
     build-depends:
-        unix              >= 2.8.8 && < 2.9
+        crypton           >= 1.1 && < 2
+      , unix              >= 2.8.8 && < 2.9
 
 -- ---------------------------------------------------------------------------
 -- CLI executable

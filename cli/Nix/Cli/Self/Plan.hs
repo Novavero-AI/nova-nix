@@ -13,6 +13,7 @@ module Nix.Cli.Self.Plan
 
     -- * The part that is root's on macOS
     StorePart (..),
+    EncryptAsked (..),
     storePartArguments,
     storePartFailed,
 
@@ -84,8 +85,16 @@ data Scope
     WholeInstall !Audience
   deriving (Eq, Show)
 
+-- | When the store's volume on macOS is encrypted.
+data EncryptAsked
+  = -- | Where FileVault is on.
+    WhereFileVault
+  | -- | With FileVault off too.
+    EncryptAnyway
+  deriving (Eq, Show)
+
 -- | What of the store's volume on macOS is done as root, for one user.
-data StorePart = SetUpStore | TakeDownStore
+data StorePart = SetUpStore !EncryptAsked | TakeDownStore
   deriving (Eq, Show)
 
 -- | The arguments that have the program do root's part alone, for the user
@@ -95,7 +104,7 @@ storePartArguments part user =
   ["self"] <> command <> ["--owner", show user, "--yes"]
   where
     command = case part of
-      SetUpStore -> ["install", "--store-only"]
+      SetUpStore asked -> ["install", "--store-only"] <> ["--encrypt" | asked == EncryptAnyway]
       TakeDownStore -> ["uninstall", "--remove-store"]
 
 -- | The status root's part ends with where it was refused or failed, having

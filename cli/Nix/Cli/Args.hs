@@ -57,7 +57,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Scope (..), StoreFate (..), StorePart (..))
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))
@@ -278,13 +278,13 @@ data Command
     -- release, the one named, as the command line spells it, or the newest.
     -- With @--dry-run@ it says what it would change.
     CmdSelfUpgrade !(Maybe String) !Changes
-  | -- | @self install [--daemon | --store-only] [--yes] [--dry-run]@: install the release
-    -- the program is part of, or set up the store alone, asking first unless
-    -- @--yes@ is given.
-    CmdSelfInstall !Scope !Confirmation !Changes
-  | -- | @self install --store-only --owner UID@ and @self uninstall
-    -- --remove-store --owner UID@: root's part on macOS, for the user with
-    -- this id.
+  | -- | @self install [--daemon | --store-only] [--encrypt] [--yes]
+    -- [--dry-run]@: install the release the program is part of, or set up the
+    -- store alone, asking first unless @--yes@ is given.
+    CmdSelfInstall !Scope !EncryptAsked !Confirmation !Changes
+  | -- | @self install --store-only [--encrypt] --owner UID@ and @self
+    -- uninstall --remove-store --owner UID@: root's part on macOS, for the
+    -- user with this id.
     CmdSelfStorePart !StorePart !Word32 !Confirmation !Changes
   | -- | @self uninstall [--daemon] [--remove-store] [--yes] [--dry-run]@:
     -- remove the install for one user, or with @--daemon@ for every user,
@@ -303,7 +303,7 @@ data Command
 -- not to.  A dry run changes nothing and asks nothing.
 commandQuestion :: Command -> Maybe Confirmation
 commandQuestion = \case
-  CmdSelfInstall _ confirmation MakeChanges -> Just confirmation
+  CmdSelfInstall _ _ confirmation MakeChanges -> Just confirmation
   CmdSelfStorePart _ _ confirmation MakeChanges -> Just confirmation
   CmdSelfUninstall _ _ confirmation MakeChanges -> Just confirmation
   _ -> Nothing
@@ -1180,27 +1180,28 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goSelf _ [] = Left "self: expected a subcommand (install, upgrade, uninstall)"
     goSelf opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelf opts ("upgrade" : rest) = goSelfUpgrade opts Nothing MakeChanges rest
-    goSelf opts ("install" : rest) = goSelfInstall opts (WholeInstall OneUser) Nothing AskFirst MakeChanges rest
+    goSelf opts ("install" : rest) = goSelfInstall opts (WholeInstall OneUser) WhereFileVault Nothing AskFirst MakeChanges rest
     goSelf opts ("uninstall" : rest) = goSelfUninstall opts OneUser KeepStore Nothing AskFirst MakeChanges rest
     goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: install, upgrade, uninstall)")
-    goSelfInstall opts scope owner confirmation changes [] = case owner of
-      Nothing -> Right opts {optCommand = CmdSelfInstall scope confirmation changes}
+    goSelfInstall opts scope asked owner confirmation changes [] = case owner of
+      Nothing -> Right opts {optCommand = CmdSelfInstall scope asked confirmation changes}
       Just user
-        | scope == StoreOnly -> Right opts {optCommand = CmdSelfStorePart SetUpStore user confirmation changes}
+        | scope == StoreOnly -> Right opts {optCommand = CmdSelfStorePart (SetUpStore asked) user confirmation changes}
         | otherwise -> Left "self install: --owner goes with --store-only"
-    goSelfInstall opts _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goSelfInstall opts scope owner confirmation changes ("--store-only" : rest)
+    goSelfInstall opts _ _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goSelfInstall opts scope asked owner confirmation changes ("--store-only" : rest)
       | scope == WholeInstall EveryUser = Left storeOfOneUser
-      | otherwise = goSelfInstall opts StoreOnly owner confirmation changes rest
-    goSelfInstall opts scope owner confirmation changes ("--daemon" : rest)
+      | otherwise = goSelfInstall opts StoreOnly asked owner confirmation changes rest
+    goSelfInstall opts scope asked owner confirmation changes ("--daemon" : rest)
       | scope == StoreOnly = Left storeOfOneUser
-      | otherwise = goSelfInstall opts (WholeInstall EveryUser) owner confirmation changes rest
-    goSelfInstall opts scope _ confirmation changes ("--owner" : value : rest) =
-      ownerId value >>= \user -> goSelfInstall opts scope (Just user) confirmation changes rest
-    goSelfInstall opts scope owner _ changes ("--yes" : rest) = goSelfInstall opts scope owner AssumeYes changes rest
-    goSelfInstall opts scope owner confirmation _ ("--dry-run" : rest) = goSelfInstall opts scope owner confirmation DryRun rest
-    goSelfInstall _ _ _ _ _ ["--owner"] = Left ownerNeedsValue
-    goSelfInstall _ _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
+      | otherwise = goSelfInstall opts (WholeInstall EveryUser) asked owner confirmation changes rest
+    goSelfInstall opts scope _ owner confirmation changes ("--encrypt" : rest) = goSelfInstall opts scope EncryptAnyway owner confirmation changes rest
+    goSelfInstall opts scope asked _ confirmation changes ("--owner" : value : rest) =
+      ownerId value >>= \user -> goSelfInstall opts scope asked (Just user) confirmation changes rest
+    goSelfInstall opts scope asked owner _ changes ("--yes" : rest) = goSelfInstall opts scope asked owner AssumeYes changes rest
+    goSelfInstall opts scope asked owner confirmation _ ("--dry-run" : rest) = goSelfInstall opts scope asked owner confirmation DryRun rest
+    goSelfInstall _ _ _ _ _ _ ["--owner"] = Left ownerNeedsValue
+    goSelfInstall _ _ _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
     storeOfOneUser = "self install: --store-only sets up the store of one user, so it does not go with --daemon"
     ownerNeedsValue = "--owner requires a value"
     -- Root owns no store of one user.

@@ -16,13 +16,13 @@ import Nix.Cli.Self.Elevate (Again (..))
 #if defined(mingw32_HOST_OS)
 import Data.Bifunctor (first)
 import Nix.Cli.Self.Elevate (rightsFor)
-import Nix.Cli.Self.Plan (Audience (..), Consent (..), Escalation (..), Prepared (..), Scope (..), SelfPlan (..), StorePart, refusedWith)
+import Nix.Cli.Self.Plan (Audience (..), Consent (..), EncryptAsked (..), Escalation (..), Prepared (..), Scope (..), SelfPlan (..), StorePart, refusedWith)
 import Nix.Cli.Self.Run (Rights (..))
 import qualified Nix.Cli.Self.Windows.Install as Windows
 import qualified Nix.Cli.Self.Windows.InstallPlan as Plan
 #else
 import Data.Bifunctor (bimap)
-import Nix.Cli.Self.Plan (Asked (..), Prepared (..), Scope, StorePart (..), refusedWith, systemRefusal)
+import Nix.Cli.Self.Plan (Asked (..), EncryptAsked (..), Prepared (..), Scope, StorePart (..), refusedWith, systemRefusal)
 import qualified Nix.Cli.Self.Posix.Install as Posix
 import qualified Nix.Cli.Self.Posix.InstallPlan as Plan
 import qualified Nix.Cli.Self.Posix.Volume as Volume
@@ -32,25 +32,28 @@ import qualified System.Posix.User as User
 #endif
 
 -- | This machine, for the install asked for, or why there is no install on it.
--- It is given the release of the running program, where to say what a step
--- waits for or leaves, and where to warn of what the machine lacks once an
--- install is done.
-installOn :: Scope -> Version -> (Text -> IO ()) -> ([Text] -> IO ()) -> IO (Either Text (Prepared Again))
+-- It is given when the store's volume is encrypted, the release of the
+-- running program, where to say what a step waits for or leaves, and where to
+-- warn of what the machine lacks once an install is done.
+installOn :: Scope -> EncryptAsked -> Version -> (Text -> IO ()) -> ([Text] -> IO ()) -> IO (Either Text (Prepared Again))
 
 -- | Root's part of an install or an uninstall for the user with this id
 -- ("Nix.Cli.Self.Posix.Volume"), or why it is not done here.  It is given
 -- where to say what a step passes over.
 storePartOn :: StorePart -> Word32 -> (Text -> IO ()) -> IO (Either Text (Prepared Again))
 
--- | Why @--owner@ is refused where there is no store on a volume.
-ownerElsewhere :: Text
+-- | Why @--owner@ and @--encrypt@ are refused where there is no store on a
+-- volume.
+ownerElsewhere, encryptElsewhere :: Text
 ownerElsewhere = "--owner is for macOS"
+encryptElsewhere = "--encrypt is for macOS"
 
 #if defined(mingw32_HOST_OS)
 
 storePartOn _ _ _ = pure (Left ownerElsewhere)
 
-installOn scope version say warn = do
+installOn _ EncryptAnyway _ _ _ = pure (Left encryptElsewhere)
+installOn scope WhereFileVault version say warn = do
   rights <- case scope of
     WholeInstall audience -> rightsFor audience
     StoreOnly -> pure RightsHeld
@@ -92,13 +95,15 @@ storePartOn part owner say
              in Right (Prepared (Volume.volumeMachine system (fromIntegral owner)) part planned)
   where
     steps nix facts = case part of
-      SetUpStore -> Volumes.setUpSteps nix facts
+      SetUpStore asked -> Volumes.setUpSteps nix asked facts
       TakeDownStore -> Volumes.removeSteps nix facts
 
-installOn scope version say _ = case systemRefusal os (ToInstall scope) of
+installOn scope asked version say _ = case systemRefusal os (ToInstall scope) of
   Just why -> pure (Left why)
-  Nothing -> do
-    let planned = bimap (refusedWith Plan.refusalText) Plan.selfPlan . Plan.installPlan
-    fmap (\machine -> Prepared machine () planned) <$> Posix.thisMachine scope version say
+  Nothing
+    | asked == EncryptAnyway, os /= "darwin" -> pure (Left encryptElsewhere)
+    | otherwise -> do
+        let planned = bimap (refusedWith Plan.refusalText) Plan.selfPlan . Plan.installPlan
+        fmap (\machine -> Prepared machine () planned) <$> Posix.thisMachine scope asked version say
 
 #endif

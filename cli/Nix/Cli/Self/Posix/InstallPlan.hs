@@ -46,6 +46,7 @@ import Data.Word (Word32)
 import Nix.Cli.Exchange (InstallState (..), ProgramFound (..), binFolder)
 import Nix.Cli.Release (releaseName)
 import Nix.Cli.Self.Plan (Consent (..), Place (..), SelfPlan (..), homeOfAnotherText, posixEveryUserText)
+import Nix.Cli.Self.Posix.VolumePlan (VolumeWork (..))
 import Nix.Cli.Self.StartupFile (StartupFile (..))
 import Nix.Store.TreeWalk (TreeKind (..))
 import System.FilePath.Posix (takeDirectory, (</>))
@@ -116,7 +117,7 @@ data StoreFound
     -- have, which is none where they are the user's.
     Standing ![(Flaw, FilePath)]
   | -- | The volume of macOS has to be set up, which root does.
-    VolumeToSetUp
+    VolumeToSetUp !VolumeWork
   | -- | Why that cannot be.
     VolumeRefused !(NonEmpty Text)
   deriving (Eq, Show)
@@ -160,7 +161,7 @@ data Step
     -- takes root.
     MakeNixRoot !FilePath
   | -- | Root's part for the store's volume on macOS.
-    SetUpVolume
+    SetUpVolume !VolumeWork
   | -- | Put the release of this version, from the first folder, in the
     -- install's folder.
     PlaceRelease !Version !FilePath !FilePath
@@ -210,7 +211,7 @@ installPlan found = maybe (Right (Plan steps notes storeDir (installVersion <$> 
     install = foundInstall found
     steps =
       [MakeNixRoot (takeDirectory storeDir) | foundStore found == ToMake]
-        <> [SetUpVolume | foundStore found == VolumeToSetUp]
+        <> [SetUpVolume work | VolumeToSetUp work <- [foundStore found]]
         <> maybe [] placing install
         <> maybe [] (map WriteStartupLine . installStartup) whole
     -- An installed program that lacks files of its release has no script for
@@ -256,7 +257,10 @@ pathFolders home root = T.pack (home </> ".nix-profile" </> binFolder) <> " and 
 describeStep :: Step -> Text
 describeStep = \case
   MakeNixRoot root -> "make " <> T.pack root <> " yours, for the store, which takes root"
-  SetUpVolume -> "set up an APFS volume of its own for your store at /nix, which takes root"
+  SetUpVolume work -> case work of
+    PlainVolume -> "set up an APFS volume of its own for your store at /nix, which takes root"
+    EncryptedVolume -> "set up an encrypted APFS volume of its own for your store at /nix, which takes root"
+    EncryptionAlone -> "encrypt nova-nix's volume, which takes root"
   PlaceRelease version _ root -> "put " <> releaseName version <> " in " <> T.pack root
   WriteStartupLine (StartupFile path _ _) -> "have " <> T.pack path <> " put nova-nix and your profile on PATH"
 

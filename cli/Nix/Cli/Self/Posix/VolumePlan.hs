@@ -12,9 +12,12 @@ module Nix.Cli.Self.Posix.VolumePlan
     volumeLabel,
     volumeFilesystem,
     bootLabel,
+    supportFolder,
+    passwordName,
 
     -- * What the programs print
     DiskInfo (..),
+    Encryption (..),
     readDiskInfo,
     readVolumes,
     holders,
@@ -41,6 +44,8 @@ module Nix.Cli.Self.Posix.VolumePlan
 
     -- * The plans
     Step (..),
+    VolumeWork (..),
+    setUpWork,
     Refusal (..),
     setUpSteps,
     removeSteps,
@@ -61,12 +66,12 @@ import Data.Char (isHexDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Cli.Self.Plan (Consent (..), SelfPlan (..), StorePart (..), posixEveryUserText, refusedWith)
+import Nix.Cli.Self.Plan (Consent (..), EncryptAsked (..), SelfPlan (..), StorePart (..), posixEveryUserText, refusedWith)
 import Nix.Json (Json (..), parseJsonBytes)
 
 -- ---------------------------------------------------------------------------
@@ -79,6 +84,12 @@ volumeLabel, volumeFilesystem, bootLabel :: String
 volumeLabel = "nova-nix Store"
 volumeFilesystem = "Case-sensitive APFS"
 bootLabel = "ai.novavero.nova-nix.store"
+
+-- | nova-nix's folder, below @/@, and the file in it that holds the password
+-- of an encrypted volume, which root alone reads.
+supportFolder, passwordName :: FilePath
+supportFolder = "Library/Application Support/nova-nix"
+passwordName = "volume-password"
 
 -- | The options fstab mounts the volume with.
 fstabOptions :: ByteString
@@ -99,8 +110,15 @@ data DiskInfo = DiskInfo
     diskContainer :: !(Maybe Text),
     diskMountPoint :: !(Maybe FilePath),
     -- | Whether the owners of files count, which is said of a mounted volume.
-    diskOwnership :: !Bool
+    diskOwnership :: !Bool,
+    -- | Nothing where diskutil does not say, as of another filesystem.
+    diskEncryption :: !(Maybe Encryption)
   }
+  deriving (Eq, Show)
+
+-- | An encrypted volume locks when it is unmounted, and is unlocked before it
+-- is mounted again.
+data Encryption = Plain | Unlocked | Locked
   deriving (Eq, Show)
 
 object :: Json -> Maybe (Map.Map Text Json)
@@ -133,7 +151,11 @@ readDiskInfo bytes = do
         diskName = name,
         diskContainer = string "APFSContainerReference" fields,
         diskMountPoint = mfilter (not . null) (T.unpack <$> string "MountPoint" fields),
-        diskOwnership = Map.lookup "GlobalPermissionsEnabled" fields == Just (JsonBool True)
+        diskOwnership = Map.lookup "GlobalPermissionsEnabled" fields == Just (JsonBool True),
+        diskEncryption = case (Map.lookup "Encryption" fields, Map.lookup "Locked" fields) of
+          (Just (JsonBool False), _) -> Just Plain
+          (Just (JsonBool True), Just (JsonBool locked)) -> Just (if locked then Locked else Unlocked)
+          _ -> Nothing
       }
 
 -- | The name and UUID of each volume of @diskutil apfs list -plist@ as JSON.
@@ -194,14 +216,20 @@ ownFstab nix facts = filter own (factFstab facts)
         || uuid `elem` factGone facts && line == fstabLine nix uuid
 
 -- | The script the boot job runs, under a name of nova-nix's, which is what
--- macOS lists among the login items.
-bootScript :: FilePath -> Text -> ByteString
-bootScript nix uuid =
-  BC.unlines
+-- macOS lists among the login items, given the password's file where the
+-- volume is encrypted.  Its path holds no quote.
+bootScript :: FilePath -> Maybe FilePath -> Text -> ByteString
+bootScript nix password uuid =
+  BC.unlines $
     [ "#!/bin/sh",
-      "# Mounts the nova-nix store when macOS starts.",
-      "exec /usr/sbin/diskutil mount -mountPoint " <> BC.pack nix <> " " <> TE.encodeUtf8 uuid
+      "# Mounts the nova-nix store when macOS starts."
     ]
+      -- This fails where the volume is unlocked already, and the mount that
+      -- follows is what counts.
+      <> ["/usr/sbin/diskutil apfs unlockVolume " <> volume <> " -nomount -stdinpassphrase <'" <> BC.pack file <> "'" | Just file <- [password]]
+      <> ["exec /usr/sbin/diskutil mount -mountPoint " <> BC.pack nix <> " " <> volume]
+  where
+    volume = TE.encodeUtf8 uuid
 
 -- | The property list of the boot job, given the script, whose path holds
 -- nothing that XML would read.
@@ -262,8 +290,10 @@ data Held = Held
 data Volume = Volume
   { volumeUuid :: !Text,
     volumeMount :: !(Maybe FilePath),
-    -- | Nothing where who looks is not root, and the volume is not mounted or
-    -- its mount point is not theirs to read.
+    volumeEncryption :: !Encryption,
+    -- | Nothing where the volume is not mounted and who looks is not root, or
+    -- it is encrypted and there is no password; and where who looks is not
+    -- root and may not read the mount point.
     volumeHeld :: !(Maybe Held)
   }
   deriving (Eq, Show)
@@ -276,8 +306,8 @@ data NixFolder = NoNix | NixIsFolder | NixIsLink
   deriving (Eq, Show)
 
 data Boot = Boot
-  { -- | Whether there is anything of the job's: a file, its folder, or the
-    -- job as launchd has it.
+  { -- | Whether there is anything of the job's: a file, or the job as
+    -- launchd has it.
     bootPresent :: !Bool,
     -- | The volume of the store for which the job is loaded and written as
     -- nova-nix writes it.
@@ -300,6 +330,10 @@ data Facts = Facts
     -- | The volumes those lines name that are not there.
     factGone :: ![Text],
     factBoot :: !Boot,
+    -- | Whether FileVault is on.
+    factFileVault :: !Bool,
+    -- | Whether nova-nix's folder is there, and the password's file in it.
+    factSupport, factPassword :: !Bool,
     -- | Whether there is an install for every user, which root's look alone
     -- says.
     factEveryUser :: !Bool
@@ -316,6 +350,7 @@ data Step
   | RecordVolume
   | -- | Mount it at the folder of the store and give it to the user.
     MountVolume
+  | EncryptVolume
   | StartAtBoot
   | StopBootJob
   | -- | Remove the volume with this UUID, and all it holds.
@@ -323,7 +358,25 @@ data Step
   | ForgetNixFolder
   | -- | Take these lines out of fstab.
     ForgetVolume ![ByteString]
+  | -- | Remove nova-nix's folder, with the password in it.
+    RemoveSupport
   deriving (Eq, Show)
+
+-- | What setting the volume up comes to, as the user's plan says it.
+data VolumeWork
+  = PlainVolume
+  | EncryptedVolume
+  | -- | The volume is in place but for its encryption.
+    EncryptionAlone
+  deriving (Eq, Show)
+
+setUpWork :: Facts -> [Step] -> VolumeWork
+setUpWork facts steps
+  | encrypts, all (`elem` [EncryptVolume, StartAtBoot]) steps = EncryptionAlone
+  | encrypts || any ((/= Plain) . volumeEncryption) (factVolumes facts) = EncryptedVolume
+  | otherwise = PlainVolume
+  where
+    encrypts = EncryptVolume `elem` steps
 
 data Refusal
   = EveryUserStore
@@ -338,6 +391,11 @@ data Refusal
     OwnershipOff !Text
   | -- | Upstream Nix keeps a store on the volume too.
     UpstreamStore !Text
+  | -- | The volume is encrypted, and there is no password for it.
+    PasswordMissing !Text
+  | -- | Encryption is asked for, and the volume at the folder is not
+    -- nova-nix's to encrypt.
+    EncryptsOwnAlone
   deriving (Eq, Show)
 
 -- | Why one of the store's volumes is not the user's.
@@ -363,8 +421,8 @@ planned refusals steps = maybe (Right steps) Left (nonEmpty refusals)
 
 -- | The steps that set the store's volume up, given the folder it is mounted
 -- at.  A volume of the user's own that is mounted there is used as it is.
-setUpSteps :: FilePath -> Facts -> Either (NonEmpty Refusal) [Step]
-setUpSteps nix facts = planned refusals (if isJust (factOther facts) then [] else steps)
+setUpSteps :: FilePath -> EncryptAsked -> Facts -> Either (NonEmpty Refusal) [Step]
+setUpSteps nix asked facts = planned refusals (if isJust (factOther facts) then [] else steps)
   where
     ours = factVolumes facts
     refusals =
@@ -372,7 +430,12 @@ setUpSteps nix facts = planned refusals (if isJust (factOther facts) then [] els
         <> [FstabMounts (TE.decodeUtf8Lenient line) | line <- factFstab facts, line `notElem` ownFstab nix facts]
         <> [AnotherAtNix | Just held <- [factOther facts], heldWhose held /= Theirs]
         <> [OwnershipOff (T.pack nix) | Just held <- [factOther facts], not (heldOwnership held)]
+        <> [EncryptsOwnAlone | asked == EncryptAnyway, isJust (factOther facts)]
         <> volumeRefusals facts
+        -- It could not be mounted after a restart.
+        <> [PasswordMissing (volumeUuid volume) | not (factPassword facts), volume <- ours, volumeEncryption volume /= Plain]
+    encrypting = asked == EncryptAnyway || factFileVault facts
+    encryption = [EncryptVolume | encrypting, undone ((/= Plain) . volumeEncryption)]
     -- What is not done for this volume, or for the one to be made.
     undone done = case ours of
       [volume] -> not (done volume)
@@ -382,26 +445,35 @@ setUpSteps nix facts = planned refusals (if isJust (factOther facts) then [] els
         <> [CreateVolume | null ours]
         <> [RecordVolume | undone (\volume -> factFstab facts == [fstabLine nix (volumeUuid volume)])]
         <> [MountVolume | undone (\volume -> volumeMount volume == Just nix && fmap heldWhose (volumeHeld volume) == Just Theirs)]
-        <> [StartAtBoot | undone (\volume -> bootCurrent (factBoot facts) == Just (volumeUuid volume))]
+        <> encryption
+        -- The job's script is another for an encrypted volume.
+        <> [StartAtBoot | not (null encryption) || undone (\volume -> bootCurrent (factBoot facts) == Just (volumeUuid volume))]
 
 -- | The steps that remove the store's volume and what mounts it, given the
 -- folder it is mounted at.  The folder stays declared where something else
 -- uses it.  A volume that upstream Nix manages a store on is left.
 removeSteps :: FilePath -> Facts -> Either (NonEmpty Refusal) [Step]
-removeSteps nix facts = planned (volumeRefusals facts <> upstream) steps
+removeSteps nix facts = planned (volumeRefusals facts <> upstream <> unreadable) steps
   where
     ours = factVolumes facts
     own = ownFstab nix facts
     upstream = [UpstreamStore (volumeUuid volume) | volume <- ours, any heldUpstream (volumeHeld volume)]
-    present = not (null ours && null own) || bootPresent (factBoot facts) || factSyntheticFile facts
+    -- Whose an encrypted volume is cannot be read without its password once
+    -- it is unmounted, which locks it.
+    unreadable = [PasswordMissing (volumeUuid volume) | not (factPassword facts), volume <- ours, volumeEncryption volume /= Plain, isNothing (volumeMount volume)]
+    present = not (null ours && null own) || bootPresent (factBoot facts) || factSyntheticFile facts || factSupport facts
     elsewise = isJust (factOther facts) || length own < length (factFstab facts)
-    -- The volume goes last: where a run was cut short, it still says that the
-    -- records are nova-nix's.
+    -- The volume goes after its records: where a run was cut short, it still
+    -- says that they are nova-nix's.
     steps =
       [StopBootJob | bootPresent (factBoot facts)]
         <> [ForgetNixFolder | present, not elsewise, factSyntheticFile facts || factSyntheticLine facts]
         <> [ForgetVolume own | not (null own)]
         <> map (DeleteVolume . volumeUuid) ours
+        -- A password with no volume that goes may be that of one that the look
+        -- does not know, such as one renamed, where something else is at the
+        -- folder.
+        <> [RemoveSupport | factSupport facts, not (factPassword facts && null ours && elsewise)]
 
 -- ---------------------------------------------------------------------------
 -- The words
@@ -413,11 +485,13 @@ describeStep = \case
   CreateVolume -> "create the APFS volume " <> label
   RecordVolume -> "record the volume in /etc/fstab"
   MountVolume -> "mount the volume at /nix and make it yours"
+  EncryptVolume -> "encrypt nova-nix's volume"
   StartAtBoot -> "have macOS mount the volume at boot"
   StopBootJob -> "remove the job that mounts the volume at boot"
   DeleteVolume uuid -> "delete the volume " <> label <> " (" <> uuid <> "), with the store and everything else on it"
   ForgetNixFolder -> "stop macOS from making /nix"
   ForgetVolume _ -> "take the volume out of /etc/fstab"
+  RemoveSupport -> "remove nova-nix's folder in /Library/Application Support, with the volume's password if it has one"
   where
     label = "'" <> T.pack volumeLabel <> "'"
 
@@ -432,6 +506,10 @@ refusalText = \case
   VolumeRootsOwn uuid -> "the volume " <> uuid <> " is root's and holds something, so it is left alone"
   OwnershipOff named -> "ownership is off on " <> named <> ", so whose it is cannot be told; to turn it on, run: sudo diskutil enableOwnership " <> named
   UpstreamStore uuid -> "upstream Nix keeps a store on the volume " <> uuid <> " too, so it is not deleted"
+  PasswordMissing uuid -> "the volume " <> uuid <> " is encrypted, and " <> passwordFile <> ", which holds its password, is not there, so the volume is left as it is; put the password in that file, with no newline, for root alone and with mode 0600, and run this again. Another macOS system on this disk that uses the volume has the password in the same file of its own. Where the password is lost, to give up the store on the volume, run: sudo diskutil apfs deleteVolume " <> uuid
+  EncryptsOwnAlone -> "the volume mounted at /nix is not one nova-nix made, so --encrypt does not apply to it"
+  where
+    passwordFile = T.pack ("/" <> supportFolder <> "/" <> passwordName)
 
 -- | Why root has no store of one user.
 rootAccountText :: Text
@@ -458,8 +536,9 @@ selfPlan part = either (Left . refusedWith refusalText) (Right . plan)
         }
     (verb, consent, nothing, finished) = case part of
       -- The run of the user's says how an install ended.
-      SetUpStore -> ("install", UnlessNo, "/nix is set up already; nothing was changed.", const [])
+      SetUpStore _ -> ("install", UnlessNo, "/nix is set up already; nothing was changed.", encrypted)
       TakeDownStore -> ("uninstall", OnlyOnYes, "Nothing of nova-nix's holds /nix; nothing was changed.", removed)
+    encrypted steps = ["macOS goes on encrypting the volume in the background." | EncryptVolume `elem` steps]
     removed steps =
       ["The volume of the store is removed." | any deletes steps]
         <> ["macOS removes the empty /nix at the next restart." | ForgetNixFolder `elem` steps]

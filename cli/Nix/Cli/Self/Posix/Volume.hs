@@ -19,9 +19,10 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, catch, finally, tryJust)
-import Control.Monad (filterM, guard, join, unless, when)
-import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Control.Monad (filterM, guard, join, mfilter, unless, when)
+import Control.Monad.Except (ExceptT (..), catchError, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
+import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -33,12 +34,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
-import Nix.Cli.Self.Plan (StorePart)
+import Nix.Cli.Self.Plan (EncryptAsked (..), StorePart)
 import Nix.Cli.Self.Posix.Files (attempt, kindOf, renameOver, statusAt)
 import Nix.Cli.Self.Posix.Plan (everyUserMarks)
 import Nix.Cli.Self.Posix.VolumePlan
   ( Boot (..),
     DiskInfo (..),
+    Encryption (..),
     Facts (..),
     Held (..),
     NixFolder (..),
@@ -54,28 +56,35 @@ import Nix.Cli.Self.Posix.VolumePlan
     holders,
     isVolumeUuid,
     lineUuid,
+    passwordName,
     readDiskInfo,
     readVolumes,
     refusalText,
     removeSteps,
     setUpSteps,
+    supportFolder,
     volumeFilesystem,
     volumeLabel,
     whoseRoot,
   )
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Concurrent (overlapped)
+import Nix.Hash (bytesToHexText)
 import Nix.Process (withCreateProcess)
+import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..))
 import Nix.Store.Upstream (upstreamDatabasePath)
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))
+import System.FileLock (SharedExclusive (..), withFileLock)
 import System.FilePath (makeRelative, takeDirectory, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (isPermissionError)
 import qualified System.Posix.Files as Posix
+import System.Posix.IO (OpenMode (..), closeFd, defaultFileFlags, openFd)
 import qualified System.Posix.Temp as Temp
 import System.Posix.Types (DeviceID, FileMode, UserID)
+import System.Posix.Unistd (fileSynchronise)
 import qualified System.Process as Process
 
 -- | Where the parts of a volume's setup are, and how a program is run.
@@ -85,8 +94,9 @@ data System = System
     systemSyntheticConf, systemSyntheticFile, systemFstab :: !FilePath,
     -- | nova-nix's folder below @/Library@, and the boot job's property list.
     systemSupport, systemPlist :: !FilePath,
-    -- | The folder of root's in which a mount point to look from is made.
-    systemLookParent :: !FilePath,
+    -- | The folder of root's in which a mount point to look from is made, and
+    -- the lock held while the volume's password is written or removed.
+    systemLookParent, systemLock :: !FilePath,
     systemEveryUser :: ![FilePath],
     -- | Run a program with these arguments and this input, and answer how it
     -- ended and what it printed, with what it wrote of errors after that
@@ -109,9 +119,10 @@ systemAt base say =
       systemSyntheticConf = base </> "etc/synthetic.conf",
       systemSyntheticFile = base </> "etc/synthetic.d/nova-nix",
       systemFstab = base </> "etc/fstab",
-      systemSupport = base </> "Library/Application Support/nova-nix",
+      systemSupport = base </> supportFolder,
       systemPlist = base </> "Library/LaunchDaemons" </> bootLabel <> ".plist",
       systemLookParent = base </> "private/var/root",
+      systemLock = base </> "private/var/run" </> bootLabel <> ".lock",
       systemEveryUser = everyUserMarks,
       systemRun = runProgram,
       systemStat = fmap (\status -> (Posix.fileOwner status, Posix.deviceID status)) . Posix.getSymbolicLinkStatus,
@@ -144,7 +155,7 @@ runProgram program arguments input =
           Process.std_err = Process.CreatePipe
         }
 
-diskutil, launchctl, plutil, lsof, apfsUtil, chown, env, vifs, ed :: FilePath
+diskutil, launchctl, plutil, lsof, apfsUtil, chown, env, vifs, ed, fdesetup :: FilePath
 diskutil = "/usr/sbin/diskutil"
 launchctl = "/bin/launchctl"
 plutil = "/usr/bin/plutil"
@@ -154,6 +165,7 @@ chown = "/usr/sbin/chown"
 env = "/usr/bin/env"
 vifs = "/usr/sbin/vifs"
 ed = "/bin/ed"
+fdesetup = "/usr/bin/fdesetup"
 
 -- | How long each further try to delete a volume waits, while the kernel
 -- still holds it after its unmount.
@@ -165,13 +177,27 @@ deleteWaits = [1000000, 2000000, 4000000]
 syntheticLine :: ByteString
 syntheticLine = "nix"
 
-folderMode, programMode, fileMode :: FileMode
+folderMode, programMode, fileMode, secretMode :: FileMode
 folderMode = 0o755
 programMode = 0o755
 fileMode = 0o644
+secretMode = 0o600
+
+-- | The random bytes of a volume's password, which is them in hex.
+passwordBytes :: Int
+passwordBytes = 32
 
 bootScriptPath :: System -> FilePath
 bootScriptPath system = systemSupport system </> "nova-nix-mount"
+
+passwordPath :: System -> FilePath
+passwordPath system = systemSupport system </> passwordName
+
+-- | The boot job's script for a volume as it is.
+scriptFor :: System -> Encryption -> Text -> ByteString
+scriptFor system encryption = bootScript (systemNix system) password
+  where
+    password = if encryption == Plain then Nothing else Just (passwordPath system)
 
 -- | Run a program, and fail with what it printed where it fails.
 run :: System -> FilePath -> [String] -> ByteString -> ExceptT Text IO ByteString
@@ -215,6 +241,11 @@ lookVolume system looker owner = join <$> attempt (runExceptT (lookFacts system 
 lookFacts :: System -> Looker -> UserID -> ExceptT Text IO Facts
 lookFacts system looker owner = do
   let nix = systemNix system
+  (fileVault, _) <- liftIO (systemRun system fdesetup ["isactive"] BS.empty)
+  unless (fileVault `elem` [ExitSuccess, ExitFailure 1]) $
+    throwError ("could not tell whether FileVault is on: " <> T.pack fdesetup <> " isactive failed")
+  support <- isJust <$> liftIO (statusAt (systemSupport system))
+  password <- isJust <$> liftIO (statusAt (passwordPath system))
   container <- containerOfRoot system
   listed <- run system diskutil ["apfs", "list", "-plist", T.unpack container] BS.empty >>= asJson system
   named <- maybe (throwError "could not read the volumes diskutil lists") (pure . mapMaybe labelled) (readVolumes listed)
@@ -223,6 +254,7 @@ lookFacts system looker owner = do
     info <- diskInfo system (T.unpack uuid) >>= maybe (throwError ("the volume " <> uuid <> " went away")) pure
     unless (diskUuid info == uuid && diskName info == T.pack volumeLabel && diskContainer info == Just container) $
       throwError ("diskutil says two things of the volume " <> uuid)
+    encryption <- maybe (throwError ("diskutil does not say whether the volume " <> uuid <> " is encrypted")) pure (diskEncryption info)
     held <- case (diskMountPoint info, looker) of
       (Just at, AsRoot) -> Just <$> heldAt system owner uuid at
       -- Where the user may not read the volume, root's look decides.
@@ -230,9 +262,10 @@ lookFacts system looker owner = do
         ExceptT $
           tryJust (guard . isPermissionError) (runExceptT (heldAt system owner uuid at))
             >>= either (const (pure (Right Nothing))) (pure . fmap Just)
-      (Nothing, AsRoot) -> Just <$> lookUnmounted system owner uuid
-      (Nothing, AsUser) -> pure Nothing
-    pure (Volume uuid (diskMountPoint info) held)
+      -- An encrypted volume cannot be mounted without its password.
+      (Nothing, AsRoot) | encryption == Plain || password -> Just <$> lookUnmounted system owner uuid
+      (Nothing, _) -> pure Nothing
+    pure (Volume uuid (diskMountPoint info) encryption held)
   status <- liftIO (statusAt nix)
   apart <- case fmap kindOf status of
     Just TreeDirectory -> liftIO $ do
@@ -254,7 +287,7 @@ lookFacts system looker owner = do
             pure (Just (Held (maybe True diskOwnership mounted) whose False))
   fstab <- maybe [] (fstabLines nix) <$> liftIO (contents (systemFstab system))
   gone <- filterM (fmap isNothing . diskInfo system . T.unpack) [uuid | Just uuid <- map lineUuid fstab, uuid `notElem` named]
-  boot <- lookBoot system named
+  boot <- lookBoot system [(volumeUuid volume, volumeEncryption volume) | volume <- volumes]
   conf <- maybe [] BC.lines <$> liftIO (contents (systemSyntheticConf system))
   file <- liftIO (statusAt (systemSyntheticFile system))
   everyUser <- case looker of
@@ -274,6 +307,9 @@ lookFacts system looker owner = do
         factFstab = fstab,
         factGone = gone,
         factBoot = boot,
+        factFileVault = fileVault == ExitSuccess,
+        factSupport = support,
+        factPassword = password,
         factEveryUser = any isJust everyUser
       }
   where
@@ -330,10 +366,23 @@ lookUnmounted system owner uuid =
       (Temp.mkdtemp (systemLookParent system </> "nova-nix-look."))
       (\at -> Dir.removeDirectory at `catch` \(_ :: IOException) -> systemSay system ("Left " <> T.pack at <> " in place."))
     $ \at -> runExceptT $ do
-      _ <- run system diskutil ["mount", "readOnly", "nobrowse", "-mountOptions", "owners", "-mountPoint", at, T.unpack uuid] BS.empty
+      mountVolume system uuid ["readOnly", "nobrowse", "-mountOptions", "owners"] at
       ExceptT $
         runExceptT (heldAt system owner uuid at)
           `finally` (unmount system uuid at >>= either (systemSay system) pure)
+
+-- | Mount a volume at a folder with these options, unlocked first where it is
+-- locked.
+mountVolume :: System -> Text -> [String] -> FilePath -> ExceptT Text IO ()
+mountVolume system uuid options at = do
+  info <- diskInfo system (T.unpack uuid)
+  when (any ((== Just Locked) . diskEncryption) info) $ do
+    password <- liftIO (contents (passwordPath system)) >>= maybe (throwError (refusalText (PasswordMissing uuid))) pure
+    let unlock = run system diskutil ["apfs", "unlockVolume", T.unpack uuid, "-nomount", "-stdinpassphrase"] password
+    _ <- unlock `catchError` (throwError . (<> ("; its password is read from " <> T.pack (passwordPath system))))
+    pure ()
+  _ <- run system diskutil (["mount"] <> options <> ["-mountPoint", at, T.unpack uuid]) BS.empty
+  pure ()
 
 -- | A plain unmount.  One that is refused answers who holds the volume.
 unmount :: System -> Text -> FilePath -> IO (Either Text ())
@@ -349,15 +398,14 @@ unmount system uuid at = do
           names -> ", which is in use by " <> T.intercalate ", " names
 
 -- | The boot job, given the volumes of the store.
-lookBoot :: System -> [Text] -> ExceptT Text IO Boot
+lookBoot :: System -> [(Text, Encryption)] -> ExceptT Text IO Boot
 lookBoot system volumes = do
   plist <- liftIO (contents (systemPlist system))
   script <- liftIO (contents (bootScriptPath system))
-  support <- liftIO (statusAt (systemSupport system))
   loaded <- succeeds system launchctl ["print", "system/" <> bootLabel]
   let written = loaded && plist == Just (bootPlist (bootScriptPath system))
-      current = find (\uuid -> written && script == Just (bootScript (systemNix system) uuid)) volumes
-  pure (Boot (loaded || isJust plist || isJust script || isJust support) current)
+      current = find (\(uuid, encryption) -> written && script == Just (scriptFor system encryption uuid)) volumes
+  pure (Boot (loaded || isJust plist || isJust script) (fst <$> current))
 
 -- ---------------------------------------------------------------------------
 -- Performing
@@ -402,19 +450,31 @@ perform system owner = \case
     unless (isNothing (factOther facts)) $ throwError (refusalText AnotherAtNix)
     unless (volumeMount volume == Just nix) $ do
       for_ (volumeMount volume) $ ExceptT . unmount system (volumeUuid volume)
-      _ <- run system diskutil ["mount", "-mountPoint", nix, T.unpack (volumeUuid volume)] BS.empty
-      pure ()
+      mountVolume system (volumeUuid volume) [] nix
     (_, whose) <- mounted
     when (whose == Unclaimed) $ do
       _ <- run system chown [show owner, nix] BS.empty
       (_, after) <- mounted
       unless (after == Theirs) $ throwError (T.pack nix <> " is still not yours")
+  -- Under the lock, so that no other run puts another password in the file
+  -- between this one's and the encryption that takes it.
+  EncryptVolume -> locked $ do
+    (volume, whose) <- mounted
+    unless (whose == Theirs) $ throwError (T.pack nix <> " is not yours")
+    when (volumeEncryption volume == Plain) $ do
+      password <- liftIO (writePassword system)
+      _ <- run system diskutil ["apfs", "encryptVolume", T.unpack (volumeUuid volume), "-user", "disk", "-stdinpassphrase"] password
+      pure ()
+  RemoveSupport -> locked $ do
+    facts <- looked
+    unless (null (factVolumes facts)) $ throwError "a volume of the store is there, so its password is kept"
+    liftIO (removeTree (systemSupport system))
   StartAtBoot -> do
     (volume, whose) <- mounted
     unless (whose == Theirs) $ throwError (T.pack nix <> " is not yours")
     liftIO $ do
       makeFolder (systemSupport system)
-      writeRootFile (systemSupport system) (bootScriptPath system) programMode (bootScript nix (volumeUuid volume))
+      writeRootFile (systemSupport system) (bootScriptPath system) programMode (scriptFor system (volumeEncryption volume) (volumeUuid volume))
       writeRootFile (takeDirectory (systemPlist system)) (systemPlist system) fileMode (bootPlist (bootScriptPath system))
     stopJob
     _ <- run system launchctl ["bootstrap", "system", systemPlist system] BS.empty
@@ -424,7 +484,6 @@ perform system owner = \case
     liftIO $ do
       removeIfThere (systemPlist system)
       removeIfThere (bootScriptPath system)
-      removeIfEmpty (systemSupport system)
   DeleteVolume uuid -> do
     facts <- looked
     either (throwError . refused) (const (pure ())) (removeSteps nix facts)
@@ -456,17 +515,19 @@ perform system owner = \case
   where
     nix = systemNix system
     looked = lookFacts system AsRoot owner
+    locked action = ExceptT (withFileLock (systemLock system) Exclusive (\_ -> runExceptT action))
     refused = T.intercalate "; " . map refusalText . toList
     -- The store's volume as a look just now has it, where nothing refuses it.
     theVolume = do
       facts <- looked
-      either (throwError . refused) (const (pure ())) (setUpSteps nix facts)
+      -- What refuses a set up refuses it whether or not it encrypts.
+      either (throwError . refused) (const (pure ())) (setUpSteps nix WhereFileVault facts)
       case factVolumes facts of
         [volume] -> pure (facts, volume)
         _ -> throwError "the volume of the store is not there"
     mounted =
       theVolume >>= \case
-        (_, volume@(Volume _ (Just at) (Just held))) | at == nix -> pure (volume, heldWhose held)
+        (_, volume@(Volume _ (Just at) _ (Just held))) | at == nix -> pure (volume, heldWhose held)
         _ -> throwError ("the volume of the store is not mounted at " <> T.pack nix)
     stopJob = do
       loaded <- succeeds system launchctl ["print", "system/" <> bootLabel]
@@ -497,6 +558,24 @@ editFstab system dropped added = do
   after <- maybe [] BC.lines <$> liftIO (contents fstab)
   unless (all (`elem` after) added && all (\line -> line `notElem` after || Just line == added) dropped) $
     throwError ("editing " <> T.pack fstab <> " did not change it as asked")
+
+-- | Put the password of the volume that is to be encrypted on the disk, and
+-- answer it.  One that is there and not empty is kept, since a run that was
+-- cut short may have given it to diskutil.
+writePassword :: System -> IO ByteString
+writePassword system = do
+  let support = systemSupport system
+  makeFolder support
+  there <- mfilter (not . BS.null) <$> contents (passwordPath system)
+  password <- maybe (TE.encodeUtf8 . bytesToHexText <$> getRandomBytes passwordBytes) pure there
+  writeRootFile support (passwordPath system) secretMode password
+  -- The file's name, and the folder's where it is new, are to be on the disk
+  -- before the volume needs them.
+  for_ [support, takeDirectory support] flushFolder
+  pure password
+
+flushFolder :: FilePath -> IO ()
+flushFolder folder = bracket (openFd folder ReadOnly defaultFileFlags) closeFd fileSynchronise
 
 makeFolder :: FilePath -> IO ()
 makeFolder folder = do

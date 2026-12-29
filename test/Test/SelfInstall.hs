@@ -19,7 +19,7 @@ import qualified Data.Text as T
 import Data.Version (Version, makeVersion)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Exchange (InstallState (..), ProgramFound (..))
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), EveryUser (..), Place (..), Scope (..), StoreFate (..), agreed, questionPrompt)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), EncryptAsked (..), EveryUser (..), Place (..), Scope (..), StoreFate (..), agreed, questionPrompt)
 import Nix.Cli.Self.Run (Rights (..))
 import Nix.Cli.Self.Windows.InstallPlan
   ( DaemonFound (..),
@@ -560,13 +560,13 @@ testSelfInstall = do
         allFailures
           [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs ("self" : "install" : args))
           | (args, expected) <-
-              [ ([], Right (Cli.CmdSelfInstall (WholeInstall OneUser) AskFirst MakeChanges)),
-                (["--yes"], Right (Cli.CmdSelfInstall (WholeInstall OneUser) AssumeYes MakeChanges)),
-                (["--daemon"], Right (Cli.CmdSelfInstall (WholeInstall EveryUser) AskFirst MakeChanges)),
-                (["--dry-run", "--daemon", "--yes"], Right (Cli.CmdSelfInstall (WholeInstall EveryUser) AssumeYes DryRun)),
-                (["--store-only"], Right (Cli.CmdSelfInstall StoreOnly AskFirst MakeChanges)),
-                (["--yes", "--store-only"], Right (Cli.CmdSelfInstall StoreOnly AssumeYes MakeChanges)),
-                (["--store-only", "--dry-run"], Right (Cli.CmdSelfInstall StoreOnly AskFirst DryRun)),
+              [ ([], Right (Cli.CmdSelfInstall (WholeInstall OneUser) WhereFileVault AskFirst MakeChanges)),
+                (["--yes"], Right (Cli.CmdSelfInstall (WholeInstall OneUser) WhereFileVault AssumeYes MakeChanges)),
+                (["--daemon"], Right (Cli.CmdSelfInstall (WholeInstall EveryUser) WhereFileVault AskFirst MakeChanges)),
+                (["--dry-run", "--daemon", "--yes"], Right (Cli.CmdSelfInstall (WholeInstall EveryUser) WhereFileVault AssumeYes DryRun)),
+                (["--store-only"], Right (Cli.CmdSelfInstall StoreOnly WhereFileVault AskFirst MakeChanges)),
+                (["--yes", "--store-only"], Right (Cli.CmdSelfInstall StoreOnly WhereFileVault AssumeYes MakeChanges)),
+                (["--store-only", "--dry-run"], Right (Cli.CmdSelfInstall StoreOnly WhereFileVault AskFirst DryRun)),
                 (["--store-only", "--daemon"], Left storeOfOneUser),
                 (["--daemon", "--store-only"], Left storeOfOneUser)
               ]
