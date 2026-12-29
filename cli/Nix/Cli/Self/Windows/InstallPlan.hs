@@ -24,7 +24,6 @@ module Nix.Cli.Self.Windows.InstallPlan
     ServiceFound (..),
     RootFound (..),
     InstallFolder (..),
-    ProgramFound (..),
     Listing (..),
 
     -- * The plan
@@ -64,7 +63,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (Version, showVersion)
 import Data.Word (Word32)
-import Nix.Cli.Exchange (InstallState (..), toStartIt)
+import Nix.Cli.Exchange (InstallState (..), ProgramFound (..), toStartIt)
 import Nix.Cli.Release (releaseName)
 import Nix.Cli.Self.Plan (Audience (..), EveryUser (..), Place (..))
 import Nix.Cli.Self.Windows.Plan (binPathEntry, profilePathEntry)
@@ -104,18 +103,6 @@ data InstallFolder = InstallFolder
     -- names.
     installElsewhere :: !(Maybe FilePath)
   }
-  deriving (Eq, Show)
-
--- | What the program that runs is to the install.
-data ProgramFound
-  = -- | It is the installed program.  The install is 'CutShort' where files
-    -- of the release may be missing in it.
-    InstalledProgram !InstallState
-  | -- | It is the program of the release unpacked in this folder, which lacks
-    -- these.
-    ReleaseProgram !FilePath ![FilePath]
-  | -- | It is at this path, and is neither.
-    LooseProgram !FilePath
   deriving (Eq, Show)
 
 -- | What there is of the service of an install for every user.

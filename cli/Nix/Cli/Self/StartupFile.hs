@@ -7,8 +7,11 @@ module Nix.Cli.Self.StartupFile
   ( Dialect (..),
     StartupFile (..),
     startupFiles,
+    Written (..),
     lineMark,
+    installerLine,
     installerLines,
+    withInstallerLine,
     withoutInstallerLines,
     strayLines,
   )
@@ -16,8 +19,8 @@ where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Containers.ListUtils (nubOrd)
-import Data.Maybe (fromMaybe)
+import Data.Containers.ListUtils (nubOrdOn)
+import Data.Maybe (fromMaybe, maybeToList)
 import Data.Word (Word8)
 import System.FilePath.Posix ((</>))
 
@@ -27,7 +30,8 @@ data Dialect = PosixShell | Fish
 
 data StartupFile = StartupFile
   { startupPath :: !FilePath,
-    startupDialect :: !Dialect
+    startupDialect :: !Dialect,
+    startupWritten :: !Written
   }
   deriving (Eq, Show)
 
@@ -35,24 +39,55 @@ data StartupFile = StartupFile
 -- folder, @ZDOTDIR@ and @XDG_CONFIG_HOME@, an empty variable being unset.
 startupFiles :: FilePath -> Maybe FilePath -> Maybe FilePath -> [StartupFile]
 startupFiles home zdotdir configHome =
-  map (`StartupFile` PosixShell) (nubOrd (inHome <> [folder </> zshFile | Just folder <- [set zdotdir]]))
-    <> [StartupFile (fromMaybe (home </> ".config") (set configHome) </> "fish" </> "conf.d" </> "nova-nix.fish") Fish]
+  nubOrdOn
+    startupPath
+    ( [posix Always (home </> profileFile)]
+        <> [posix WhereThere (home </> file) | file <- [".bash_profile", ".bash_login", ".bashrc"]]
+        <> [posix (WithShell "zsh") (folder </> file) | folder <- home : maybeToList (set zdotdir), file <- zshFiles]
+    )
+    <> [StartupFile (fromMaybe (home </> ".config") (set configHome) </> "fish" </> "conf.d" </> "nova-nix.fish") Fish (WithShell "fish")]
   where
-    inHome = map (home </>) [".profile", ".bash_profile", ".bash_login", ".bashrc", zshFile]
-    zshFile = ".zshenv"
+    posix written path = StartupFile path PosixShell written
     set = \case
       Just "" -> Nothing
       named -> named
+
+-- | The file of every login shell but those with a login file of their own,
+-- and the files zsh reads.
+profileFile :: FilePath
+profileFile = ".profile"
+
+zshFiles :: [FilePath]
+zshFiles = [".zshenv", ".zprofile"]
+
+-- | When an install writes to a startup file.
+data Written
+  = -- | On every machine, making the file where it is not there.
+    Always
+  | -- | Where the file is there.
+    WhereThere
+  | -- | Where the shell of this name is installed.
+    WithShell !String
+  deriving (Eq, Show)
 
 -- | What the installer ends its lines with.
 lineMark :: ByteString
 lineMark = "# added by the nova-nix installer"
 
--- | The lines the installer writes in a dialect, without their newlines: one
--- for nova-nix's programs and one for those of the user's profile.  They name
--- the home folder by its variable.
+-- | The line @self install@ writes in a dialect, without its newline: it reads
+-- the install's script, where that is there.  A missing script leaves the
+-- startup file with status 0.
+installerLine :: Dialect -> ByteString
+installerLine = \case
+  PosixShell -> "if [ -e \"$HOME/.nova-nix/etc/profile.d/nova-nix.sh\" ]; then . \"$HOME/.nova-nix/etc/profile.d/nova-nix.sh\"; fi " <> lineMark
+  Fish -> "if test -e \"$HOME/.nova-nix/etc/profile.d/nova-nix.fish\"; source \"$HOME/.nova-nix/etc/profile.d/nova-nix.fish\"; end " <> lineMark
+
+-- | Every line that is the installer's in a dialect, without their newlines:
+-- that of @self install@, and those of the installer's script, one for
+-- nova-nix's programs and one for those of the user's profile.  Each names the
+-- home folder by its variable.
 installerLines :: Dialect -> [ByteString]
-installerLines dialect = map line [".nova-nix/bin", ".nix-profile/bin"]
+installerLines dialect = installerLine dialect : map line [".nova-nix/bin", ".nix-profile/bin"]
   where
     line folder =
       let named = "${HOME}/" <> folder
@@ -78,6 +113,19 @@ body line = fromMaybe line (BS.stripSuffix (BS.singleton newline) line)
 -- | A file with every line of the installer's taken out.
 withoutInstallerLines :: Dialect -> ByteString -> ByteString
 withoutInstallerLines dialect = BS.concat . filter ((`notElem` installerLines dialect) . body) . linesKeepingEnds
+
+-- | A file with the line of @self install@, at its end where it has none, and
+-- with no line of the installer's script.
+withInstallerLine :: Dialect -> ByteString -> ByteString
+withInstallerLine dialect bytes
+  | ours `elem` map body kept = BS.concat kept
+  | otherwise = ended (BS.concat kept) <> ours <> BS.singleton newline
+  where
+    ours = installerLine dialect
+    kept = filter (\line -> body line == ours || body line `notElem` installerLines dialect) (linesKeepingEnds bytes)
+    ended text
+      | BS.null text || BS.singleton newline `BS.isSuffixOf` text = text
+      | otherwise = text <> BS.singleton newline
 
 -- | The lines that end as the installer's do and are none of them.
 strayLines :: Dialect -> ByteString -> [ByteString]

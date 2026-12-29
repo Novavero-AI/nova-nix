@@ -5622,7 +5622,8 @@ jobs:
       # laid out in a home of its own; on Windows, E2E (Windows) upgrades an
       # install that the installer makes.  A dry run changes nothing.  An
       # upgrade leaves the release as it is published and nothing of the old
-      # one, and a nova-nix that ran from the old one ends as it would have.
+      # one, but for the startup scripts where the release has none, and a
+      # nova-nix that ran from the old one ends as it would have.
       # A build user runs the shell that a Linux release brings, so its mode
       # has to let every user run it.  A nova-nix that the installer did not
       # put there is left alone, and so is an install of another user's, which
@@ -5672,7 +5673,8 @@ jobs:
           value=$(cat "$RUNNER_TEMP/value")
           [ "$value" = 21 ] || { echo "::error::the nova-nix that ran meanwhile printed $value, not 21"; exit 1; }
 
-          diff -r -x upgrade.lock "$RUNNER_TEMP/$ARCHIVE" "$install"
+          diff -r -x upgrade.lock -x etc "$RUNNER_TEMP/$ARCHIVE" "$install"
+          diff -r staged/etc "$install/etc"
           got=$("$exe" --version)
           [ "$got" = "nova-nix $OTHER" ] || { echo "::error::after an upgrade to $OTHER the install is $got"; exit 1; }
           if [ "$RUNNER_OS" = Linux ]; then
@@ -5680,11 +5682,16 @@ jobs:
             [ "$mode" = 755 ] || { echo "::error::the release's shell has mode $mode"; exit 1; }
           fi
 
-      # An install by the installer's script, removed by the program it
-      # installed, on the runner's own /nix.
-      - name: nova-nix self uninstall removes an install of the installer's (Linux)
+      # check-self.sh installs with apt.
+      - name: Drop the apt sources nothing here installs from (Linux)
         if: runner.os == 'Linux'
-        timeout-minutes: 5
+        uses: ./.github/actions/apt-sources
+
+      # An install by the program and one by the installer's script, each
+      # removed by the installed program, on the runner's own /nix.
+      - name: nova-nix self install and self uninstall for one user (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
         shell: bash
         run: .github/posix-exe/check-self.sh staged
 

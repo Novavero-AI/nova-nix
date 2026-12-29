@@ -18,7 +18,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (Version, makeVersion)
 import qualified Nix.Cli.Args as Cli
-import Nix.Cli.Exchange (InstallState (..))
+import Nix.Cli.Exchange (InstallState (..), ProgramFound (..))
 import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), EveryUser (..), Place (..), Scope (..), StoreFate (..), agreed, questionPrompt)
 import Nix.Cli.Self.Run (Rights (..))
 import Nix.Cli.Self.Windows.InstallPlan
@@ -29,7 +29,6 @@ import Nix.Cli.Self.Windows.InstallPlan
     Links (..),
     Listing (..),
     Plan,
-    ProgramFound (..),
     Refusal (..),
     RootFound (..),
     Served (..),

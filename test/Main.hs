@@ -464,6 +464,7 @@ import Test.Realise (testDepGraph, testRealise)
 import Test.Release (testRelease)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.SelfInstall (testSelfInstall, testSelfInstallIO)
+import Test.SelfInstallPosix (testSelfInstallPosix, testSelfInstallPosixIO)
 import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
 import Test.SelfUninstallPosix (testSelfUninstallPosix, testSelfUninstallPosixIO)
 import Test.SlotWait (testSlotWait)
@@ -997,9 +998,11 @@ runSuite = do
           testExchange,
           testExchangeIO,
           testSelfInstall,
+          testSelfInstallPosix,
           testSelfUninstall,
           testSelfUninstallPosix,
           testSelfInstallIO,
+          testSelfInstallPosixIO,
           testSelfUninstallIO,
           testSelfUninstallPosixIO,
           testEvalOutputCLI,

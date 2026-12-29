@@ -1,3 +1,4 @@
+{-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE LambdaCase #-}
 
 -- | What the plans of the @nova-nix self@ commands share: what is asked of
@@ -8,10 +9,15 @@ module Nix.Cli.Self.Plan
     Audience (..),
     StoreFate (..),
     Scope (..),
+    Asked (..),
+
+    -- * Whether a system is served
+    systemRefusal,
 
     -- * What a command says of its plan
     SelfPlan (..),
     Escalation (..),
+    Prepared (..),
 
     -- * Where an install goes
     Place (..),
@@ -27,6 +33,8 @@ module Nix.Cli.Self.Plan
     everyUserOf,
     scriptUninstall,
     posixScriptUninstall,
+    posixEveryUserText,
+    homeOfAnotherText,
 
     -- * The window of a run that failed
     Input (..),
@@ -47,7 +55,7 @@ where
 import Data.List.NonEmpty (NonEmpty, toList)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Cli.Self.Run (Ended (..), Rights)
+import Nix.Cli.Self.Run (Ended (..), Machine, Rights)
 import System.Exit (ExitCode (..))
 
 -- | Whose install is removed.
@@ -70,6 +78,26 @@ data Scope
     WholeInstall !Audience
   deriving (Eq, Show)
 
+-- | What a command that installs or removes is asked for.
+data Asked
+  = ToInstall !Scope
+  | ToUninstall !Audience
+  deriving (Eq, Show)
+
+-- | Why a command does not run on a POSIX system, by the name
+-- @System.Info.os@ gives it.
+systemRefusal :: String -> Asked -> Maybe Text
+systemRefusal system asked = case asked of
+  ToInstall (WholeInstall EveryUser) -> instead "install does not install for every user" (posixScript <> " with --daemon")
+  ToUninstall EveryUser -> instead "uninstall does not remove the install for every user" (posixScriptUninstall <> " --daemon")
+  _ | system == "linux" -> Nothing
+  ToInstall StoreOnly -> instead installsHere (posixScript <> " with --store-only")
+  ToInstall (WholeInstall OneUser) -> instead installsHere posixScript
+  ToUninstall OneUser -> instead "uninstall does not remove an install on this system" posixScriptUninstall
+  where
+    installsHere = "install does not install on this system"
+    instead what script = Just ("nova-nix self " <> what <> " yet; run " <> script)
+
 -- | What is where an install goes.
 data Place
   = NoFolder
@@ -81,6 +109,14 @@ data Place
   | -- | Anything else: a file, a link, or a folder of something else.
     HoldsSomethingElse
   deriving (Eq, Show)
+
+-- | What is to happen where a @self@ command runs: the machine it looks at and
+-- changes, what is asked of it, and the plan of what is found on it, or why
+-- that is refused.
+data Prepared again
+  = forall asked found step.
+    (Eq step) =>
+    Prepared !(Machine asked found step) !asked !(found -> Either Text (SelfPlan step again))
 
 -- | What a @self@ command that shows its plan and asks says of a plan, and
 -- the steps it has.
@@ -159,7 +195,20 @@ scriptUninstall = "install.ps1 of https://github.com/Novavero-AI/install-nova-ni
 
 -- | The install script's uninstall of Linux and macOS.
 posixScriptUninstall :: Text
-posixScriptUninstall = "install.sh of https://github.com/Novavero-AI/install-nova-nix with --uninstall"
+posixScriptUninstall = posixScript <> " with --uninstall"
+
+posixScript :: Text
+posixScript = "install.sh of https://github.com/Novavero-AI/install-nova-nix"
+
+-- | Why the store of a POSIX machine is not one user's where there is an
+-- install for every user.
+posixEveryUserText :: Text
+posixEveryUserText = "nova-nix is installed for every user of this machine, and the store is that install's; " <> posixScriptUninstall <> " --daemon removes it"
+
+-- | Why nothing is done for a home folder that is not the user's, given which
+-- account to run as.
+homeOfAnotherText :: Text -> FilePath -> Text
+homeOfAnotherText whom home = "the home folder " <> T.pack home <> " is another account's, as under sudo; run this as " <> whom
 
 -- | What a refused command says, every reason on a line of its own.
 refusedWith :: (refusal -> Text) -> NonEmpty refusal -> Text
