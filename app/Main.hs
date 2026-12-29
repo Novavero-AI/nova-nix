@@ -163,7 +163,7 @@ import Nix.Cli.Release
   )
 import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
 import Nix.Cli.Self.Install (installOn, storePartOn)
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, StorePart, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, StorePart, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
 import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallOn)
 import Nix.Cli.Self.Windows.Plan (otherAccountText)
@@ -780,7 +780,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
     CmdSelfUninstall audience fate confirmation changes -> selfUninstallCommand audience fate confirmation changes
-    CmdSelfInstall scope confirmation changes -> selfInstallCommand scope confirmation changes
+    CmdSelfInstall scope asked confirmation changes -> selfInstallCommand scope asked confirmation changes
     CmdSelfStorePart part owner confirmation changes -> selfStorePartCommand part owner confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
@@ -975,7 +975,7 @@ selfUpgradeCommand config named changes = do
   case nothingToDo state version wanted of
     -- On Windows the release that runs finishes its own install.
     Just reason
-      | currentHost == WindowsHost && release == version -> selfInstallCommand (WholeInstall audience) AssumeYes changes
+      | currentHost == WindowsHost && release == version -> selfInstallCommand (WholeInstall audience) WhereFileVault AssumeYes changes
       | otherwise -> say [reason]
     Nothing -> do
       orStop (installsItself currentHost install release)
@@ -1012,9 +1012,9 @@ selfUpgradeCommand config named changes = do
 
 -- | @self install@: install the release that this program is part of, or with
 -- @--store-only@ set up the store alone ("Nix.Cli.Self.Install").
-selfInstallCommand :: Scope -> Confirmation -> Changes -> IO ()
-selfInstallCommand scope confirmation changes =
-  installOn scope version (toStdout . TIO.putStrLn) reportWarnings >>= preparedCommand confirmation changes
+selfInstallCommand :: Scope -> EncryptAsked -> Confirmation -> Changes -> IO ()
+selfInstallCommand scope asked confirmation changes =
+  installOn scope asked version (toStdout . TIO.putStrLn) reportWarnings >>= preparedCommand confirmation changes
 
 -- | Root's part for the store's volume on macOS, which a run of the user's
 -- starts.  It ends with a status of its own where it was not done.

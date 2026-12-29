@@ -20,6 +20,7 @@ import Data.Version (makeVersion)
 import Nix.Cli.Exchange (InstallState (..), ProgramFound (..))
 import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), Scope (..), SelfPlan (..), systemRefusal)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, installPlan, planNotes, planSteps, selfPlan)
+import Nix.Cli.Self.Posix.VolumePlan (VolumeWork (..))
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), ZshReads (..), installerLine, installerLines, startupFiles, withInstallerLine, withoutInstallerLines)
 import Nix.Store.TreeWalk (TreeKind (..))
 import qualified Test.QuickCheck as QC
@@ -121,13 +122,13 @@ plans =
 applied :: Found -> Step -> Found
 applied found = \case
   MakeNixRoot _ -> found {foundStore = Standing []}
-  SetUpVolume -> found {foundStore = Standing []}
+  SetUpVolume _ -> found {foundStore = Standing []}
   PlaceRelease {} -> withInstall (\there -> there {installPlace = HoldsInstall}) found
   WriteStartupLine written -> withInstall (\there -> there {installStartup = filter (/= written) (installStartup there)}) found
 
 genFound :: QC.Gen Found
 genFound = do
-  store <- QC.elements [ToMake, VolumeToSetUp, Standing [], UpstreamManaged "why"]
+  store <- QC.elements [ToMake, VolumeToSetUp PlainVolume, Standing [], UpstreamManaged "why"]
   startup <- QC.sublistOf [profile, fishFile]
   there <- QC.elements [NoFolder, EmptyFolder, HoldsInstall]
   pure (withInstall (\install -> install {installStartup = startup, installPlace = there}) fresh {foundStore = store})
@@ -315,6 +316,7 @@ placesIn scope base running runs = do
               Uninstall.placeVolume = Nothing
             },
         Install.placeScope = scope,
+        Install.placeEncrypt = Shared.WhereFileVault,
         Install.placeShells = ["zsh", "fish"],
         Install.placeShell = Just "tcsh",
         Install.placeVersion = makeVersion [1, 2],

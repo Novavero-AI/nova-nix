@@ -30,7 +30,7 @@ import qualified Data.Text as T
 import Data.Version (Version)
 import Nix.Cli.Exchange (Install (..), Steps (..), binFolder, copyRelease, posixInstallName, programAt, programEntry, putWholeAgain, replaceRelease)
 import Nix.Cli.Release (saysRelease)
-import Nix.Cli.Self.Plan (Place (..), Scope (..), StorePart (..))
+import Nix.Cli.Self.Plan (EncryptAsked, Place (..), Scope (..), StorePart (..))
 import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, kindAt, kindOf, leftAsItWas, letGoFolder, placeAt, putStartup, readStartup, runStorePart, statusAt, strayNotes, unclaimedRoot)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, pathFolders, refusalText)
 import Nix.Cli.Self.Posix.Plan (insideStore)
@@ -54,6 +54,7 @@ import qualified System.Posix.User as User
 data Places = Places
   { placeCommon :: !CommonPlaces,
     placeScope :: !Scope,
+    placeEncrypt :: !EncryptAsked,
     -- | The shells installed, of those whose startup files are written only
     -- where they are.
     placeShells :: ![String],
@@ -66,10 +67,11 @@ data Places = Places
     placeRuns :: !(FilePath -> IO (Either Text ()))
   }
 
--- | This machine, given what is installed, the release of the running program
--- and where to say what a step leaves.
-thisMachine :: Scope -> Version -> (Text -> IO ()) -> IO (Either Text (Machine () Found Step))
-thisMachine scope version say =
+-- | This machine, given what is installed, when the store's volume is
+-- encrypted, the release of the running program and where to say what a step
+-- leaves.
+thisMachine :: Scope -> EncryptAsked -> Version -> (Text -> IO ()) -> IO (Either Text (Machine () Found Step))
+thisMachine scope asked version say =
   commonPlaces say >>= \case
     Left why -> pure (Left why)
     Right common -> do
@@ -82,6 +84,7 @@ thisMachine scope version say =
           Places
             { placeCommon = common,
               placeScope = scope,
+              placeEncrypt = asked,
               placeShells = shells,
               placeShell = shell,
               placeVersion = version,
@@ -181,12 +184,12 @@ lookStore places = do
       Just system ->
         Volume.lookVolume system Volume.AsUser (placeUser common) >>= \case
           Left why -> pure (VolumeRefused (pure why))
-          Right facts -> case Volumes.setUpSteps (Volume.systemNix system) facts of
+          Right facts -> case Volumes.setUpSteps (Volume.systemNix system) (placeEncrypt places) facts of
             Left refusals -> pure (VolumeRefused (Volumes.refusalText <$> refusals))
             Right [] -> lookFolder
-            Right _
+            Right steps
               | placeUser common == rootUser -> pure (VolumeRefused (pure Volumes.rootAccountText))
-              | otherwise -> pure VolumeToSetUp
+              | otherwise -> pure (VolumeToSetUp (Volumes.setUpWork facts steps))
   where
     common = placeCommon places
     rootUser = placeRootUser common
@@ -293,8 +296,8 @@ perform say places = \case
     unless ran $
       throwError ("it was not done; to do it another way, run as root: " <> T.pack (unwords (install : arguments)))
     liftIO (lookStore places) >>= stands root
-  SetUpVolume -> do
-    ExceptT (runStorePart (placeCommon places) SetUpStore)
+  SetUpVolume _ -> do
+    ExceptT (runStorePart (placeCommon places) (SetUpStore (placeEncrypt places)))
     liftIO (lookStore places) >>= stands (takeDirectory (placeStoreDir (placeCommon places)))
   PlaceRelease _ from root -> ExceptT $ do
     Dir.createDirectoryIfMissing True (root </> binFolder)
@@ -317,7 +320,7 @@ stands root = \case
   Standing [] -> pure ()
   Standing flaws -> throwError (T.intercalate "; " [refusalText (StoreRefused flaw path) | (flaw, path) <- flaws])
   ToMake -> notYet
-  VolumeToSetUp -> notYet
+  VolumeToSetUp _ -> notYet
   VolumeRefused refusals -> throwError (T.intercalate "; " (toList refusals))
   UpstreamManaged why -> throwError why
   where

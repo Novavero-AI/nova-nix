@@ -81,7 +81,8 @@ data NixRoot
 -- | What root has to remove of the store's volume on macOS.
 data VolumeRemoval
   = NoVolumeRemoval
-  | -- | What mounts it at boot, with the store elsewhere or gone.
+  | -- | What mounts it at boot and its password, with the store elsewhere or
+    -- gone.
     RemoveRecords
   | -- | The volume with this UUID, all it holds, and what mounts it.
     RemoveVolume !Text !VolumeUse
@@ -221,7 +222,7 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
 describeStep :: Step -> Text
 describeStep = \case
   RemoveStoreVolume (Just (uuid, use)) -> "delete nova-nix's volume " <> uuid <> ", with the store and everything else on it, and what mounts it, which takes root" <> elsewhere use
-  RemoveStoreVolume Nothing -> "remove what mounts nova-nix's volume at /nix, which takes root"
+  RemoveStoreVolume Nothing -> "remove what nova-nix keeps to mount its volume at /nix, which takes root"
   RemoveStoreTree store -> "remove the store in " <> T.pack store
   RemoveNixRoot root -> "remove " <> T.pack root <> ", which takes root"
   RemoveUserState -> "remove the profiles, fetches and downloads nova-nix keeps for you"

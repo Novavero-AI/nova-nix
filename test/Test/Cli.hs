@@ -5354,7 +5354,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.SelfUninstallCommand, Cli.CmdSelfUninstall {}) -> True
   (Ref.SelfInstallCommand, Cli.CmdSelfInstall {}) -> True
   -- --owner makes either command root's part alone.
-  (Ref.SelfInstallCommand, Cli.CmdSelfStorePart Plan.SetUpStore _ _ _) -> True
+  (Ref.SelfInstallCommand, Cli.CmdSelfStorePart (Plan.SetUpStore _) _ _ _) -> True
   (Ref.SelfUninstallCommand, Cli.CmdSelfStorePart Plan.TakeDownStore _ _ _) -> True
   _ -> False
 

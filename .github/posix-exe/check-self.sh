@@ -25,6 +25,8 @@ line='if [ -e "$HOME/.nova-nix/etc/profile.d/nova-nix.sh" ]; then . "$HOME/.nova
 mark='# added by the nova-nix installer'
 # The boot job of macOS and the folder of its script.
 label=ai.novavero.nova-nix.store
+# How many seconds the boot job has to mount the volume in.
+job_seconds=60
 plist=/Library/LaunchDaemons/$label.plist
 support='/Library/Application Support/nova-nix'
 # The stem of the release's archive, the file that alone says there is an
@@ -261,6 +263,43 @@ check_volume() {
   sudo diskutil apfs deleteVolume "$other"
 }
 
+# A volume that holds a store is encrypted in place, under a password that
+# root alone reads, and the boot job unlocks and mounts it.  CI's Macs have
+# FileVault off.
+check_encryption() {
+  local said password="$support/volume-password"
+  "$release_program" self install --yes
+  build
+  said=$("$release_program" self install --encrypt --yes)
+  [[ $said == *"encrypting the volume in the background"* ]] || fail "an encryption in place said: $said"
+  nix_is_ours
+  [ "$(volume_field /nix Encryption)" = true ] || fail "the volume is not encrypted"
+  [ "$(stat -f '%u %Lp' "$password")" = "0 600" ] || fail "the password's file is not root's alone"
+  if cat "$password" >/dev/null 2>&1; then
+    fail "the user can read the password"
+  fi
+
+  sudo diskutil unmount /nix
+  [ "$(labelled_volumes)" = 1 ] || fail "the volume is gone"
+  sudo launchctl kickstart "system/$label"
+  local waited=0
+  until [ -x "$HOME/.nix-profile/bin/checked" ]; do
+    [ "$waited" -lt "$job_seconds" ] || fail "the boot job did not mount the encrypted volume"
+    waited=$((waited + 1))
+    sleep 1
+  done
+  nix_is_ours
+  [ "$(cat "$HOME/.nix-profile/bin/checked")" = ok ] || fail "the store's package is not there"
+
+  local before
+  before=$(snapshot)
+  said=$("$nova_nix" self install --encrypt --yes)
+  [[ $said == *"nothing was changed"* ]] || fail "a second encrypted install said: $said"
+  [ "$before" = "$(snapshot)" ] || fail "a second encrypted install changed something"
+  "$nova_nix" self uninstall --remove-store --yes
+  store_gone
+}
+
 # Over nothing, from the unpacked release.
 "$release_program" self install --yes
 nix_is_ours
@@ -359,3 +398,8 @@ nix_is_ours
 again=$("$release_program" self install --store-only --yes)
 [[ $again == *"nothing was changed"* ]] || fail "a second --store-only said: $again"
 remove_store
+
+if [ "$os" = Darwin ]; then
+  check_encryption
+  startup_as_before
+fi

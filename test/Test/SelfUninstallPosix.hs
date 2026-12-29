@@ -199,7 +199,7 @@ testSelfUninstallPosix = do
         let removing = "delete nova-nix's volume V, with the store and everything else on it, and what mounts it, which takes root"
          in assertEqual
               "words"
-              [removing, removing <> "; it is not mounted at /nix now, and may be another macOS system's on this disk", "remove what mounts nova-nix's volume at /nix, which takes root"]
+              [removing, removing <> "; it is not mounted at /nix now, and may be another macOS system's on this disk", "remove what nova-nix keeps to mount its volume at /nix, which takes root"]
               (map (describeStep . RemoveStoreVolume) [Just ("V", AtNix), Just ("V", NotAtNix), Nothing]),
       runTest "the notes are said in the question, in a dry run, at the end and where there is nothing to do" $
         let said found = either (const []) (lists . selfPlan) (uninstallPlan KeepStore found)
