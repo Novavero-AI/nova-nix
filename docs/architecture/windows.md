@@ -395,9 +395,12 @@ The install hands over the root and every node under it, but for System Volume
 Information in a mounted volume's root:
 
 - It replaces that user with the service in each access list.
-- It gives a node the user owned to Administrators, not to the service. An
-  elevated administrator may assign Administrators as an owner, where the
-  service's SID is one only a process with the restore privilege may.
+- It replaces every other administrator who can change the root, the store
+  directory or the state directory in the same way. The one who ran an uninstall
+  that kept the store is one, so another administrator can install over it.
+- It gives a node one of these users owned to Administrators, not to the
+  service. An elevated administrator may assign Administrators as an owner, where
+  the service's SID is one only a process with the restore privilege may.
 - A node another account owns keeps its owner.
 
 The service is then the one account that writes the store. A user who cannot

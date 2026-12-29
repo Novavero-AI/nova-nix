@@ -114,7 +114,9 @@
 -- build accounts' directory gives them back without an install.  In the store's root and every node in it, the
 -- user who runs the install is replaced by the service in the access list, and
 -- in the owner too where the user owns the node, which then goes to
--- Administrators; a node another account owns keeps its owner.  The
+-- Administrators; so is every other administrator who can change the root, the
+-- store's directory or the state directory, as the one who ran an uninstall
+-- that kept the store can.  A node another account owns keeps its owner.  The
 -- service is then the one account that writes the store, and a user who
 -- cannot write it reads it and has paths added to it through the daemon.
 -- What the store lacks of its root, its directory and its state directory,
@@ -280,7 +282,7 @@ import Nix.Daemon.Pipe (defaultPipeName)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
-import Nix.Store.Access (Given (..), GivenKind (..), HandoverPlan, Sid, checkServiceBinary, handoverLayout, madeDirectories, planGivenBack, planMaking, planNodes, sameDirectory, sidText, storeSpellingRefusal)
+import Nix.Store.Access (Given (..), GivenKind (..), HandoverPlan, Sid, checkServiceBinary, handoverLayout, madeDirectories, planGivenBack, planMaking, planNodes, planTakenFrom, sameDirectory, sidText, storeSpellingRefusal)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName)
 #if defined(mingw32_HOST_OS)
@@ -572,7 +574,8 @@ carryOutInstall :: InstallPlan -> IO (Either Text Installation)
 -- install makes them: the system configuration, the stop of a service that is
 -- there, the directories of the store it makes, the files that set a build
 -- account aside, which it removes as it hands over the entries, the entries
--- it hands over, the right to list each directory on the way to the store
+-- it hands over, each other administrator the store is taken over from, the
+-- right to list each directory on the way to the store
 -- that the containers builds run in do not have yet, the build accounts, and
 -- the registration of the devices service, of the service and of its Event
 -- Log source.  A handover that rewrites no node is no change.
@@ -583,6 +586,7 @@ describeInstall plan =
     <> map (("making the directory " <>) . T.pack) made
     <> map removing (planGivenBack found)
     <> [handingLine | nodes > 0]
+    <> map takingFrom (planTakenFrom found)
     <> map listing (ipListing plan)
     <> map describeStep (planSteps accounts)
     <> [devicesRegistration, "registering the Event Log source " <> serviceName, registration]
@@ -593,6 +597,7 @@ describeInstall plan =
     made = madeByInstall (ipStore plan) found
     removing (Given file kind) = "removing the " <> givenWord kind <> " " <> T.pack file <> ", which sets a build account aside"
     handingLine = "handing " <> describeEntries nodes <> " of the store " <> T.pack (ipStore plan) <> " to the service"
+    takingFrom administrator = "taking the store " <> T.pack (ipStore plan) <> " over from " <> sidText administrator <> ", an administrator who can change it"
     listing directory = "giving the containers builds run in the right to list " <> T.pack directory
     registration = verb <> " the service " <> serviceName <> " to run " <> T.pack (serviceCommandLine (ipExecutable plan) (ipStore plan)) <> " as " <> serviceAccount
     verb = maybe "registering" (const "updating") (ipRegistered plan)
