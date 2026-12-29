@@ -201,6 +201,7 @@ import Test.DaemonPipe
 import Test.DaemonService (testDaemonService, testDaemonServiceIO)
 import Test.DaemonServiceInstall (testDaemonServiceInstall)
 import Test.DaemonStore (testDaemonStore, testDaemonStoreIO)
+import Test.DaemonUninstallPosix (testDaemonUninstallPosix, testDaemonUninstallPosixIO)
 import Test.Derivation
   ( testBatchG,
     testDerivation,
@@ -1003,11 +1004,13 @@ runSuite = do
           testSelfUninstall,
           testSelfUninstallPosix,
           testSelfVolume,
+          testDaemonUninstallPosix,
           testSelfInstallIO,
           testSelfInstallPosixIO,
           testSelfUninstallIO,
           testSelfUninstallPosixIO,
           testSelfVolumeIO,
+          testDaemonUninstallPosixIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

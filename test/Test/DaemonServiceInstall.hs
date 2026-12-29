@@ -119,7 +119,7 @@ pureTests =
                 ],
     runTest "daemon install and daemon uninstall are commands of their own, and daemon still takes its flags" $
       assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing MakeChanges)) (command ["daemon", "install"])
-        `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall MakeChanges)) (command ["daemon", "uninstall"])
+        `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall Nothing MakeChanges)) (command ["daemon", "uninstall"])
         `andThen` assertEqual "install takes --store" (Right (Just "D:\\nix\\store")) (optStore <$> parseArgs ["daemon", "install", "--store", "D:\\nix\\store"])
         `andThen` assertEqual "install takes --store before the command" (Right (Just "S")) (optStore <$> parseArgs ["--store", "S", "daemon", "install"])
         `andThen` assertEqual "install needs a value for --store" (Left "--store requires a value") (command ["daemon", "install", "--store"])
@@ -145,8 +145,8 @@ pureTests =
       assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run"])
         `andThen` assertEqual "install, among the others" (Right (CmdDaemonInstall (Just "4") (Just "2") DryRun, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "4", "--dry-run", "--fixed-output-accounts", "2", "--store", "S"])
         `andThen` assertEqual "install, given twice" (Right (CmdDaemonInstall Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run", "--dry-run"])
-        `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall DryRun)) (command ["daemon", "uninstall", "--dry-run"])
-        `andThen` assertEqual "uninstall, with the store" (Right (CmdDaemonUninstall DryRun, Just "S")) (commandAndStore ["daemon", "uninstall", "--dry-run", "--store", "S"])
+        `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall Nothing DryRun)) (command ["daemon", "uninstall", "--dry-run"])
+        `andThen` assertEqual "uninstall, with the store" (Right (CmdDaemonUninstall Nothing DryRun, Just "S")) (commandAndStore ["daemon", "uninstall", "--dry-run", "--store", "S"])
         `andThen` assertEqual "help after it" (Right CmdHelp) (command ["daemon", "install", "--dry-run", "--help"])
         `andThen` assertEqual "the daemon itself" (Left "unknown daemon argument: --dry-run") (command ["daemon", "--dry-run"]),
     runTestM "an install's dry run says each change in the order the install makes it: the system configuration, the stop of the service, the build accounts, and the registration" $

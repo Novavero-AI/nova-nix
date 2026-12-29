@@ -263,9 +263,10 @@ data Command
     -- runs.  With @--dry-run@ it makes the checks and changes nothing.
     CmdDaemonInstall !(Maybe String) !(Maybe String) !Changes
   | -- | @daemon uninstall@: remove that service, handing back the store it
-    -- serves or, with @--store@, the one that flag names.  With @--dry-run@
-    -- it makes the checks and changes nothing.
-    CmdDaemonUninstall !Changes
+    -- serves or, with @--store@ on Windows, the one that flag names; on Linux
+    -- the store goes to the user with the id @--owner@ names.  With
+    -- @--dry-run@ it makes the checks and changes nothing.
+    CmdDaemonUninstall !(Maybe Word32) !Changes
   | -- | @daemon grant-devices@: what the Windows service @nova-nix-devices@
     -- runs, which gives a build's container the access to the null device
     -- and the mount point manager.  It takes no other argument.
@@ -1204,9 +1205,10 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     storeOfOneUser = "self install: --store-only sets up the store of one user, so it does not go with --daemon"
     ownerNeedsValue = "--owner requires a value"
     -- Root owns no store of one user.
-    ownerId value = case readMaybe value :: Maybe Integer of
-      Just user | all isDigit value, user > 0, user <= toInteger (maxBound :: Word32) -> Right (fromInteger user)
-      _ -> Left ("--owner takes the id of a user other than root, not '" ++ value ++ "'")
+    ownerId value =
+      userId value >>= \case
+        0 -> Left "--owner takes the id of a user other than root here"
+        user -> Right user
     goSelfUninstall opts audience store owner confirmation changes [] = case owner of
       Nothing -> Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
       Just user
@@ -1346,7 +1348,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     -- The daemon's verbs, which nova-nix adds to upstream's daemon command:
     -- a first argument that is not one is a flag of the daemon itself.
     goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing MakeChanges rest
-    goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts MakeChanges rest
+    goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts Nothing MakeChanges rest
     goDaemonWord opts ("grant-devices" : rest) = goDaemonGrantDevices opts rest
     goDaemonWord opts args = goDaemon opts DefaultTrust Nothing args
     -- The install takes the store and how many build accounts to make of
@@ -1362,14 +1364,21 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goDaemonInstall _ _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goDaemonInstall _ _ _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
-    -- The uninstall takes the store, and takes no count of accounts.
-    goDaemonUninstall opts changes [] = Right opts {optCommand = CmdDaemonUninstall changes}
-    goDaemonUninstall opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goDaemonUninstall opts changes ("--store" : dir : rest) = goDaemonUninstall (opts {optStore = Just dir}) changes rest
-    goDaemonUninstall opts _ ("--dry-run" : rest) = goDaemonUninstall opts DryRun rest
-    goDaemonUninstall _ _ [flag]
+    -- The uninstall takes the store and the owner, and no count of accounts.
+    goDaemonUninstall opts owner changes [] = Right opts {optCommand = CmdDaemonUninstall owner changes}
+    goDaemonUninstall opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDaemonUninstall opts owner changes ("--store" : dir : rest) = goDaemonUninstall (opts {optStore = Just dir}) owner changes rest
+    goDaemonUninstall opts _ changes ("--owner" : value : rest) =
+      userId value >>= \user -> goDaemonUninstall opts (Just user) changes rest
+    goDaemonUninstall opts owner _ ("--dry-run" : rest) = goDaemonUninstall opts owner DryRun rest
+    goDaemonUninstall _ _ _ ["--owner"] = Left ownerNeedsValue
+    goDaemonUninstall _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
-    goDaemonUninstall _ _ (arg : _) = Left ("unknown daemon uninstall argument: " ++ arg)
+    goDaemonUninstall _ _ _ (arg : _) = Left ("unknown daemon uninstall argument: " ++ arg)
+    -- The largest id is the one chown reads as no change.
+    userId value = case readMaybe value :: Maybe Integer of
+      Just user | all isDigit value, user >= 0, user < toInteger (maxBound :: Word32) -> Right (fromInteger user)
+      _ -> Left ("--owner takes the id of a user, not '" ++ value ++ "'")
     -- The grant of the devices takes no argument.
     goDaemonGrantDevices opts [] = Right opts {optCommand = CmdDaemonGrantDevices}
     goDaemonGrantDevices opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}

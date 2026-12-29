@@ -50,6 +50,8 @@ module Nix.Cli.Exchange
     InstallFolders (..),
     posixInstallName,
     posixDaemonFolder,
+    posixDaemonUnit,
+    posixDaemonRecord,
     oneUserFolder,
     everyUserFolder,
     Install (..),
@@ -296,6 +298,12 @@ posixInstallName = ".nova-nix"
 -- | The folder it puts nova-nix in for every user.
 posixDaemonFolder :: FilePath
 posixDaemonFolder = "/nix/var/nova-nix"
+
+-- | The unit file of the daemon of an install for every user on Linux, and
+-- the record in the folder of the store of why that folder is root's.
+posixDaemonUnit, posixDaemonRecord :: FilePath
+posixDaemonUnit = "/etc/systemd/system/nova-nix-daemon.service"
+posixDaemonRecord = "/nix/.nova-nix-daemon"
 
 -- | Where the installer puts nova-nix on Windows for one user, below the
 -- Local AppData folder, and for every user, below Program Files, which to a

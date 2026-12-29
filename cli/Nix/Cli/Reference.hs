@@ -776,19 +776,23 @@ command name = case name of
       }
   DaemonUninstallCommand ->
     CommandEntry
-      { commandForms = Form "" "Hand the daemon's store back, and remove its build accounts and its Windows service" :| [],
+      { commandForms = Form "" "Hand the daemon's store back, and remove its service and build accounts" :| [],
         commandDescription =
-          "Undoes `daemon install` and gives the store back. Windows only, from an elevated terminal."
-            :| [ "It stops the service, waiting up to 95 seconds for it to stop, which ends the builds that are running. It hands the store to the account that runs the command, so run it as the user who is to own the store.",
+          "Undoes `daemon install` and gives the store back. On Windows, from an elevated terminal, or on Linux, as root."
+            :| [ "On Windows it stops the service, waiting up to 95 seconds for it to stop, which ends the builds that are running. It hands the store to the account that runs the command, so run it as the user who is to own the store.",
                  "It then removes the build accounts and their groups, the network filters, the services `nova-nix` and `nova-nix-devices`, and the Event Log source. The store and what is in it stay, and so does `%ProgramData%\\nix` with its `nix.conf`.",
                  "If the service is already gone, as after an install that failed partway, name its store with `--store DIR`. Check the path: any store you name is handed to you. Without `--store` the store is not handed back and the two groups are kept, and the command says so.",
                  "An uninstall that is refused has changed nothing, and its message says what to do. It is refused where `--store` names another store than the service's, or where the store holds an access entry it cannot take off. While groups or accounts the install made are still there, it is also refused where the store's folder is missing or a link, or where the Base Filtering Engine service is stopped.",
                  "If it fails partway, run it again as the message says.",
+                 "On Linux it removes an install for every user made by the installer's script: the unit `nova-nix-daemon.service`, the build users `nixbld1` to `nixbld32` and the group `nixbld`, and what the daemon keeps in `/nix/var/nix`. It stops the service first, which ends its builds. It gives `/nix/store` and all in it to the user `--owner` names, with no write access for the group or others and no set-id bit. Whoever gets the store can change every program in it, those other users run included. Under `sudo`, `--owner` has to be given.",
+                 "The daemon's program in `/nix/var/nova-nix` and its `PATH` lines in the system's startup files stay. While they are there and the owner is not root, `/nix` stays root's, since its owner could put another program where every user's `PATH` leads. The installer's script with `--uninstall --daemon`, run as the owner, removes them and finishes.",
+                 "On Linux it is refused, changing nothing, where `/nix` or the store is a link, where upstream Nix manages the store, where `/nix` is neither root's nor the owner's, where the store holds something that is neither root's, the owner's nor a build user's, a file with another name outside it, a device or a folder on another device than the store, where a folder that is not root's holds something of another account than its own, where something is mounted inside it, where the service is there and systemd is not running, and where `--owner` names no account. A run that stops is finished by running the command again.",
                  "With `--dry-run` it makes the same checks, prints each change it would make on a line of its own, and changes nothing."
                ],
         commandExamples =
           Example "Remove the service, from an elevated terminal." ("daemon" :| ["uninstall"]) []
             :| [ Example "Hand back the store of a service that is already gone." ("daemon" :| ["uninstall", "--store", "D:\\nix\\store"]) [],
+                 Example "On Linux, give the store to the user with id 1000." ("daemon" :| ["uninstall", "--owner", "1000"]) [],
                  Example "Check that an uninstall would go on, and say what it would change, without changing anything." ("daemon" :| ["uninstall", "--dry-run"]) []
                ]
       }
@@ -1284,7 +1288,7 @@ flag name = case name of
   StoreOnlyFlag ->
     long "store-only" Nothing "Set up the store and install nothing" (CommandFlag (SelfInstallCommand :| []))
   OwnerFlag ->
-    long "owner" (Just "UID") "As root on macOS, do the part of `--store-only` or `--remove-store` that takes root, for the user with id `UID`" (CommandFlag (SelfInstallCommand :| [SelfUninstallCommand]))
+    long "owner" (Just "UID") "Act for the user with id `UID`: on Linux, `daemon uninstall` gives them the store; on macOS, as root, `self install --store-only` and `self uninstall --remove-store` do the part that takes root" (CommandFlag (SelfInstallCommand :| [SelfUninstallCommand, DaemonUninstallCommand]))
   DaemonFlag ->
     long "daemon" Nothing "Act on the install for every user of the machine" (CommandFlag (SelfInstallCommand :| [SelfUninstallCommand]))
   RemoveStoreFlag ->

@@ -5469,6 +5469,18 @@ jobs:
           kept_by_root "$out"
           echo "ok    a path the cache holds was substituted, and is root's"
 
+      # The accounts the two steps above share, removed so that a later
+      # step that installs for every user finds a machine with none.
+      - name: Remove the build users (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in 1 2; do
+            sudo userdel "nixbld$n"
+          done
+          sudo groupdel nixbld
+
       # SIGINT mid-evaluation is upstream's error, exit 1, where it once
       # ended the process by the signal with nothing said.  POSIX only:
       # Windows has no SIGINT to send.  set -m starts the job with SIGINT
@@ -5694,6 +5706,14 @@ jobs:
         timeout-minutes: 15
         shell: bash
         run: .github/posix-exe/check-self.sh staged
+
+      # An install for every user by the installer's script, removed by the
+      # program, on the runner's own /nix and systemd.
+      - name: nova-nix daemon uninstall (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: .github/posix-exe/check-daemon-uninstall.sh staged
 
       # The commands themselves, on the profile and the registry of the
       # runner's account, which are thrown away with the runner.  The store is
