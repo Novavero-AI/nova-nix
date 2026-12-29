@@ -56,9 +56,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Cli.Self.Plan (Confirmation (..))
-import Nix.Cli.Self.Windows.InstallPlan (Scope (..))
-import Nix.Cli.Self.Windows.Plan (Audience (..), StoreFate (..))
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Scope (..), StoreFate (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))

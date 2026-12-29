@@ -4,13 +4,8 @@
 -- steps, the reasons to refuse, and the words for both.  Nothing here touches
 -- a machine ("Nix.Cli.Self.Windows" does), so every case is a value.
 module Nix.Cli.Self.Windows.Plan
-  ( -- * What is asked
-    Audience (..),
-    StoreFate (..),
-
-    -- * What was found
+  ( -- * What was found
     Found (..),
-    Place (..),
     StoreFound (..),
     SettingsFound (..),
     ProgramAt (..),
@@ -25,6 +20,7 @@ module Nix.Cli.Self.Windows.Plan
     planPreviewNotes,
     Refusal (..),
     uninstallPlan,
+    selfPlan,
 
     -- * A service that cannot be read
     unreadChanges,
@@ -68,7 +64,8 @@ import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Cli.Exchange (binFolder)
-import Nix.Cli.Self.Plan (refusedWith, scriptUninstall, stillInstalledText)
+import Nix.Cli.Self.Elevate (Again (..))
+import Nix.Cli.Self.Plan (Audience (..), Consent (..), Escalation (..), Place (..), SelfPlan (..), StoreFate (..), refusedWith, scriptUninstall, stillInstalledText)
 import Nix.Cli.Self.Run (Rights (..))
 import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Daemon.Service (serviceName)
@@ -77,36 +74,8 @@ import Nix.Pc.PathList (Variables, hasEntry, recordedEntry, removeEntry)
 import qualified System.FilePath.Windows as Windows
 
 -- ---------------------------------------------------------------------------
--- What is asked
--- ---------------------------------------------------------------------------
-
--- | Whose install is removed.
-data Audience
-  = -- | The one of the user who runs the command.
-    OneUser
-  | -- | The one for every user of the machine, which has a service.
-    EveryUser
-  deriving (Eq, Show)
-
--- | What becomes of the store and of what nova-nix keeps for the user.
-data StoreFate = KeepStore | RemoveStore
-  deriving (Eq, Show)
-
--- ---------------------------------------------------------------------------
 -- What was found
 -- ---------------------------------------------------------------------------
-
--- | What is where an install goes.
-data Place
-  = NoFolder
-  | -- | A folder with nothing in it.
-    EmptyFolder
-  | -- | A folder that holds the program, or the script that installed it, or
-    -- what a first install that was cut short leaves.
-    HoldsInstall
-  | -- | Anything else: a file, a link, or a folder of something else.
-    HoldsSomethingElse
-  deriving (Eq, Show)
 
 -- | What there is of the store.  Whose it is, is looked at only where it is
 -- to be removed and no service is to be taken down, which may own it until
@@ -233,6 +202,31 @@ data Plan = Plan
 -- an install is there.
 planSteps :: Plan -> [Step]
 planSteps = plannedSteps
+
+-- | What @self uninstall@ says of a plan, given the rights of the process.
+selfPlan :: Audience -> StoreFate -> Rights -> Plan -> SelfPlan Step Again
+selfPlan audience fate rights plan =
+  SelfPlan
+    { selfVerb = "uninstall",
+      selfSteps = planSteps plan,
+      selfDescribe = describeStep,
+      selfChanges = planChanges plan,
+      selfNothing = "nova-nix is not installed for " <> whose <> "; nothing was changed." : planNotes plan,
+      selfNotes = planPreviewNotes plan,
+      selfConsent = OnlyOnYes,
+      selfQuestion = questionLines plan,
+      selfFinished = finishedLines plan,
+      selfAfter = pure (),
+      -- The user's settings take no rights.
+      selfEscalation =
+        if rights == RightsHeld
+          then Nothing
+          else Just (Escalation rights (== GiveSettingsBack) (UninstallEveryUser fate))
+    }
+  where
+    whose = case audience of
+      OneUser -> "you"
+      EveryUser -> "every user"
 
 -- | What stays, and how to remove it.
 planNotes :: Plan -> [Text]

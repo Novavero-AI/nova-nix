@@ -10,8 +10,9 @@ where
 
 import Data.Text (Text)
 import Data.Version (Version)
+import Nix.Cli.Self.Plan (Scope)
 import Nix.Cli.Self.Run (Machine)
-import Nix.Cli.Self.Windows.InstallPlan (Found, Scope, Step)
+import Nix.Cli.Self.Windows.InstallPlan (Found, Step)
 #if defined(mingw32_HOST_OS)
 import qualified Nix.Cli.Self.Windows.Install as Windows
 #endif

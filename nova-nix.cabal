@@ -549,8 +549,11 @@ library cli
     Nix.Cli.Self.Elevate
     Nix.Cli.Self.Install
     Nix.Cli.Self.Plan
+    Nix.Cli.Self.Posix.Plan
     Nix.Cli.Self.Run
+    Nix.Cli.Self.StartupFile
     Nix.Cli.Self.Uninstall
+    Nix.Cli.Self.UserState
     Nix.Cli.Self.Windows.InstallPlan
     Nix.Cli.Self.Windows.Plan
   hs-source-dirs:   cli
@@ -592,6 +595,8 @@ library cli
     build-depends:
         Win32             >= 2.12 && < 2.15
   else
+    exposed-modules:
+        Nix.Cli.Self.Posix
     build-depends:
         unix              >= 2.8.8 && < 2.9
 
@@ -744,6 +749,7 @@ test-suite nova-nix-test
     Test.SearchPath
     Test.SelfInstall
     Test.SelfUninstall
+    Test.SelfUninstallPosix
     Test.SlotWait
     Test.Store
     Test.StoreChoice

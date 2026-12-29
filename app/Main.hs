@@ -162,25 +162,11 @@ import Nix.Cli.Release
   )
 import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
 import Nix.Cli.Self.Install (installMachine)
-import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), Input (..), agreed, carryOnText, givenBackText, noRightsText, questionPrompt, refusedWith, stoppedWith, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), Escalation (..), Input (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, refusedWith, stoppedWith, waitsForEnter, windowsAsksText)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
-import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallMachine)
+import Nix.Cli.Self.Uninstall (Uninstall (..), selfDeleteFinish, uninstallOn)
 import qualified Nix.Cli.Self.Windows.InstallPlan as InstallPlan
-import Nix.Cli.Self.Windows.Plan
-  ( Audience (..),
-    Step (GiveSettingsBack),
-    StoreFate (..),
-    describeStep,
-    finishedLines,
-    otherAccountText,
-    planChanges,
-    planNotes,
-    planPreviewNotes,
-    planSteps,
-    questionLines,
-    refusedLines,
-    uninstallPlan,
-  )
+import Nix.Cli.Self.Windows.Plan (otherAccountText)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts
@@ -986,7 +972,7 @@ selfUpgradeCommand config named changes = do
   case nothingToDo state version wanted of
     -- On Windows the release that runs finishes its own install.
     Just reason
-      | currentHost == WindowsHost && release == version -> selfInstallCommand (InstallPlan.WholeInstall audience) AssumeYes changes
+      | currentHost == WindowsHost && release == version -> selfInstallCommand (WholeInstall audience) AssumeYes changes
       | otherwise -> say [reason]
     Nothing -> do
       orStop (installsItself currentHost install release)
@@ -1025,15 +1011,15 @@ selfUpgradeCommand config named changes = do
 -- user of a Windows machine, or with @--daemon@ for every user, or with
 -- @--store-only@ set up the store of one user alone
 -- ("Nix.Cli.Self.Windows.InstallPlan").
-selfInstallCommand :: InstallPlan.Scope -> Confirmation -> Changes -> IO ()
+selfInstallCommand :: Scope -> Confirmation -> Changes -> IO ()
 selfInstallCommand scope confirmation changes = do
   rights <- case scope of
-    InstallPlan.WholeInstall audience -> rightsFor audience
-    InstallPlan.StoreOnly -> pure RightsHeld
+    WholeInstall audience -> rightsFor audience
+    StoreOnly -> pure RightsHeld
   (machine, warnings) <- installMachine scope version (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
   let audience = case scope of
-        InstallPlan.StoreOnly -> OneUser
-        InstallPlan.WholeInstall chosen -> chosen
+        StoreOnly -> OneUser
+        WholeInstall chosen -> chosen
       planned = first (refusedWith (InstallPlan.refusalText audience)) . InstallPlan.installPlan
       shown plan =
         SelfPlan
@@ -1047,97 +1033,52 @@ selfInstallCommand scope confirmation changes = do
             selfQuestion = InstallPlan.questionLines plan,
             selfFinished = InstallPlan.finishedLines plan,
             selfAfter = warnings >>= reportWarnings,
-            selfOwn = const False,
-            selfAgain = InstallEveryUser
+            selfEscalation =
+              if rights == RightsHeld
+                then Nothing
+                else Just (Escalation rights (const False) InstallEveryUser)
           }
-  selfCommand confirmation changes rights machine () planned shown
+  selfCommand confirmation changes machine () (fmap shown . planned)
 
--- | @self uninstall@: remove an install of a Windows machine, the one for one
--- user or for every user ("Nix.Cli.Self.Windows.Plan").
+-- | @self uninstall@: remove an install, the one for one user or for every
+-- user ("Nix.Cli.Self.Uninstall").
 selfUninstallCommand :: Audience -> StoreFate -> Confirmation -> Changes -> IO ()
 selfUninstallCommand audience fate confirmation changes = do
-  rights <- rightsFor audience
-  machine <- uninstallMachine audience rights (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
-  let planned = first refusedLines . uninstallPlan audience fate
-      whose = case audience of
-        OneUser -> "you"
-        EveryUser -> "every user"
-      shown plan =
-        SelfPlan
-          { selfVerb = "uninstall",
-            selfSteps = planSteps plan,
-            selfDescribe = describeStep,
-            selfChanges = planChanges plan,
-            selfNothing = "nova-nix is not installed for " <> whose <> "; nothing was changed." : planNotes plan,
-            selfNotes = planPreviewNotes plan,
-            selfConsent = OnlyOnYes,
-            selfQuestion = questionLines plan,
-            selfFinished = finishedLines plan,
-            selfAfter = pure (),
-            -- The user's settings, which take no rights.
-            selfOwn = (== GiveSettingsBack),
-            selfAgain = UninstallEveryUser fate
-          }
-  selfCommand confirmation changes rights machine fate planned shown
-
--- | What a @self@ command that shows its plan and asks says of a plan, and
--- the steps it has.
-data SelfPlan step = SelfPlan
-  { -- | The command after @self@.
-    selfVerb :: !T.Text,
-    selfSteps :: ![step],
-    selfDescribe :: !(step -> T.Text),
-    -- | What a dry run says below a step's line.
-    selfChanges :: !(step -> [T.Text]),
-    -- | What is said where there is no step.
-    selfNothing :: ![T.Text],
-    -- | What a dry run says after the steps.
-    selfNotes :: ![T.Text],
-    selfConsent :: !Consent,
-    selfQuestion :: ![T.Text],
-    selfFinished :: ![T.Text],
-    -- | What is done after the last line of a run that changed nothing or did
-    -- every step.
-    selfAfter :: !(IO ()),
-    -- | Whether a step is one that is done without rights before Windows is
-    -- asked for them.
-    selfOwn :: !(step -> Bool),
-    -- | The command that does the rest with them.
-    selfAgain :: !Again
-  }
+  Uninstall machine planned <- uninstallOn audience fate (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
+  selfCommand confirmation changes machine fate planned
 
 -- | Look, plan, ask, and then carry the plan out: held and looked at again
 -- where this process has the rights for it, and by another run that has them
--- where it has not.  It is given the rights, what is asked, the plan or the
--- words of its refusal, and what is said of a plan.
-selfCommand :: (Eq step) => Confirmation -> Changes -> Rights -> Machine asked found step -> asked -> (found -> Either T.Text plan) -> (plan -> SelfPlan step) -> IO ()
-selfCommand confirmation changes rights machine asked planned shown = do
+-- where it has not.  It is given what is asked, and the plan of what is found
+-- or the words of its refusal.
+selfCommand :: (Eq step) => Confirmation -> Changes -> Machine asked found step -> asked -> (found -> Either T.Text (SelfPlan step Again)) -> IO ()
+selfCommand confirmation changes machine asked planned = do
   -- Read before an uninstall renames the program.
   program <- getExecutablePath
   found <- machineLook machine asked
-  plan <- either (failWith . ("error: " <>)) pure (planned found)
-  let wording = shown plan
-      steps = selfSteps wording
+  wording <- either (failWith . ("error: " <>)) pure (planned found)
+  let steps = selfSteps wording
       name = "nova-nix self " <> selfVerb wording
       step one = say [selfDescribe wording one <> "."] >> machinePerform machine one
       agreement asks = case confirmation of
         AskFirst -> ask name wording asks
         AssumeYes -> say asks
-  case courseOf changes rights steps of
+  case courseOf changes (maybe RightsHeld escalationRights (selfEscalation wording)) steps of
     NothingToDo -> say (selfNothing wording) >> selfAfter wording
     SayOnly -> do
       let lined one = selfDescribe wording one : map ("  " <>) (selfChanges wording one)
       dryRunReport (selfVerb wording) (concatMap lined steps) []
       say (selfNotes wording)
-    DoElevated -> do
+    -- Only a command with a prompt takes this course.
+    DoElevated -> for_ (selfEscalation wording) $ \escalation -> do
       agreement [windowsAsksText]
-      withRights (selfDescribe wording) step (filter (selfOwn wording) steps) (selfAgain wording)
+      withRights (selfDescribe wording) step (filter (escalationOwn escalation) steps) (escalationAgain escalation)
     DoHere -> do
       agreement []
       let -- Said while the program is where this run read it.
           again = (\there -> [carryOnText | there]) <$> doesFileExist program
           interrupted = again >>= mapM_ (TIO.hPutStrLn stderr)
-          held = holdUnchanged machine asked (fmap (selfSteps . shown) . planned) steps >>= either (failWith . ("error: " <>)) pure
+          held = holdUnchanged machine asked (fmap selfSteps . planned) steps >>= either (failWith . ("error: " <>)) pure
       ended <- (held >> (runSteps step steps `onException` interrupted)) `finally` machineLetGo machine
       case ended of
         Finished -> say (selfFinished wording) >> selfAfter wording

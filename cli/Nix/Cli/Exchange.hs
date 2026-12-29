@@ -48,6 +48,8 @@ module Nix.Cli.Exchange
 
     -- * The install
     InstallFolders (..),
+    posixInstallName,
+    posixDaemonFolder,
     oneUserFolder,
     everyUserFolder,
     Install (..),
@@ -277,6 +279,15 @@ data InstallFolders = InstallFolders
   }
   deriving (Eq, Show)
 
+-- | The folder the installer's POSIX script puts nova-nix in for one user,
+-- below the home folder.
+posixInstallName :: FilePath
+posixInstallName = ".nova-nix"
+
+-- | The folder it puts nova-nix in for every user.
+posixDaemonFolder :: FilePath
+posixDaemonFolder = "/nix/var/nova-nix"
+
 -- | Where the installer puts nova-nix on Windows for one user, below the
 -- Local AppData folder, and for every user, below Program Files, which to a
 -- 64-bit process is the 64-bit one.  Windows is asked for both and no
@@ -318,7 +329,7 @@ runningInstall = installOf <$> folders <*> (getExecutablePath >>= canonicalizePa
       WindowsHost -> InstallFolders <$> known oneUserFolder <*> known everyUserFolder
       PosixHost -> do
         home <- getHomeDirectory
-        InstallFolders <$> canonical (Just (home </> ".nova-nix")) <*> canonical (Just "/nix/var/nova-nix")
+        InstallFolders <$> canonical (Just (home </> posixInstallName)) <*> canonical (Just posixDaemonFolder)
     known folder = folder >>= canonical . either (const Nothing) Just
     canonical = traverse canonicalizePath
 

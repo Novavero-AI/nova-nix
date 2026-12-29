@@ -26,9 +26,8 @@ module Nix.Cli.Self.Elevate
 where
 
 import Data.Version (Version, showVersion)
-import Nix.Cli.Self.Plan (Console (..))
+import Nix.Cli.Self.Plan (Audience (..), Console (..), StoreFate (..))
 import Nix.Cli.Self.Run (Prompted (..), Rights (..))
-import Nix.Cli.Self.Windows.Plan (Audience (..), StoreFate (..))
 import System.Exit (ExitCode (..))
 #if defined(mingw32_HOST_OS)
 import Control.Exception (IOException, displayException, try)
