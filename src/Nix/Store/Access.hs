@@ -173,7 +173,10 @@
 -- service's, or hands it back, by replacing one account with the other in
 -- the owner and the DACL of the store's root and of everything in it
 -- ('handoverLayout': the store directory's parent, @C:\\nix@ by default).
--- A node that names neither account is left as it is, and one that does
+-- An administrator that keeps the store beside or in place of that user, as
+-- one that uninstalled the service and kept the store does, is replaced with
+-- the service too ('administratorsKeeping').
+-- A node that names no such account is left as it is, and one that does
 -- keeps its other entries, which are written as a protected DACL of its
 -- own, the form every one of a store's own directories and registered
 -- paths has, so a store already handed over, or one a run stopped
@@ -447,6 +450,8 @@ module Nix.Store.Access
     CapabilityChange (..),
     Handover (..),
     handoverFor,
+    alsoFrom,
+    administratorsKeeping,
     NodePlace (..),
     inStorePath,
     inBuildsDirectory,
@@ -475,6 +480,7 @@ module Nix.Store.Access
     planNodes,
     planMaking,
     planGivenBack,
+    planTakenFrom,
     Given (..),
     GivenKind (..),
     storeSpellingRefusal,
@@ -624,7 +630,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, try, tryJust)
-import Control.Monad (guard, when)
+import Control.Monad (filterM, guard, when)
 import qualified Crypto.Hash as CH
 import Data.Bits (complement, shiftL, shiftR, toIntegralSized, (.&.), (.|.))
 import qualified Data.ByteArray as BA
@@ -655,7 +661,7 @@ import System.Random (randomIO)
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, displayException, finally)
-import Control.Monad (filterM, foldM, forM_, unless, void, (>=>))
+import Control.Monad (foldM, forM_, unless, void, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Either (fromRight)
@@ -2094,15 +2100,15 @@ data CapabilityChange
     CapabilityTakenOff
   deriving (Eq, Show)
 
--- | The accounts one hand over of a store is between: the one that
--- keeps it, the one that is to, and who owns the nodes the first owned.
+-- | The accounts one hand over of a store is between: the ones that
+-- keep it, the one that is to, and who owns the nodes the first owned.
 data Handover = Handover
-  { -- | The account that keeps the store now: it is replaced.
-    hoFrom :: !Sid,
+  { -- | The accounts that keep the store now: each is replaced.
+    hoFrom :: ![Sid],
     -- | The account that is to keep it.
     hoTo :: !Sid,
-    -- | The owner of a node the first account owns: an account the one
-    -- that hands the store over may assign.
+    -- | The owner of a node one of the first accounts owns: an account the
+    -- one that hands the store over may assign.
     hoOwner :: !Sid,
     -- | What has ended of the builds: nothing on a handover to the service.
     hoEnded :: !EndedBuilds,
@@ -2170,8 +2176,27 @@ componentsBelow top path = go (Windows.splitDirectories top) (Windows.splitDirec
 -- build accounts' groups yet, since an install makes them; back, that entry is
 -- taken off every node.
 handoverFor :: HandoverDirection -> Sid -> Handover
-handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoEnded = EndedBuilds [] [] Nothing, hoCapability = CapabilityGiven}
-handoverFor (FromService ended) user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user, hoEnded = ended, hoCapability = CapabilityTakenOff}
+handoverFor ToService user = Handover {hoFrom = [user], hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoEnded = EndedBuilds [] [] Nothing, hoCapability = CapabilityGiven}
+handoverFor (FromService ended) user = Handover {hoFrom = [novaNixServiceSid], hoTo = user, hoOwner = user, hoEnded = ended, hoCapability = CapabilityTakenOff}
+
+-- | The handover, which also replaces the accounts given, as it does the one
+-- it was made for.
+alsoFrom :: [Sid] -> Handover -> Handover
+alsoFrom others handover = handover {hoFrom = hoFrom handover <> others}
+
+-- | The administrators, besides the user who installs, whom a handover to the
+-- service replaces with the service, given the lookup of an account, that
+-- user, and the security of the root, the store's directory and the state
+-- directory: the accounts an entry of one of those grants a right that changes
+-- it.  A hand back leaves the entries of the administrator who ran it on every
+-- node, and the service refuses a store that has them, so another
+-- administrator can install over that store only where they are replaced too.
+-- An account that is no administrator is not among these, and the store is
+-- refused for its entry.
+administratorsKeeping :: (Monad m) => (Sid -> m Standing) -> Sid -> [DirSecurity] -> m [Sid]
+administratorsKeeping ask user securities = filterM (fmap (== AdministratorAccount) . ask) (nubOrd (concatMap changing securities))
+  where
+    changing security = [sid | entry <- fromMaybe [] (dsDacl security), Just (_, rights, sid) <- [allowOf entry], rights .&. changeRights /= 0, sid `notElem` user : trustedSids novaNixServiceSid]
 
 -- | Why a handover is refused to the account that runs it, or 'Nothing'
 -- for one it is made for: SYSTEM, Administrators and the service are
@@ -2183,7 +2208,7 @@ handoverUserRefusal user
   | user `elem` trustedSids novaNixServiceSid = Just ("this runs as " <> T.unpack (sidText user) <> ", an account every store already trusts, whose entries a handover would replace; run it as the user whose store it is")
   | otherwise = Nothing
 
--- | The entries a DACL of a node at the place given holds once the account
+-- | The entries a DACL of a node at the place given holds once each account
 -- that is replaced is the one that replaces it, the entries of the groups
 -- that are dropped are gone, and the entry of the builds' containers'
 -- capability is given or taken off as the handover says ('CapabilityChange'),
@@ -2203,7 +2228,7 @@ handoverEntries handover place = fmap (withCapability . nubOrd . map replaced . 
       _ -> False
     replaced entry = case entry of
       AllowEntry flags rights sid
-        | sid == hoFrom handover -> AllowEntry flags rights (hoTo handover)
+        | sid `elem` hoFrom handover -> AllowEntry flags rights (hoTo handover)
       _ -> entry
     withCapability entries = entries <> [grantEntry (Grant (validInheritance node) readAndExecute storeCapability) | node <- maybeToList (capabilityGiven handover place entries)]
 
@@ -2230,17 +2255,17 @@ grantsCapability entry = case entry of
   _ -> False
 
 -- | The owner and DACL a node at the place given is to have once the
--- accounts are handed over, or 'Nothing' when it names neither as its owner
--- or in its DACL, no entry of it may name a group that is dropped, and the
--- entry of the builds' containers' capability is neither given to it nor
--- taken off it, so there is nothing to change.  It is the DACL of the node
--- with the first account in place of the second and without the entries of
--- the groups that are dropped, and its owner only where that is the first
--- account ('hoOwner').  A reason, to follow the node's path, where the node
--- cannot be carried over: it has no DACL, or an entry that 'handoverEntries'
--- does not carry, which is the group's where the entry may name a group that
--- is dropped, since the group is deleted and the entry is not carried to
--- name nothing.
+-- accounts are handed over, or 'Nothing' when it names none that is replaced
+-- as its owner or in its DACL, no entry of it may name a group that is
+-- dropped, and the entry of the builds' containers' capability is neither
+-- given to it nor taken off it, so there is nothing to change.  It is the DACL
+-- of the node with the account that is to keep the store in place of each that
+-- is replaced and without the entries of the groups that are dropped, and its
+-- owner only where that is one that is replaced ('hoOwner').  A reason, to
+-- follow the node's path, where the node cannot be carried over: it has no
+-- DACL, or an entry that 'handoverEntries' does not carry, which is the
+-- group's where the entry may name a group that is dropped, since the group is
+-- deleted and the entry is not carried to name nothing.
 --
 -- A node that a build left is never refused and is judged by none of that,
 -- since nothing of its list is read: it is to have the owner 'hoOwner' and
@@ -2266,13 +2291,13 @@ handoverResult handover place security@(DirSecurity owner dacl)
         Just carried -> Right (Just (DirSecurity newOwner (Just carried)))
         Nothing -> Left (maybe uncarriableNode (groupEntryNode (endedGroups (hoEnded handover))) (listToMaybe (groupEntriesOf handover entries)))
   where
-    ownsNode = owner == Just (hoFrom handover)
+    ownsNode = maybe False (`elem` hoFrom handover) owner
     namesAccount = maybe False (any names) dacl
     capabilityChanges = maybe False (\entries -> isJust (capabilityGiven handover place entries) || takesCapability handover entries) dacl
     names entry = namesFrom entry || namesDropped handover entry
     namesFrom entry = case entry of
-      AllowEntry _ _ sid -> sid == hoFrom handover
-      SpecialAllowEntry _ _ _ sid client -> hoFrom handover `elem` (sid : maybeToList client)
+      AllowEntry _ _ sid -> sid `elem` hoFrom handover
+      SpecialAllowEntry _ _ _ sid client -> any (`elem` hoFrom handover) (sid : maybeToList client)
       _ -> False
     newOwner
       | ownsNode = Just (hoOwner handover)
@@ -2676,6 +2701,9 @@ data HandoverPlan
       -- which are those the give-back names, in the order it found them: none
       -- for a pass with no give-back.
       ![Given]
+      -- | The administrators, besides the user who installs, whom the pass
+      -- would replace with the service: none for a handover back.
+      ![Sid]
   deriving (Eq, Show)
 
 -- | An entry a give-back removes in place of handing it over, as the pass
@@ -2700,16 +2728,21 @@ data GivenKind
 -- | How many nodes the pass that found a plan would rewrite, which are
 -- not the entries it would give back.
 planNodes :: HandoverPlan -> Int
-planNodes (HandoverPlan nodes _ _ _ _ _) = nodes
+planNodes (HandoverPlan nodes _ _ _ _ _ _) = nodes
 
 -- | What the pass that found a plan would make of the store.
 planMaking :: HandoverPlan -> StoreMaking
-planMaking (HandoverPlan _ _ _ making _ _) = making
+planMaking (HandoverPlan _ _ _ making _ _ _) = making
 
 -- | The entries the pass that found a plan would remove in place of handing
 -- them over, each with what it is.
 planGivenBack :: HandoverPlan -> [Given]
-planGivenBack (HandoverPlan _ _ _ _ _ given) = given
+planGivenBack (HandoverPlan _ _ _ _ _ given _) = given
+
+-- | The administrators, besides the user who installs, whom the pass that
+-- found a plan would replace with the service ('administratorsKeeping').
+planTakenFrom :: HandoverPlan -> [Sid]
+planTakenFrom (HandoverPlan _ _ _ _ _ _ others) = others
 
 -- | Why the install of a store refuses the spelling of its path, or
 -- 'Nothing' for a path that begins with a drive letter and a separator, as
@@ -3301,7 +3334,7 @@ data Pass
 -- that writes has a give-back other than its plan's.
 passGiveBack :: Pass -> Maybe GiveBack
 passGiveBack (Preview giving _) = giving
-passGiveBack (Apply (HandoverPlan _ _ _ _ giving _)) = giving
+passGiveBack (Apply (HandoverPlan _ _ _ _ giving _ _)) = giving
 
 -- | The paths of the entries the caller removes before the pass that
 -- writes, which a preview leaves out of the walk and a pass that writes
@@ -3379,11 +3412,14 @@ handoverPass pass direction stateDir = do
       closedDriveRoot layout
       listableAbove layout
       closedStoreDirectory layout state
+      others <- case pass of
+        Preview _ _ -> liftIO (keepingAdministrators user layout state)
+        Apply plan -> pure (planTakenFrom plan)
       builders <- liftIO localGroupSids
       let checks = case pass of
             Preview _ _ -> serviceChecks layout state
             Apply _ -> []
-          env = Env pass (handoverFor direction user) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user) OwnDirectory
+          env = Env pass (alsoFrom others (handoverFor direction user)) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user) OwnDirectory
           missing = madeDirectories layout state making
       (walked, made) <- case making of
         MakesRoot -> makeRoot env missing
@@ -3392,16 +3428,25 @@ handoverPass pass direction stateDir = do
           | hlRoot layout == hlStore layout -> walkStore env (BelowRoot missing)
           | otherwise -> walkStore env (BelowStore missing)
         MakesNone -> walkStore env BelowNothing
-      pure (planOf walked making, made)
+      pure (planOf walked making others, made)
     FromService _ -> do
       rootThere <- liftIO (doesPathExist (hlRoot layout))
       if rootThere
         then do
           (walked, _) <- walkStore (Env pass (handoverFor direction user) layout state [] serviceAlone Nothing OwnDirectory) BelowNothing
-          pure (planOf walked MakesNone, [])
-        else pure (HandoverPlan 0 Set.empty Map.empty MakesNone (passGiveBack pass) [], [])
+          pure (planOf walked MakesNone [], [])
+        else pure (HandoverPlan 0 Set.empty Map.empty MakesNone (passGiveBack pass) [] [], [])
   where
     planOf walked making = HandoverPlan (wkNodes walked) (wkDirectories walked) (wkHeld walked) making (passGiveBack pass) (wkGivenBack walked)
+
+-- | 'administratorsKeeping' of the store with the layout and the state
+-- directory given.  A directory that is missing, which the install makes, and
+-- one whose security descriptor does not parse, which the walk refuses, name no
+-- account here.
+keepingAdministrators :: Sid -> HandoverLayout -> FilePath -> IO [Sid]
+keepingAdministrators user layout state = do
+  found <- traverse entrySecurity (nubBy sameDirectory [hlRoot layout, hlStore layout, state])
+  administratorsKeeping accountStanding user (mapMaybe (>>= parseSecurityDescriptor) found)
 
 -- | What is made of the store: what the plan of a pass that writes says,
 -- and for a preview what is missing of it, each directory looked at as
@@ -3657,7 +3702,7 @@ foreign import ccall unsafe "nn_winfs.h nn_walk_privileges_restore"
 holdToPlan :: Env -> FilePath -> NodeInfo -> ExceptT String IO ()
 holdToPlan env path info = case envPass env of
   Preview _ _ -> pure ()
-  Apply (HandoverPlan _ _ held _ _ _)
+  Apply (HandoverPlan _ _ held _ _ _ _)
     | Map.lookup (directoryKey path) held == Just (niId info) -> pure ()
     | otherwise -> throwError (path <> " is not the directory the check of the store entered at that path, so another directory has the name since, and nothing of the store has changed; inspect it, and run the command again")
 
@@ -3689,7 +3734,7 @@ heldWalk env path info
 -- is gone is refused.
 holdChildren :: Env -> FilePath -> [Child] -> ExceptT String IO ()
 holdChildren env path children = case envPass env of
-  Apply (HandoverPlan _ _ held making _ _) | isJust (envInstaller env) ->
+  Apply (HandoverPlan _ _ held making _ _ _) | isJust (envInstaller env) ->
     forM_ (filter (sameDirectory path . Windows.takeDirectory) (heldDirectories env)) $ \heldPath -> do
       let named = find (sameName (Windows.takeFileName heldPath) . childName) children
       case (Map.lookup (directoryKey heldPath) held, named) of
@@ -4015,7 +4060,7 @@ linkedNames env path node info
         throwError (path <> " has " <> show (niNames info) <> " names and Windows listed " <> show (length parents) <> ", so not every name can be checked to be under the root")
       case envPass env of
         Preview _ _ -> pure (linkedWalk path parents)
-        Apply (HandoverPlan _ directories _ _ _ _) -> do
+        Apply (HandoverPlan _ directories _ _ _ _ _) -> do
           unless (linkedInside directories parents) (throwError (path <> " " <> linkedOutsideNode))
           pure mempty
 
@@ -4163,7 +4208,7 @@ protectOwnStoreRoot _ _ = pure ()
 
 storeNamesService _ = pure False
 
-checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone Nothing []))
+checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone Nothing [] []))
 
 checkHandoverGivingBack _ = checkHandover ToService
 

@@ -2942,7 +2942,7 @@ buildAccountsLogon _ = exitFailure
 buildAccountsWalkFlag :: String
 buildAccountsWalkFlag = "--build-accounts-walk"
 
--- | Make three trees in the directory the argument names, which must not
+-- | Make three trees in the directory the first argument names, which must not
 -- exist, and read the password file of each as 'Accounts.passwordFileState'
 -- does alone, so that what refuses is the walk down to the state directory
 -- and not a check of the handover before it:
@@ -2961,7 +2961,8 @@ buildAccountsWalkFlag = "--build-accounts-walk"
 -- where a directory, a file or a junction is.  It also hands stores to the
 -- service: one that does not exist, which is made, and ones where a store
 -- directory appears after the check or another account owns the directory
--- found, which are refused with nothing changed.
+-- found, which are refused with nothing changed, and one that the administrator
+-- whose SID is the second argument keeps, which is taken over.
 --
 -- It prints a line for each check, and exits with status 0 only when every
 -- one held.  The directory is removed afterwards, the junctions first, so
@@ -2969,13 +2970,13 @@ buildAccountsWalkFlag = "--build-accounts-walk"
 buildAccountsWalk :: [String] -> IO ()
 #if defined(mingw32_HOST_OS)
 buildAccountsWalk args = case args of
-  [scratch] -> do
+  [scratch, administrator] -> do
     existing <- doesPathExist scratch
     when existing (putStrLn (buildAccountsWalkFlag <> ": " <> scratch <> " exists already") >> exitFailure)
-    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch, storeChecks scratch, realPathChecks scratch, spellingChecks scratch, listingChecks scratch]) `finally` removeWalkTrees scratch
+    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch, storeChecks administrator scratch, realPathChecks scratch, spellingChecks scratch, listingChecks scratch]) `finally` removeWalkTrees scratch
     mapM_ (\(label, held) -> putStrLn (buildAccountsWalkFlag <> ": " <> (if held then "ok " else "FAILED ") <> label)) checks
     unless (all snd checks) exitFailure
-  _ -> putStrLn (buildAccountsWalkFlag <> ": expected the directory to make the trees in") >> exitFailure
+  _ -> putStrLn (buildAccountsWalkFlag <> ": expected the directory to make the trees in and the SID of an administrator other than the user") >> exitFailure
 
 -- | The directory of the trees whose store directory is a junction, the
 -- one of those whose state directory is, and the plain one.
@@ -3176,13 +3177,14 @@ foreignOwner = "S-1-5-32-545"
 -- handed over or made anything; the directory an account that is none of
 -- the user, Administrators, SYSTEM and the service owns is refused by the
 -- check of the next handover, which an owner Administrators passes.
-storeChecks :: FilePath -> IO [(String, Bool)]
-storeChecks scratch = do
+storeChecks :: String -> FilePath -> IO [(String, Bool)]
+storeChecks administrator scratch = do
   mapM_ removePathForcibly [rootedRoot scratch, driveStoreDirectory scratch]
   rooted <- rootedChecks (rootedRoot scratch)
   below <- belowChecks (rootedRoot scratch)
+  kept <- keptChecks administrator (rootedRoot scratch)
   drive <- driveChecks (driveStoreDirectory scratch)
-  pure (rooted <> below <> drive)
+  pure (rooted <> below <> kept <> drive)
 
 -- | Check a handover of the store whose state directory is given and, where
 -- the check passes, write it.
@@ -3404,6 +3406,41 @@ belowChecks root = do
       ("the slots set aside are given back through the pool's handle, and the rest of the pool is handed over", isRight givenBack && not asideLeft && keptLeft),
       ("a state directory that another directory has replaced since the check is refused before its pool is touched", refusedSaying ["is not the directory the check of the store entered at that path", "nothing of the store has changed"] replaced && strangerLeft && originalLeft)
     ]
+
+-- | A store that the administrator given keeps beside the user, by an entry on
+-- every node and as the owner of one, as an uninstall that administrator ran
+-- leaves it: a handover replaces that administrator with the service, as it
+-- does the user, and says so.  Users, which is no administrator, has such a
+-- store refused.
+keptChecks :: String -> FilePath -> IO [(String, Bool)]
+keptChecks administrator root = do
+  let store = root </> walkStoreName
+      state = Accounts.stateDirectory store
+      file = state </> victimName
+      keptBy account = do
+        removePathForcibly root
+        _ <- handOverNow state
+        BS.writeFile file madeFileContents
+        Proc.callProcess "icacls" [root, "/grant", "*" <> account <> ":(OI)(CI)F", "/T"]
+        givenTo account "F" file
+  keptBy foreignOwner
+  refused <- checkHandover ToService state
+  keptBy administrator
+  before <- securityOf [root, store, state, file]
+  plan <- checkHandover ToService state
+  taken <- either (pure . Left) (\found -> handStore found ToService state) plan
+  after <- securityOf [root, store, state, file]
+  again <- checkHandover ToService state
+  let says = either (const []) (describeInstall . installOf store)
+      takingOver = "taking the store " <> T.pack store <> " over from " <> T.pack administrator <> ", an administrator who can change it"
+  pure
+    [ ("a store that an account which is no administrator can change is refused by the check, naming the account", refusedSaying ["lets " <> foreignOwner <> " change it"] refused),
+      ("a store that another administrator keeps is found to be taken over, and the install says from whom", isRight plan && takingOver `elem` says plan),
+      ("a handover of a store that another administrator keeps leaves nothing of that account, as entry or as owner", isRight taken && all (naming administrator) before && not (any (naming administrator) after) && fmap fst (drop 3 after) == [Just (sidText administratorsSid)]),
+      ("a store taken over from another administrator is accepted by the check on a run again, with nothing to hand over", fmap planNodes again == Right 0 && takingOver `notElem` says again)
+    ]
+  where
+    naming account security = account `isInfixOf` show security
 
 -- | A store directory that is its own root, directly in the drive's root:
 -- checked while it does not exist, then given a directory, with a file in

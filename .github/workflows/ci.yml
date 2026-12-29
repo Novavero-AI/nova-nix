@@ -1113,6 +1113,7 @@ jobs:
           $unrelated = 'S-1-5-21-4242-4242-4242-4242'
           $stateAside = Join-Path $env:SystemDrive "$id-state-aside"
           $walkScratch = Join-Path $env:SystemDrive "$id-walk"
+          $walkAdministrator = 'novawalkadmin'
           # Names that are no one name of a directory, which the walk offers to
           # the call that opens an entry and to the one that renames a file:
           # six names, each to both.
@@ -2991,7 +2992,15 @@ jobs:
             # that ends in a space or a dot; a store named by short 8.3 names
             # is the store the long names name, and a junction on a path
             # keeps its name.
-            $walk = Invoke-Native $suite @('--build-accounts-walk', $walkScratch)
+            # A store that another administrator keeps is taken over from that
+            # administrator, who is an account made for the walk.
+            $otherAdministrator = New-LocalUser -Name $walkAdministrator -NoPassword -Description 'keeps a store for the walk'
+            try {
+              Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $otherAdministrator
+              $walk = Invoke-Native $suite @('--build-accounts-walk', $walkScratch, $otherAdministrator.SID.Value)
+            } finally {
+              Remove-LocalUser -SID $otherAdministrator.SID
+            }
             if ($walk.ExitCode -ne 0) { throw "the walk of the build accounts exited $($walk.ExitCode)" }
             $walkChecks = @(
               'a tree of plain directories is walked and its password file found',
@@ -3014,6 +3023,10 @@ jobs:
               'a store directory that appears after the check is neither handed over nor given a state directory',
               'a store directory whose owner changed since the check is refused before what it holds is handed over',
               "a root that another directory has replaced since the check is refused before the store's directory is made in it",
+              'a store that an account which is no administrator can change is refused by the check, naming the account',
+              'a store that another administrator keeps is found to be taken over, and the install says from whom',
+              'a handover of a store that another administrator keeps leaves nothing of that account, as entry or as owner',
+              'a store taken over from another administrator is accepted by the check on a run again, with nothing to hand over',
               'a store directory missing from a drive root is found to make with its root',
               'a store directory that appears in a drive root after the check is refused, with advice to inspect it and remove it',
               'a store directory in a drive root that appears after the check is left as it was, with nothing made in it',
