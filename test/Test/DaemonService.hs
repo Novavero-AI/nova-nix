@@ -1,16 +1,18 @@
+{-# LANGUAGE CPP #-}
+
 -- | Tests of the daemon's host ("Nix.Daemon.Service"): how a service's work
 -- ended and the exit code that reports, the length of what its event log
--- takes ("Nix.Utf16"), and the host of a process the Service Control
--- Manager did not start, which is any process the suite runs, on Windows
--- as elsewhere.  The service itself, started by the Service Control
--- Manager, is checked by CI's step that runs the daemon as one.
+-- takes ("Nix.Utf16"), the host of a process the Service Control Manager
+-- did not start, which is any process the suite runs, on Windows as
+-- elsewhere, and what the daemon tells another system's service manager.
+-- The service itself, started by the Service Control Manager, is checked by
+-- CI's step that runs the daemon as one.
 module Test.DaemonService
   ( testDaemonService,
     testDaemonServiceIO,
   )
 where
 
-import Control.Exception (AsyncException (ThreadKilled), IOException, toException, try)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Text as T
 import Data.Word (Word32)
@@ -21,14 +23,31 @@ import Nix.Logger (Level (..), Logger (..), plainLogger)
 import Nix.Store.TreeWalk (heldNodeWaitSeconds)
 import Nix.Utf16 (takeUtf16, utf16Length)
 import System.Exit (ExitCode (..))
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
+#if defined(mingw32_HOST_OS)
+import Control.Exception (AsyncException (ThreadKilled), IOException, toException, try)
+import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+#else
+import Control.Exception (AsyncException (ThreadKilled), IOException, bracket, toException, try)
+import Data.Traversable (for)
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Datagram), bind, close, defaultProtocol, socket)
+import Network.Socket.ByteString (recv)
+import System.FilePath ((</>))
+import System.Info (os)
+import System.Timeout (timeout)
+import Test.DaemonTree (onFolder)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM, withEnvVar)
+#endif
 
 -- | A QuickCheck property as a test result.
 property :: (QC.Testable prop) => prop -> IO TestResult
 property prop = do
   result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
   pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+
+-- | A logger that writes nothing.
+silent :: Logger
+silent = plainLogger (\_ _ -> pure ()) (const (pure ()))
 
 -- | The exit code a service that ended with an exception reports, what a
 -- service's work came to, and the text an event holds.
@@ -96,10 +115,10 @@ testDaemonService = do
 testDaemonServiceIO :: IO [Bool]
 testDaemonServiceIO = do
   putStrLn "daemon/service-io"
-  sequence
+  sequence $
     [ runTestM "a process the Service Control Manager did not start runs the action in a console, and returns its result" $ do
         seen <- newIORef Nothing
-        result <- withServiceHost serviceName $ \host -> writeIORef seen (Just host) >> reportRunning host >> pure (42 :: Int)
+        result <- withServiceHost serviceName $ \host -> writeIORef seen (Just host) >> reportRunning silent host >> pure (42 :: Int)
         host <- readIORef seen
         pure (assertEqual "result and host" (Just 42, Just InConsole) (result, host)),
       runTestM "a host can be asked for again, and the action's failure is the caller's" $ do
@@ -117,3 +136,26 @@ testDaemonServiceIO = do
         logged <- readIORef written
         pure (assertEqual "logged" [(LevelWarn, "a message")] logged)
     ]
+#if !defined(mingw32_HOST_OS)
+      <> [ runTestM "the service manager that names a socket for it is told that the daemon is ready" $ onFolder $ \base -> do
+             let file = base </> "notify"
+                 -- Only Linux has addresses that no file has.
+                 names = (file, file) : [('@' : file, '\0' : file) | os == "linux"]
+             told <- for names $ \(name, address) ->
+               bracket (socket AF_UNIX Datagram defaultProtocol) close $ \sock -> do
+                 bind sock (SockAddrUnix address)
+                 withEnvVar "NOTIFY_SOCKET" name (reportRunning silent InConsole)
+                 (,) name <$> timeout answerMicros (recv sock 64)
+             pure (allFailures [assertEqual (T.pack name) (Just "READY=1") said | (name, said) <- told]),
+           runTestM "a socket that takes no message is a warning, and what names no socket is passed over" $ onFolder $ \base -> do
+             warned <- for [base </> "missing", "", "vsock:2:1"] $ \name -> do
+               written <- newIORef []
+               let recording = plainLogger (\level _ -> modifyIORef' written (level :)) (const (pure ()))
+               withEnvVar "NOTIFY_SOCKET" name (reportRunning recording InConsole)
+               readIORef written
+             pure (assertEqual "warnings" [[LevelWarn], [], []] warned)
+         ]
+  where
+    -- The message is sent before the wait for it starts.
+    answerMicros = 5 * 1000 * 1000
+#endif

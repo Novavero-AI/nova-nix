@@ -5707,9 +5707,9 @@ jobs:
         shell: bash
         run: .github/posix-exe/check-self.sh staged
 
-      # An install for every user by the installer's script, removed by the
-      # program, on the runner's own /nix and systemd.
-      - name: nova-nix daemon uninstall (Linux)
+      # Installs for every user, by the program and by the installer's script,
+      # removed by the program, on the runner's own /nix and systemd.
+      - name: nova-nix daemon install and daemon uninstall (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash

@@ -2,10 +2,10 @@
 
 `nova-nix daemon` serves a store to other users' Nix clients in upstream Nix's
 worker protocol. This page lists where it listens, whom it admits, what it does
-for a client and how its Windows service is registered. [The command-line
+for a client and how its service is registered. [The command-line
 reference](https://novavero.ai/docs/nova-nix/cli) has the commands, flags and
 settings, and [the store reference](store.md#the-service) says how to install
-the service.
+the Windows service.
 
 ## Where it listens
 
@@ -90,6 +90,22 @@ NAR it must speak 1.23, and to add one in any other way 1.25.
 The daemon stops with an error where it cannot take the store's lock again
 after a collection.
 
+## The Linux service
+
+`nova-nix daemon install`, run as root, sets up the daemon for every user: the
+build users `nixbld1` to `nixbld32` in the group `nixbld`, a store that root and
+they alone write, and the systemd service `nova-nix-daemon`. It enables the
+service and does not start it:
+
+```console
+$ sudo nova-nix daemon install --owner "$(id -u)"
+$ sudo systemctl start nova-nix-daemon
+```
+
+The service runs the copy of nova-nix that ran the command, so first put it
+where only root can change it, outside your home folder. `--owner` names the
+user whose store in `/nix` the install may take for root.
+
 ## The Windows service
 
 `nova-nix daemon install` registers the service `nova-nix`:
@@ -144,7 +160,7 @@ command line anew.
 
 `--dry-run` on `daemon install` and `daemon uninstall` makes every check the
 command makes before its first change, the walk of the whole store included.
-It exits 0 where the command would go on.
+It exits 0 where the command would go on. On Windows:
 
 - The install checks the executable it is run as and the sandbox helper beside
   it. So an installer first puts nova-nix where the service is to run it, then

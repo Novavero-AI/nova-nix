@@ -1,9 +1,10 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | What @nova-nix daemon uninstall@ does on Linux, given what it found:
--- the steps, the reasons to refuse, and the words for both.  Nothing here
--- touches a machine ("Nix.Cli.Daemon.Posix" does), so every case is a
--- value.
+-- | What @nova-nix daemon uninstall@ does on Linux, given what it found, and
+-- what it shares with @daemon install@ ("Nix.Cli.Daemon.Posix.InstallPlan"):
+-- the accounts, the paths, the rules a walk of the store goes by, the steps,
+-- the reasons to refuse and the words for them.  Nothing here touches a
+-- machine ("Nix.Cli.Daemon.Posix" does), so every case is a value.
 module Nix.Cli.Daemon.Posix.Plan
   ( -- * Who is asked for, and by whom
     Caller (..),
@@ -14,6 +15,8 @@ module Nix.Cli.Daemon.Posix.Plan
     buildUserNumbers,
     buildUserName,
     buildUserId,
+    buildGroupId,
+    buildUserNote,
     isOurAccount,
 
     -- * Paths
@@ -33,10 +36,18 @@ module Nix.Cli.Daemon.Posix.Plan
     Node (..),
     Should (..),
     Rule (..),
+    Order (..),
     Fault (..),
     handBackRule,
     handBackStore,
+    takeOutsideRule,
+    takeStoreRule,
+    takeTop,
+    takeStoreTop,
+    buildsIn,
+    sharedStoreMode,
     faultOf,
+    entered,
 
     -- * What was found
     Found (..),
@@ -72,10 +83,12 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32, Word64)
+import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Cli.Exchange (posixDaemonFolder, posixDaemonRecord)
 import Nix.Cli.Reference (shellQuote)
 import Nix.Cli.Self.Plan (posixScriptUninstall)
 import Nix.Profile.Generation (Changes (..))
+import Nix.Store.DB (metaDirName)
 import System.FilePath.Posix (splitDirectories, takeFileName, (</>))
 import Text.Read (readMaybe)
 
@@ -91,11 +104,11 @@ data Caller = Caller
     callerProgram :: !FilePath
   }
 
--- | The id of the user the store is to be given to, given the one @--owner@
--- names, or why the command does not go on.  Under @sudo@ the owner is not
--- guessed: root would be given the store of the user who installed.
-ownerAsked :: Caller -> Changes -> Maybe Word32 -> Either Text Word32
-ownerAsked caller changes named
+-- | The id @--owner@ names, or root's where it names none, for the @daemon@
+-- command of the word given, or why the command does not go on.  Under @sudo@
+-- the owner is not guessed: it would be root, and not who ran it.
+ownerAsked :: Text -> Caller -> Changes -> Maybe Word32 -> Either Text Word32
+ownerAsked verb caller changes named
   | callerUser caller /= rootId =
       Left ("this takes root; run: " <> command (fromMaybe (callerUser caller) named))
   | otherwise = case (named, callerSudoUser caller) of
@@ -104,13 +117,13 @@ ownerAsked caller changes named
       (Nothing, Just sudoUser) -> case readMaybe sudoUser of
         Just owner
           | owner == rootId -> Right rootId
-          | otherwise -> Left ("under sudo, name the user the store goes to with --owner; run: " <> command owner)
-        Nothing -> Left "under sudo, name the user the store goes to with --owner UID"
+          | otherwise -> Left ("under sudo, name whose store it is with --owner; run: " <> command owner)
+        Nothing -> Left "under sudo, name whose store it is with --owner UID"
   where
     rootId = 0
     command owner =
       T.unwords $
-        ["sudo", shellQuote (T.pack (callerProgram caller)), "daemon", "uninstall", "--owner", T.pack (show owner)]
+        ["sudo", shellQuote (T.pack (callerProgram caller)), "daemon", verb, "--owner", T.pack (show owner)]
           <> ["--dry-run" | changes == DryRun]
 
 -- ---------------------------------------------------------------------------
@@ -147,7 +160,11 @@ data Account = Account
 -- its id, its group and its note.
 isOurAccount :: Word32 -> Account -> Bool
 isOurAccount number account =
-  account == Account (buildUserId number) buildGroupId ("nova-nix build user " <> T.pack (show number))
+  account == Account (buildUserId number) buildGroupId (buildUserNote number)
+
+-- | The note an install gives a build user, by which it knows its own.
+buildUserNote :: Word32 -> Text
+buildUserNote number = "nova-nix build user " <> T.pack (show number)
 
 -- ---------------------------------------------------------------------------
 -- Paths
@@ -223,7 +240,9 @@ data Node = Node
 -- a file.
 data Should = Should
   { shouldOwner :: !Owner,
-    shouldMode :: !Word32
+    shouldMode :: !Word32,
+    -- | Whether its extended attributes, ACLs among them, are removed.
+    shouldStrip :: !Bool
   }
   deriving (Eq, Show)
 
@@ -231,13 +250,22 @@ data Should = Should
 data Rule = Rule
   { -- | The ids whose nodes may be changed.
     ruleAllowed :: !(Set.Set Word32),
-    -- | The device of the store's own folder.
+    -- | The device of the folder walked.
     ruleDevice :: !Word64,
-    ruleShould :: !(Node -> Should),
-    -- | Root's id, where a folder that is not root's is to hold its owner's
-    -- nodes alone.
-    ruleRoot :: !(Maybe Word32)
+    -- | The folders that are mounts of the machine's own.
+    ruleMounts :: ![FilePath],
+    ruleShould :: !(FilePath -> Node -> Should),
+    -- | What else is at fault with a node, given its path and the folder that
+    -- holds it.
+    ruleMore :: !(FilePath -> Node -> Node -> Maybe Fault),
+    ruleOrder :: !Order
   }
+
+-- | Whether a folder changes hands before what it holds, so that its owner
+-- can change nothing in it while it is read, or after, so that a run cut
+-- short can tell what it has given.
+data Order = FolderFirst | FolderLast
+  deriving (Eq, Show)
 
 -- | Why a node keeps the store from being changed.
 data Fault
@@ -251,9 +279,13 @@ data Fault
     OtherDevice
   | -- | Another account's than the folder that holds it.
     Strayed
+  | -- | Everyone can change it.
+    WorldWritable
+  | -- | Outside the store, neither a file nor a folder, and not root's.
+    NotPlain
   deriving (Eq, Ord, Show)
 
--- | The rule of an uninstall, given who the store goes to, root's id, the
+-- | The rule of handing the store back to an owner, given root's id, the
 -- ids of the build users and the store's device.  The owner gets every node,
 -- with no write access for the group or others and no set-id bit.
 --
@@ -265,31 +297,97 @@ data Fault
 -- owner nothing is given away.
 handBackRule :: Owner -> Word32 -> [Word32] -> Word64 -> Rule
 handBackRule owner rootUser builders device =
-  Rule (Set.fromList (ownerUser owner : rootUser : builders)) device should strays
+  Rule (Set.fromList (ownerUser owner : rootUser : builders)) device [] should strayed FolderLast
   where
-    should node = Should owner (nodeMode node .&. complement closedBits)
-    strays = if ownerUser owner == rootUser then Nothing else Just rootUser
+    should _ node = Should owner (nodeMode node .&. complement closedBits) False
+    strayed _ folder node
+      | ownerUser owner /= rootUser,
+        nodeUser folder /= rootUser,
+        nodeUser node /= nodeUser folder =
+          Just Strayed
+      | otherwise = Nothing
     closedBits = 0o6022
 
 -- | What the store's own folder is to be.
 handBackStore :: Owner -> Should
-handBackStore owner = Should owner 0o755
+handBackStore owner = Should owner 0o755 False
 
--- | The fault of a node, given the folder that holds it, as that was before
--- the walk changed it, or 'Nothing' for the store's own folder.  A file's
--- device is not looked at: an overlay gives its files another than its
+-- | The rules of an install, which takes the folder of the store for root
+-- from whoever's it is: the owner given, or root.  Everything goes to root
+-- with no write access for the group or others, no set-id bit and no extended
+-- attribute, and each folder changes hands before what it holds is read.
+-- What everyone can change is refused.
+--
+-- Outside the store is what the daemon reads and runs as root, so there
+-- another account's link, socket or pipe is refused too.
+takeOutsideRule :: Owner -> Owner -> [FilePath] -> Word64 -> Rule
+takeOutsideRule root owner mounts device =
+  Rule (Set.fromList [ownerUser root, ownerUser owner]) device mounts (\_ -> taken root) refused FolderFirst
+  where
+    refused _ _ node
+      | nodeUser node /= ownerUser root, nodeKind node `notElem` [File, Directory] = Just NotPlain
+      | otherwise = worldWritable node
+
+-- | The rule of the store, given the build users' ids and the folder of the
+-- builds.  What a build user made in that folder stays theirs, as a build cut
+-- short leaves it, and what is in it is not looked at for who can change it.
+takeStoreRule :: Owner -> Owner -> [Word32] -> FilePath -> Word64 -> Rule
+takeStoreRule root owner builders builds device =
+  Rule (Set.fromList (ownerUser root : ownerUser owner : builders)) device [] should refused FolderFirst
+  where
+    should path node
+      | builds `covers` path, nodeUser node `elem` builders = Should (Owner (nodeUser node) (nodeGroup node)) (nodeMode node) False
+      | otherwise = taken root node
+    refused path _ node
+      | builds `covers` path = Nothing
+      | otherwise = worldWritable node
+
+worldWritable :: Node -> Maybe Fault
+worldWritable node
+  | nodeKind node /= Link, nodeMode node .&. 0o002 /= 0 = Just WorldWritable
+  | otherwise = Nothing
+
+taken :: Owner -> Node -> Should
+taken root node = Should root (nodeMode node .&. complement 0o6022) True
+
+-- | What the folder of the store is to be once taken.
+takeTop :: Owner -> Should
+takeTop root = Should root 0o755 True
+
+-- | What the store's own folder is to be once taken: as it is where the build
+-- users may add to it, which 'ShareStore' sees to, and closed otherwise.
+takeStoreTop :: Owner -> Node -> Should
+takeStoreTop root node
+  | Node Directory mode user group _ _ _ <- node,
+    mode == sharedStoreMode,
+    user == ownerUser root,
+    group == buildGroupId =
+      Should (Owner user group) mode True
+  | otherwise = takeTop root
+
+-- | The mode of a store the build users add to: each removes only what is
+-- theirs.
+sharedStoreMode :: Word32
+sharedStoreMode = 0o1775
+
+-- | The folder of the store's builds, given the folder of the store.
+buildsIn :: FilePath -> FilePath
+buildsIn nix = storeIn nix </> metaDirName </> buildsDirName
+
+-- | The fault of the node at a path, given the folder that holds it, as that
+-- was before the walk changed it, or 'Nothing' for the folder walked.  A
+-- file's device is not looked at: an overlay gives its files another than its
 -- folders'.
-faultOf :: Rule -> Maybe Node -> Node -> Maybe Fault
-faultOf rule folder node
+faultOf :: Rule -> FilePath -> Maybe Node -> Node -> Maybe Fault
+faultOf rule path folder node
   | not (Set.member (nodeUser node) (ruleAllowed rule)) = Just Foreign
   | nodeKind node == Device = Just DeviceNode
-  | nodeKind node == Directory && nodeDevice node /= ruleDevice rule = Just OtherDevice
-  | Just rootUser <- ruleRoot rule,
-    Just above <- nodeUser <$> folder,
-    above /= rootUser,
-    nodeUser node /= above =
-      Just Strayed
-  | otherwise = Nothing
+  | nodeKind node == Directory && not (entered rule path node) = Just OtherDevice
+  | otherwise = folder >>= \above -> ruleMore rule path above node
+
+-- | Whether a walk goes into the folder at the path.
+entered :: Rule -> FilePath -> Node -> Bool
+entered rule path node = nodeDevice node == ruleDevice rule || path `elem` ruleMounts rule
 
 -- ---------------------------------------------------------------------------
 -- What was found
@@ -297,10 +395,11 @@ faultOf rule folder node
 
 -- | The record in the folder of the store that root keeps of why it is
 -- root's.  A file of that name that root did not write is none.
-data Record = NoRecord | Recorded | RecordedRemoving
+data Record = NoRecord | RecordedConverting | RecordedInstalled | RecordedRemoving
   deriving (Eq, Show)
 
--- | The folder that holds the store.
+-- | Whose a folder is and its mode: the folder that holds the store, or one of
+-- the daemon's in it.
 data NixDir = NixDir
   { nixUser, nixGroup, nixMode :: !Word32
   }
@@ -315,7 +414,9 @@ data Owner = Owner
 data Group = Group
   { groupId :: !Word32,
     -- | Those listed in it, and those whose primary group it is.
-    groupMembers :: ![Text]
+    groupMembers :: ![Text],
+    -- | Those listed in it, from whom a build user is taken.
+    groupListed :: ![Text]
   }
   deriving (Eq, Show)
 
@@ -372,7 +473,7 @@ data Found = Found
 -- The plan
 -- ---------------------------------------------------------------------------
 
--- | One thing the uninstall does.  Each can be done again after it was cut
+-- | One thing an install or an uninstall does.  Each can be done again after it was cut
 -- short.
 data Step
   = -- | Write in the record that the install is being removed.
@@ -386,6 +487,21 @@ data Step
   | RemoveEmptyDir !FilePath
   | GiveNixDir !FilePath !Owner
   | RemoveRecord !FilePath
+  | MakeNixDir !FilePath
+  | MarkConverting !FilePath
+  | -- | Take the folder of the store and all in it for root, given who may
+    -- have owned what is there.
+    TakeNix !FilePath !Owner
+  | MakeGroup
+  | MakeUsers !(NonEmpty Word32)
+  | -- | List these build users in the group.
+    JoinGroup !(NonEmpty Word32)
+  | ShareStore !FilePath
+  | MakeDaemonDir !FilePath
+  | WriteUnit !FilePath !Text
+  | -- | Have systemd read the unit and start the daemon with the machine.
+    EnableUnit
+  | MarkInstalled !FilePath
   deriving (Eq, Show)
 
 -- | The steps of an uninstall that passed every check.  Only 'uninstallPlan'
@@ -408,7 +524,7 @@ planNotes = plannedNotes
 planInstalled :: Plan -> Bool
 planInstalled = plannedInstall
 
--- | A reason an uninstall changes nothing.
+-- | A reason an install or an uninstall changes nothing.
 data Refusal
   = NotAFolder !FilePath
   | UpstreamStore !FilePath
@@ -417,6 +533,27 @@ data Refusal
   | Unfit !Fault !FilePath
   | Mounted !FilePath
   | NoSystemd
+  | -- | Systemd does not run the machine, which may be one of WSL's.
+    SystemdOff !Bool
+  | NixOSMachine
+  | SelinuxEnforcing
+  | NoProgram !Text
+  | CannotWrite !FilePath
+  | OthersWrite !FilePath
+  | AnotherTool !FilePath
+  | ForeignUser !Text
+  | UserIdTaken !Word32 !Text
+  | ForeignGroup !Text
+  | ConfigGroup !Text
+  | ConfigUnread !Text
+  | -- | What the daemon runs, or a folder above it, can be changed by
+    -- accounts other than root.
+    ProgramOpen !(NonEmpty FilePath)
+  | NoHelper !FilePath
+  | ProgramInStore !FilePath
+  | ProgramName !FilePath
+  | -- | A file the daemon takes settings from, and what lets others change it.
+    ConfigOpen !FilePath !(NonEmpty FilePath)
   deriving (Eq, Show)
 
 -- | The plan of an uninstall, or every reason there is to refuse it.  Where
@@ -539,6 +676,17 @@ describeStep = \case
   RemoveEmptyDir folder -> "remove the empty folder " <> T.pack folder
   GiveNixDir nix owner -> "give " <> T.pack nix <> " to " <> who owner
   RemoveRecord record -> "remove " <> T.pack record
+  MakeNixDir nix -> "make " <> T.pack nix
+  MarkConverting record -> "record in " <> T.pack record <> " that the install is being made"
+  TakeNix nix _ -> "give " <> T.pack nix <> " and all in it to root, closed to every other account"
+  MakeGroup -> "make the group " <> buildGroupName
+  MakeUsers numbers -> "make the build " <> usersText numbers
+  JoinGroup numbers -> "add the build " <> usersText numbers <> " to the group " <> buildGroupName
+  ShareStore store -> "let the build users add to " <> T.pack store
+  MakeDaemonDir folder -> "make " <> T.pack folder
+  WriteUnit unit _ -> "write " <> T.pack unit
+  EnableUnit -> "have systemd start the daemon when the machine starts"
+  MarkInstalled record -> "record in " <> T.pack record <> " that the install is made"
   where
     who owner = "the user with id " <> T.pack (show (ownerUser owner))
 
@@ -549,9 +697,33 @@ refusalText = \case
   NixOfAnother nix -> T.pack nix <> " is neither root's nor the owner's"
   NoSuchOwner owner -> "no account has the id " <> T.pack (show owner)
   Unfit Foreign path -> T.pack path <> " is neither root's, the owner's nor a build user's"
-  Unfit LinkedOutside path -> T.pack path <> " has another name outside the store, so giving it away would give that file away"
+  Unfit LinkedOutside path -> T.pack path <> " also has a name elsewhere, so changing its owner or mode would change that file there too"
   Unfit DeviceNode path -> T.pack path <> " is a device, which its owner could open"
   Unfit OtherDevice path -> T.pack path <> " is on another device than the store, as a mount or a subvolume is"
   Unfit Strayed path -> T.pack path <> " belongs to another account than the folder it is in, so it may have been moved there; remove it, or give it to the folder's owner, first"
   Mounted path -> "there is a mount at " <> T.pack path <> ", which has to be unmounted first"
   NoSystemd -> "the service cannot be removed without systemd running, and /run/systemd/system is not there"
+  Unfit WorldWritable path -> T.pack path <> " can be changed by everyone, so what it holds cannot be trusted"
+  Unfit NotPlain path -> T.pack path <> " is no file or folder and not root's, so root could be led or answered by it"
+  SystemdOff wsl ->
+    "the daemon runs as a systemd service, and systemd does not run this machine"
+      <> (if wsl then "; in WSL2, set systemd=true under [boot] in /etc/wsl.conf and run: wsl --shutdown" else "")
+  NixOSMachine -> "this is NixOS, which has a daemon of its own"
+  SelinuxEnforcing -> "SELinux is enforcing, and the install writes no policy for the daemon"
+  NoProgram name -> "this system has no " <> name
+  CannotWrite path -> T.pack path <> " cannot be written on this system"
+  OthersWrite path -> "accounts other than its owner can change " <> T.pack path
+  AnotherTool nix -> T.pack nix <> " is root's and holds something, with no record, service or build user of nova-nix, so another tool may have made it; if it is root's own store, name root with --owner 0"
+  ForeignUser name -> "the user " <> name <> " exists and nova-nix did not make it"
+  UserIdTaken number name -> "the id " <> T.pack (show (buildUserId number)) <> " of the build user " <> buildUserName number <> " belongs to " <> name
+  ForeignGroup why -> "the group " <> buildGroupName <> " cannot be used: " <> why
+  ConfigGroup group -> "the system's configuration sets build-users-group to '" <> group <> "', and the build users are in " <> buildGroupName
+  ConfigUnread why -> "the system's configuration cannot be read: " <> why
+  ProgramOpen paths -> "the daemon would run programs that accounts other than root can change, through " <> pathList paths <> "; put nova-nix where only root can change it, with every file root's"
+  NoHelper helper -> "the sandbox helper " <> T.pack helper <> " does not exist, and every sandboxed build runs through it"
+  ProgramInStore program -> "the daemon would run " <> T.pack program <> ", a program in the store, which a garbage collection can remove; put nova-nix outside it"
+  ProgramName program -> "the service's unit cannot name " <> T.pack program <> ", which holds white space, a control character, a quote, a backslash, % or $; put nova-nix at another path"
+  ConfigOpen file paths -> "the daemon would take settings from " <> T.pack file <> ", which accounts other than root can change through " <> pathList paths
+
+pathList :: NonEmpty FilePath -> Text
+pathList = T.intercalate ", " . map T.pack . NE.toList

@@ -12,6 +12,9 @@ module Nix.Cli.Self.Posix.Install
     -- * A machine at places of its own
     Places (..),
     machineAt,
+
+    -- * What @daemon install@ asks too
+    privateGroup,
   )
 where
 
@@ -77,7 +80,7 @@ thisMachine scope asked version say =
     Right common -> do
       shell <- fmap takeFileName <$> lookupEnv "SHELL"
       shells <- filterM (fmap isJust . Dir.findExecutable) ["zsh", "fish"]
-      private <- privateGroup (placeUser common)
+      private <- privateGroup (placeUser common) =<< User.getEffectiveGroupID
       Right
         <$> machineAt
           say
@@ -92,12 +95,12 @@ thisMachine scope asked version say =
               placeRuns = saysRelease version
             }
 
--- | The user's primary group where it is theirs alone ('groupIsPrivate').  A
--- group that cannot be looked up is taken for a shared one.
-privateGroup :: UserID -> IO (Maybe GroupID)
-privateGroup user =
+-- | A user's primary group, the one given, where it is theirs alone
+-- ('groupIsPrivate').  A group that cannot be looked up is taken for a shared
+-- one.
+privateGroup :: UserID -> GroupID -> IO (Maybe GroupID)
+privateGroup user group =
   ( do
-      group <- User.getEffectiveGroupID
       entry <- User.getGroupEntryForID group
       name <- User.userName <$> User.getUserEntryForID user
       accounts <- User.getAllUserEntries
