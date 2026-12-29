@@ -12,6 +12,9 @@
 # nova-nix and the sandbox's helper, which nova-nix finds beside itself and
 # which a Windows service runs every build through.
 #
+# Where the OS is not Windows, etc/profile.d/ holds the scripts that a shell's
+# startup file reads to set PATH, from data/profile.d/.
+#
 # share/nova-nix/ holds the files nova-nix.cabal lists as data-files, from
 # data/: <nix/fetchurl.nix>, which the package set's sources are fetched
 # through, and the get-env.sh with its license that develop and print-dev-env
@@ -40,7 +43,11 @@ cabal install exe:nova-nix exe:nova-nix-sandbox --install-method=copy --installd
 mkdir -p "$bin" "$share/nix" "$share/develop"
 case "${RUNNER_OS:-}" in
   Windows) cp "$installed/nova-nix.exe" "$installed/nova-nix-sandbox.exe" "$bin/" ;;
-  *) cp "$installed/nova-nix" "$installed/nova-nix-sandbox" "$bin/" ;;
+  *)
+    cp "$installed/nova-nix" "$installed/nova-nix-sandbox" "$bin/"
+    mkdir -p "$dest/etc/profile.d"
+    cp data/profile.d/nova-nix.sh data/profile.d/nova-nix.fish "$dest/etc/profile.d/"
+    ;;
 esac
 cp data/nix/fetchurl.nix "$share/nix/"
 cp data/develop/get-env.sh data/develop/COPYING "$share/develop/"

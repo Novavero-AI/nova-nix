@@ -44,6 +44,8 @@ extra-doc-files:
 extra-source-files:
     cbits/*.h
     sandbox/*.h
+    data/profile.d/nova-nix.fish
+    data/profile.d/nova-nix.sh
 data-files:
     develop/COPYING
     develop/get-env.sh
@@ -549,6 +551,7 @@ library cli
     Nix.Cli.Self.Elevate
     Nix.Cli.Self.Install
     Nix.Cli.Self.Plan
+    Nix.Cli.Self.Posix.InstallPlan
     Nix.Cli.Self.Posix.Plan
     Nix.Cli.Self.Run
     Nix.Cli.Self.StartupFile
@@ -597,6 +600,7 @@ library cli
   else
     exposed-modules:
         Nix.Cli.Self.Posix
+        Nix.Cli.Self.Posix.Install
     build-depends:
         unix              >= 2.8.8 && < 2.9
 
@@ -748,6 +752,7 @@ test-suite nova-nix-test
     Test.Release
     Test.SearchPath
     Test.SelfInstall
+    Test.SelfInstallPosix
     Test.SelfUninstall
     Test.SelfUninstallPosix
     Test.SlotWait

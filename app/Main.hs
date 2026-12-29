@@ -161,11 +161,10 @@ import Nix.Cli.Release
     saysRelease,
   )
 import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
-import Nix.Cli.Self.Install (installMachine)
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), Escalation (..), Input (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, refusedWith, stoppedWith, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Install (installOn)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, waitsForEnter, windowsAsksText)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
-import Nix.Cli.Self.Uninstall (Uninstall (..), selfDeleteFinish, uninstallOn)
-import qualified Nix.Cli.Self.Windows.InstallPlan as InstallPlan
+import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallOn)
 import Nix.Cli.Self.Windows.Plan (otherAccountText)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -1007,45 +1006,23 @@ selfUpgradeCommand config named changes = do
     say = toStdout . mapM_ TIO.putStrLn
     sayLine = say . (: [])
 
--- | @self install@: install the release that this program is part of for one
--- user of a Windows machine, or with @--daemon@ for every user, or with
--- @--store-only@ set up the store of one user alone
--- ("Nix.Cli.Self.Windows.InstallPlan").
+-- | @self install@: install the release that this program is part of, or with
+-- @--store-only@ set up the store alone ("Nix.Cli.Self.Install").
 selfInstallCommand :: Scope -> Confirmation -> Changes -> IO ()
-selfInstallCommand scope confirmation changes = do
-  rights <- case scope of
-    WholeInstall audience -> rightsFor audience
-    StoreOnly -> pure RightsHeld
-  (machine, warnings) <- installMachine scope version (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
-  let audience = case scope of
-        StoreOnly -> OneUser
-        WholeInstall chosen -> chosen
-      planned = first (refusedWith (InstallPlan.refusalText audience)) . InstallPlan.installPlan
-      shown plan =
-        SelfPlan
-          { selfVerb = "install",
-            selfSteps = InstallPlan.planSteps plan,
-            selfDescribe = InstallPlan.describeStep audience,
-            selfChanges = const [],
-            selfNothing = InstallPlan.nothingLines plan,
-            selfNotes = InstallPlan.planNotes plan,
-            selfConsent = UnlessNo,
-            selfQuestion = InstallPlan.questionLines plan,
-            selfFinished = InstallPlan.finishedLines plan,
-            selfAfter = warnings >>= reportWarnings,
-            selfEscalation =
-              if rights == RightsHeld
-                then Nothing
-                else Just (Escalation rights (const False) InstallEveryUser)
-          }
-  selfCommand confirmation changes machine () (fmap shown . planned)
+selfInstallCommand scope confirmation changes =
+  installOn scope version (toStdout . TIO.putStrLn) reportWarnings >>= preparedCommand confirmation changes
 
 -- | @self uninstall@: remove an install, the one for one user or for every
 -- user ("Nix.Cli.Self.Uninstall").
 selfUninstallCommand :: Audience -> StoreFate -> Confirmation -> Changes -> IO ()
-selfUninstallCommand audience fate confirmation changes = do
-  Uninstall machine planned <- uninstallOn audience fate (toStdout . TIO.putStrLn) >>= either (failWith . ("error: " <>)) pure
-  selfCommand confirmation changes machine fate planned
+selfUninstallCommand audience fate confirmation changes =
+  uninstallOn audience fate (toStdout . TIO.putStrLn) >>= preparedCommand confirmation changes
+
+-- | Carry out what was prepared, or say why nothing was.
+preparedCommand :: Confirmation -> Changes -> Either T.Text (Prepared Again) -> IO ()
+preparedCommand confirmation changes = \case
+  Left why -> failWith ("error: " <> why)
+  Right (Prepared machine asked planned) -> selfCommand confirmation changes machine asked planned
 
 -- | Look, plan, ask, and then carry the plan out: held and looked at again
 -- where this process has the rights for it, and by another run that has them

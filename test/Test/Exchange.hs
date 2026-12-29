@@ -593,6 +593,15 @@ testExchangeIO = do
               `andThen` files
               `andThen` assertEqual "what is in the folder" ["LICENSE", "bin", "share", "uninstall.ps1", "upgrade.lock"] folders
               `andThen` assertEqual "whether the program can be run" True runs,
+      runTestM "a release with no startup scripts leaves those that are there" $
+        inRoot $ do
+          let script = ("etc" </> "profile.d" </> "nova-nix.sh", "scripts")
+          writeFiles root [script]
+          outcome <- installRelease toNew root
+          files <- filesIn root
+          pure $
+            assertEqual "the outcome" (Right ()) outcome
+              `andThen` assertEqual "the files" (sort (script : ("uninstall.ps1", "the installer's") : newRelease)) files,
       runTestM "an archive that cannot be had, read, placed or run leaves the install as it was" $
         inRoot $ do
           missing <- upgradeTo (Left "HTTP error 404")

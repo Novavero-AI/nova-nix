@@ -15,9 +15,9 @@ where
 import qualified Data.ByteString as BS
 import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
-import Nix.Cli.Self.Plan (Audience (..), Place (..), SelfPlan (..), StoreFate (..))
+import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), SelfPlan (..), StoreFate (..), systemRefusal)
 import Nix.Cli.Self.Posix.Plan
-import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), installerLines, startupFiles, strayLines, withoutInstallerLines)
+import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), installerLine, installerLines, startupFiles, strayLines, withoutInstallerLines)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket, try)
@@ -26,7 +26,7 @@ import Data.List (isInfixOf)
 import Data.Traversable (for)
 import qualified Data.Text as T
 import Nix.Cli.Exchange (lockName)
-import Nix.Cli.Self.Posix (Places (..), machineAt)
+import Nix.Cli.Self.Posix (CommonPlaces (..), Places (..), machineAt)
 import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
 import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
@@ -45,8 +45,8 @@ import Test.Harness (allFailures, assertEqual, quickly, runTest, runTestM)
 -- ---------------------------------------------------------------------------
 
 profile, fishFile :: StartupFile
-profile = StartupFile "/home/u/.profile" PosixShell
-fishFile = StartupFile "/home/u/.config/fish/conf.d/nova-nix.fish" Fish
+profile = StartupFile "/home/u/.profile" PosixShell Always
+fishFile = StartupFile "/home/u/.config/fish/conf.d/nova-nix.fish" Fish (WithShell "fish")
 
 -- | An install as the script leaves it.
 installed :: Found
@@ -186,7 +186,7 @@ testSelfUninstallPosix = do
         assertEqual
           "refused"
           [False, True, True, True]
-          (map (/= Nothing) [systemRefusal "linux" OneUser, systemRefusal "linux" EveryUser, systemRefusal "darwin" OneUser, systemRefusal "freebsd" OneUser]),
+          (map (/= Nothing) [systemRefusal system (ToUninstall audience) | (system, audience) <- [("linux", OneUser), ("linux", EveryUser), ("darwin", OneUser), ("freebsd", OneUser)]]),
       runTest "what an install's folder is" $
         assertEqual
           "places"
@@ -203,17 +203,17 @@ testSelfUninstallPosix = do
           "inside"
           [True, True, False, False, False]
           (map (insideStore "/nix/store") ["/nix/store/a", "/nix//store/a/bin", "/nix/store", "/nix/store-x/a", "/nix/store/a/../.."]),
-      runTest "the four lines, to the letter" $
-        assertEqual "lines" (shLines, fishLines) (installerLines PosixShell, installerLines Fish),
+      runTest "the script's lines, to the letter, and that of self install" $
+        assertEqual "lines" (installerLine PosixShell : shLines, installerLine Fish : fishLines) (installerLines PosixShell, installerLines Fish),
       runTestM "exactly the installer's lines go, and the rest is the same bytes" (quickly prop_onlyOursGoes),
       runTest "a line with the mark that the installer does not write is named" $
         assertEqual "strays" ["x # added by the nova-nix installer"] (strayLines Fish (BS.intercalate "\n" (fishLines <> ["x # added by the nova-nix installer", "y"]))),
       runTest "the startup files" $
         let paths zdotdir configHome = map startupPath (startupFiles "/h" zdotdir configHome)
-            inHome = ["/h/.profile", "/h/.bash_profile", "/h/.bash_login", "/h/.bashrc", "/h/.zshenv"]
+            inHome = ["/h/.profile", "/h/.bash_profile", "/h/.bash_login", "/h/.bashrc", "/h/.zshenv", "/h/.zprofile"]
          in allFailures
               [ assertEqual "unset" (inHome <> ["/h/.config/fish/conf.d/nova-nix.fish"]) (paths Nothing (Just "")),
-                assertEqual "set" (inHome <> ["/z/.zshenv", "/c/fish/conf.d/nova-nix.fish"]) (paths (Just "/z") (Just "/c")),
+                assertEqual "set" (inHome <> ["/z/.zshenv", "/z/.zprofile", "/c/fish/conf.d/nova-nix.fish"]) (paths (Just "/z") (Just "/c")),
                 assertEqual "the home again" (inHome <> ["/h/.config/fish/conf.d/nova-nix.fish"]) (paths (Just "/h") Nothing)
               ]
     ]
@@ -273,20 +273,26 @@ placesIn base runs = do
   let home = base </> "home"
   pure
     Places
-      { placeHome = home,
-        placeStartup = startupFiles home (Just (home </> "z")) Nothing,
-        placeStoreDir = base </> "nix" </> "store",
-        placeEveryUser = [base </> "unit", base </> "nix/var/nova-nix", base </> "nix/.nova-nix-daemon"],
+      { placeCommon =
+          CommonPlaces
+            { placeHome = home,
+              placeStartup = startupFiles home (Just (home </> "z")) Nothing,
+              placeStoreDir = base </> "nix" </> "store",
+              placeEveryUser = [base </> "unit", base </> "nix/var/nova-nix", base </> "nix/.nova-nix-daemon"],
+              placeProgram = home </> ".nova-nix/bin/nova-nix",
+              placeUser = user,
+              -- Not the test's user, so what takes root goes through sudo.
+              placeRootUser = user + 1,
+              placeRun = runs
+            },
         placeFetches = home </> ".cache/nova-nix",
         placeDownloads = home </> ".cache/nix",
         placeProfileHome = home,
-        placeState = home </> ".local/state/nix",
-        placeProgram = home </> ".nova-nix/bin/nova-nix",
-        placeUser = user,
-        -- Not the test's user, so what takes root goes through sudo.
-        placeRootUser = user + 1,
-        placeRun = runs
+        placeState = home </> ".local/state/nix"
       }
+
+inCommon :: (CommonPlaces -> CommonPlaces) -> Places -> Places
+inCommon change places = places {placeCommon = change (placeCommon places)}
 
 data Outcome = Outcome
   { outSaid :: ![Text],
@@ -403,7 +409,7 @@ testSelfUninstallPosixIO = do
       runTestM "root removes /nix itself" . onFolder $ \base -> do
         install base
         user <- User.getEffectiveUserID
-        outcome <- uninstallIn True (\places -> places {placeRootUser = user}) RemoveStore base
+        outcome <- uninstallIn True (inCommon (\common -> common {placeRootUser = user})) RemoveStore base
         pure (assertEqual "command" [("/bin/rmdir", [base </> "nix"])] (outRan outcome)),
       runTestM "where root is not to be had, /nix is left, with the command, and the run goes on" . onFolder $ \base -> do
         install base
@@ -418,14 +424,17 @@ testSelfUninstallPosixIO = do
         -- find one here to be another account's.
         Dir.createDirectoryIfMissing True (base </> "nix")
         user <- User.getEffectiveUserID
-        let another places = places {placeRootUser = user, placeUser = user + 1}
+        let another = inCommon (\common -> common {placeRootUser = user, placeUser = user + 1})
             offered = any (("sudo rmdir " <> T.pack (base </> "nix")) `T.isSuffixOf`) . outNotes
         empty <- uninstallIn True another RemoveStore base
         Dir.createDirectory (base </> "nix/lost+found")
         partition <- uninstallIn True another RemoveStore base
+        install base
+        holding <- uninstallIn True another RemoveStore base
         pure $
           assertEqual "ended" [(Right Finished, []), (Right Finished, [])] (map (\outcome -> (outResult outcome, outRan outcome)) [empty, partition])
-            `andThen` assertEqual "the command" [True, False] (map offered [empty, partition]),
+            `andThen` assertEqual "the command" [True, False] (map offered [empty, partition])
+            `andThen` assertEqual "holding something" True (either (any ((T.pack (base </> "nix") <> " belongs to another account") `T.isPrefixOf`)) (const False) (outResult holding)),
       runTestM "without --remove-store the store and the profile stay" . onFolder $ \base -> do
         install base
         kept <- snapshot (base </> "nix")
@@ -470,7 +479,7 @@ testSelfUninstallPosixIO = do
       runTestM "a store that is another account's is refused, and nothing changes" . onFolder $ \base -> do
         install base
         kept <- snapshot base
-        outcome <- uninstallIn True (\places -> places {placeUser = placeUser places + 1}) RemoveStore base
+        outcome <- uninstallIn True (inCommon (\common -> common {placeUser = placeUser common + 1})) RemoveStore base
         after <- snapshot base
         let refused path = T.pack (base </> path) <> " belongs to another account; leave out --remove-store to keep the store"
         pure $

@@ -18,12 +18,11 @@ module Nix.Cli.Self.Windows.Install
 where
 
 import Control.Exception (IOException, catch, displayException, throwIO, try)
-import Control.Monad (filterM, unless, when)
+import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import Data.Bits (toIntegralSized)
-import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_, toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -33,8 +32,8 @@ import Data.Traversable (for)
 import Data.Version (Version)
 import Data.Word (Word32)
 import GHC.Clock (getMonotonicTimeNSec)
-import Nix.Cli.Exchange (FoundService (..), Install (..), InstallState (..), Service (..), Steps (..), WhenFound (..), checkRelease, findService, installState, patiently, putWholeAgain, replaceRelease, saying, serviceSteps, uninstallerName)
-import Nix.Cli.Release (binFolder, releaseContents, releaseRequired, saidRelease)
+import Nix.Cli.Exchange (FoundService (..), Install (..), InstallState (..), ProgramFound (..), Service (..), Steps (..), WhenFound (..), checkRelease, copyRelease, findService, installState, patiently, programAt, putWholeAgain, releaseFiles, replaceRelease, saying, serviceSteps, uninstallerName)
+import Nix.Cli.Release (binFolder, saidRelease)
 import Nix.Cli.Self.Plan (Audience (..), EveryUser, Place (..), Scope (..))
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.Windows (anotherService, everyUserMarks, findInstall, heldByAnother, holdInstall, kindAt, listedFolder, oneUserInstall, placeAt, programIn, samePlace, storeDirectory, userPathVariables)
@@ -46,7 +45,6 @@ import Nix.Cli.Self.Windows.InstallPlan
     Keeper (..),
     Links (..),
     Listing (..),
-    ProgramFound (..),
     RootFound (..),
     Served (..),
     ServiceFound (..),
@@ -65,11 +63,10 @@ import Nix.Pc.Registry (dwordValue, expandingValue, valueText)
 import Nix.Pc.Win32 (Hive (..), makeKeyIn, peekValueIn, readValueIn, removeKeyTreeIn, tellSettingsChanged, writeValueIn)
 import Nix.Store.Access (DirAccess (..), OwnStoreCheck (..), checkOwnStore, createDirectoryWith, mountedVolumeAt, ownStoreRootProtected, protectOwnStoreRoot)
 import Nix.Store.Symlink (LinkKind (..), createSymlinkAs, unlinkIfExists)
-import Nix.Store.Tree (flushFile)
 import qualified System.Directory as Dir
 import System.FileLock (unlockFile)
 import System.FilePath (takeDirectory, (</>))
-import System.IO.Error (isAlreadyExistsError, isPermissionError)
+import System.IO.Error (isAlreadyExistsError)
 import qualified System.OsPath as OP
 
 -- | Where the store and the install are.
@@ -271,7 +268,7 @@ lookDaemon places daemon root = do
 lookInstall :: Places -> (FilePath, FilePath) -> IO InstallFolder
 lookInstall places (root, running) = do
   place <- placeAt root
-  program <- programAt root running
+  program <- programAt sameFolderPath insideFolder (programIn root) root running
   -- The release that the folder holds once the install is done.
   release <- case program of
     ReleaseProgram from _ -> pure (Just from)
@@ -301,36 +298,6 @@ installBeside root listed = do
   here <- samePlace listed root
   there <- placeAt listed
   pure (if not here && there == HoldsInstall then Just listed else Nothing)
-
--- | What the running program is to the install in a folder.
-programAt :: FilePath -> FilePath -> IO ProgramFound
-programAt root running
-  | sameFolderPath running (programIn root) = do
-      state <- installState root
-      lacking <- lackedBy root
-      pure (InstalledProgram (if null lacking then state else CutShort))
-  | otherwise = do
-      canonical <- Dir.canonicalizePath root
-      let release = takeDirectory (takeDirectory running)
-      if insideFolder canonical running || not (sameFolderPath running (programIn release))
-        then pure (LooseProgram running)
-        else ReleaseProgram release <$> lackedBy release
-
--- | What a release has to have that a folder lacks.
-lackedBy :: FilePath -> IO [FilePath]
-lackedBy folder = filterM (fmap not . Dir.doesPathExist . (folder </>)) releaseRequired
-
--- | The files of the release in a folder, by their path in it.  A link is
--- followed, since Windows shows what a cloud drive keeps as links.
-releaseFiles :: FilePath -> IO [FilePath]
-releaseFiles folder = concat <$> for releaseContents walk
-  where
-    walk path = do
-      isFolder <- Dir.doesDirectoryExist (folder </> path)
-      isFile <- Dir.doesFileExist (folder </> path)
-      if isFolder
-        then Dir.listDirectory (folder </> path) >>= fmap concat . traverse (walk . (path </>))
-        else pure [path | isFile]
 
 -- | The size of the release in a folder, in kilobytes, rounded up.
 releaseKilobytes :: FilePath -> IO (Maybe Word32)
@@ -387,7 +354,7 @@ perform say places = \case
       Dir.createDirectoryIfMissing True (root </> binFolder)
       replaceRelease
         Steps
-          { fillRelease = \_ to -> copyRelease say from to,
+          { fillRelease = \_ to -> copyRelease say heldByAnother from to,
             checkProgram = check,
             sayWaiting = say,
             servedBy = service,
@@ -456,25 +423,6 @@ perform say places = \case
 -- | A service that is not registered, as a release is told to set one up.
 unregistered :: Places -> FoundService
 unregistered places = FoundService NotRunning (placeStoreDir places) defaultPoolSizes
-
--- | Copy the release in a folder to one that is not there, and answer the path
--- in it of everything written.  Each file is flushed, so that a power cut
--- after the renames of the exchange leaves no file without its bytes.  Windows
--- flushes no file that is read only, which a copy is where its source was.
-copyRelease :: (Text -> IO ()) -> FilePath -> FilePath -> ExceptT Text IO [FilePath]
-copyRelease say from to = do
-  files <- liftIO (releaseFiles from)
-  liftIO . for_ files $ \path -> do
-    let copy = to </> path
-    Dir.createDirectoryIfMissing True (takeDirectory copy)
-    patiently say heldByAnother (from </> path) (Dir.copyFile (from </> path) copy)
-    Dir.getPermissions copy >>= Dir.setPermissions copy . Dir.setOwnerWritable True
-    patiently say isPermissionError copy (flushFile copy)
-  lacking <- liftIO (lackedBy to)
-  unless (null lacking) $
-    throwError ("the release in " <> T.pack from <> " no longer has " <> T.intercalate ", " (map T.pack lacking))
-  -- The folders that hold a file are written with it.
-  pure (nubOrd (concatMap (takeWhile (/= ".") . iterate takeDirectory) files))
 
 -- | Give the store's root its list, where it is this user's and does not
 -- have it: judge, write, read back and judge again.

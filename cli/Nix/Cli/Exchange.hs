@@ -101,6 +101,13 @@ module Nix.Cli.Exchange
     unpackRelease,
     putWholeAgain,
     checkRelease,
+
+    -- * A release unpacked in a folder
+    releaseFiles,
+    lackedBy,
+    copyRelease,
+    ProgramFound (..),
+    programAt,
   )
 where
 
@@ -112,7 +119,8 @@ import Control.Monad.Trans (lift)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Foldable (traverse_)
+import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (for_, traverse_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, partition)
 import qualified Data.Map.Strict as Map
@@ -120,11 +128,12 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Traversable (for)
 import Data.Version (Version, makeVersion, showVersion)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOException (ioe_description))
 import Nix.Builder.Devices (devicesRunSeconds)
-import Nix.Cli.Release (Offer (..), binFolder, downloadRelease, programEntry, readProgram, releaseFile, releaseName, saysRelease)
+import Nix.Cli.Release (Offer (..), binFolder, downloadRelease, programEntry, readProgram, releaseContents, releaseFile, releaseName, releaseRequired, saysRelease)
 import Nix.Concurrent (overlapped)
 import Nix.Daemon.BuildAccounts (PoolSizes (..), madePoolSizes, unSlotCount)
 import Nix.Daemon.Client (ClientFailure (..), daemonInfo, offeredVersion, runClient)
@@ -142,7 +151,7 @@ import Nix.Store.EntryName (entryNamePath)
 import Nix.Store.Path (defaultStoreDir)
 import Nix.Store.Tree (flushFile, removeTree)
 import Numeric (showHex)
-import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesPathExist, getHomeDirectory, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath)
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getHomeDirectory, getPermissions, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath, setOwnerWritable, setPermissions)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (Exclusive), tryLockFile, unlockFile, withTryFileLock)
@@ -919,7 +928,9 @@ exchange steps before root incoming newEntries = do
     let outgoing = previous </> show (1 + foldl' max 0 (mapMaybe readMaybe inUse) :: Int)
     createDirectoryIfMissing True (outgoing </> binFolder)
     entries <- releaseEntries <$> listDirectory (root </> binFolder) <*> listDirectory root
-    pure (outgoing, entries)
+    -- The startup files read the scripts in etc, so a release that has none
+    -- leaves them there.
+    pure (outgoing, filter (\entry -> entry /= scriptsFolder || scriptsFolder `elem` newEntries) entries)
   let rename (Move from to) = patiently (sayWaiting steps) isPermissionError from (renamePath from to)
       -- The way back from a service that does not work needs the old program,
       -- which only the order for Windows keeps.
@@ -939,6 +950,7 @@ exchange steps before root incoming newEntries = do
   ExceptT (pure outcome)
   where
     previous = root </> previousName
+    scriptsFolder = "etc"
 
 -- | Remove what is at a path, waiting for what has it open, and leave what
 -- does not go.
@@ -990,6 +1002,70 @@ checkRelease version found program = runExceptT (ExceptT (saysRelease version pr
   where
     setsUp service = first refused <$> runInstalled program (setUpArguments service <> ["--dry-run"])
     refused why = releaseName version <> " cannot set up the service " <> serviceName <> ": " <> why
+
+-- | What a release has to have that a folder lacks.
+lackedBy :: FilePath -> IO [FilePath]
+lackedBy folder = filterM (fmap not . doesPathExist . (folder </>)) releaseRequired
+
+-- | The files of the release in a folder, by their path in it.  A link is
+-- followed, since Windows shows what a cloud drive keeps as links.
+releaseFiles :: FilePath -> IO [FilePath]
+releaseFiles folder = concat <$> for releaseContents walk
+  where
+    walk path = do
+      isFolder <- doesDirectoryExist (folder </> path)
+      isFile <- doesFileExist (folder </> path)
+      if isFolder
+        then listDirectory (folder </> path) >>= fmap concat . traverse (walk . (path </>))
+        else pure [path | isFile]
+
+-- | Copy the release in a folder to one that is not there, and answer the path
+-- in it of everything written, given what says that it waits and which failure
+-- is waited out.  Each file is flushed, so that a power cut after the renames
+-- of the exchange leaves no file without its bytes.  Windows flushes no file
+-- that is read only, which a copy is where its source was.
+copyRelease :: (Text -> IO ()) -> (IOException -> Bool) -> FilePath -> FilePath -> ExceptT Text IO [FilePath]
+copyRelease say heldOpen from to = do
+  files <- lift (releaseFiles from)
+  lift . for_ files $ \path -> do
+    let copy = to </> path
+    createDirectoryIfMissing True (takeDirectory copy)
+    patiently say heldOpen (from </> path) (copyFile (from </> path) copy)
+    getPermissions copy >>= setPermissions copy . setOwnerWritable True
+    patiently say isPermissionError copy (flushFile copy)
+  lacking <- lift (lackedBy to)
+  unless (null lacking) $
+    throwError ("the release in " <> T.pack from <> " no longer has " <> T.intercalate ", " (map T.pack lacking))
+  -- The folders that hold a file are written with it.
+  pure (nubOrd (concatMap (takeWhile (/= ".") . iterate takeDirectory) files))
+
+-- | What the program that runs is to the install.
+data ProgramFound
+  = -- | It is the installed program.  The install is 'CutShort' where files of
+    -- the release may be missing in it.
+    InstalledProgram !InstallState
+  | -- | It is the program of the release unpacked in this folder, which lacks
+    -- these.
+    ReleaseProgram !FilePath ![FilePath]
+  | -- | It is at this path, and is neither.
+    LooseProgram !FilePath
+  deriving (Eq, Show)
+
+-- | What the running program is to the install in a folder, given how two
+-- paths are compared, whether one is inside a folder, and the path of the
+-- installed program.
+programAt :: (FilePath -> FilePath -> Bool) -> (FilePath -> FilePath -> Bool) -> FilePath -> FilePath -> FilePath -> IO ProgramFound
+programAt same inside installed root running
+  | same running installed = do
+      state <- installState root
+      lacking <- lackedBy root
+      pure (InstalledProgram (if null lacking then state else CutShort))
+  | otherwise = do
+      canonical <- canonicalizePath root
+      let release = takeDirectory (takeDirectory running)
+      if inside canonical running || not (same running (release </> programEntry))
+        then pure (LooseProgram running)
+        else ReleaseProgram release <$> lackedBy release
 
 -- | Run a program to its end on this process's console ('runOnConsole') and
 -- answer how it ended.

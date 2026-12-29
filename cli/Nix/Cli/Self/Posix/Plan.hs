@@ -4,10 +4,7 @@
 -- steps, the reasons to refuse, and the words for both.  Nothing here touches
 -- a machine ("Nix.Cli.Self.Posix" does), so every case is a value.
 module Nix.Cli.Self.Posix.Plan
-  ( -- * Whether this system is served
-    systemRefusal,
-
-    -- * Where an install goes
+  ( -- * Where an install goes
     everyUserMarks,
     placeOf,
 
@@ -39,20 +36,9 @@ import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Cli.Exchange (binFolder, lockName, nextName, posixDaemonFolder)
-import Nix.Cli.Self.Plan (Audience (..), Consent (..), Place (..), SelfPlan (..), StoreFate (..), posixScriptUninstall, refusedWith)
+import Nix.Cli.Self.Plan (Consent (..), Place (..), SelfPlan (..), StoreFate (..), homeOfAnotherText, posixEveryUserText, posixScriptUninstall, refusedWith)
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..))
 import System.FilePath.Posix (splitDirectories, takeDirectory)
-
--- | Why no uninstall of an audience runs on a system, by the name
--- @System.Info.os@ gives it.
-systemRefusal :: String -> Audience -> Maybe Text
-systemRefusal system audience = case audience of
-  EveryUser -> Just (instead " --daemon" "the install for every user")
-  OneUser
-    | system == "linux" -> Nothing
-    | otherwise -> Just (instead "" "an install on this system")
-  where
-    instead flag what = "nova-nix self uninstall does not remove " <> what <> " yet; run " <> posixScriptUninstall <> flag
 
 -- ---------------------------------------------------------------------------
 -- Where an install goes
@@ -203,7 +189,7 @@ describeStep = \case
   RemoveStoreTree store -> "remove the store in " <> T.pack store
   RemoveNixRoot root -> "remove " <> T.pack root <> ", which takes root"
   RemoveUserState -> "remove the profiles, fetches and downloads nova-nix keeps for you"
-  RemoveStartupLines (StartupFile path dialect) ->
+  RemoveStartupLines (StartupFile path dialect _) ->
     "take the installer's lines out of " <> T.pack path <> case dialect of
       PosixShell -> ""
       Fish -> ", and remove it where nothing is left"
@@ -212,9 +198,9 @@ describeStep = \case
 
 refusalText :: Refusal -> Text
 refusalText = \case
-  HomeOfAnother home -> "the home folder " <> T.pack home <> " is another account's, as under sudo; run this as the account whose install it is"
+  HomeOfAnother home -> homeOfAnotherText "the account whose install it is" home
   NotAnInstall root -> T.pack root <> " does not hold a nova-nix install; leaving it in place"
-  InstalledForEveryUser -> "nova-nix is installed for every user of this machine, and the store is that install's; " <> posixScriptUninstall <> " --daemon removes it"
+  InstalledForEveryUser -> posixEveryUserText
   StoreRefused why -> why <> "; leave out --remove-store to keep the store"
   RunsFromStore -> "this nova-nix runs from the store that is to be removed; run the installed one"
 

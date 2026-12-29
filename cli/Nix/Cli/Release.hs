@@ -61,6 +61,7 @@ import System.Directory (exeExtension)
 import System.Exit (ExitCode (..))
 import System.FilePath ((<.>), (</>))
 import System.IO (hClose)
+import qualified System.Info
 import System.Process (CreateProcess (std_err, std_in, std_out), StdStream (CreatePipe), proc, waitForProcess)
 import Text.Read (readMaybe)
 
@@ -134,9 +135,11 @@ binFolder, programEntry :: FilePath
 binFolder = "bin"
 programEntry = binFolder </> "nova-nix" <.> exeExtension
 
--- | What a release for Windows has in its folder, each by its path there: the
--- program, the helper that a service runs builds through, the data files and
--- the documents.  Nothing else in a folder is part of a release.
+-- | What a release for this system has in its folder, each by its path there:
+-- the program, the helper that a service runs builds through, the data files
+-- and the documents, on Linux and macOS the scripts that set @PATH@, and on
+-- Linux the programs of the sandbox.  Nothing else in a folder is part of a
+-- release.
 releaseContents :: [FilePath]
 releaseContents =
   [ programEntry,
@@ -147,6 +150,8 @@ releaseContents =
     "README.md",
     "THIRD-PARTY-NOTICES.txt"
   ]
+    <> ["etc" </> "profile.d" </> script | System.Info.os /= "mingw32", script <- ["nova-nix.sh", "nova-nix.fish"]]
+    <> ["libexec" </> "nova-nix" | System.Info.os == "linux"]
 
 -- | What a release has to have to be whole: every entry of 'releaseContents',
 -- and the file that marks its data folder.
