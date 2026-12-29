@@ -47,7 +47,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (bimap)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
-import Data.Foldable (for_, toList, traverse_)
+import Data.Foldable (find, for_, toList, traverse_)
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
 import qualified Data.List.NonEmpty as NE
@@ -65,20 +65,19 @@ import Foreign.Storable (peek)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (UnsatisfiedConstraints))
 import Nix.Cli.Exchange (InstallState (..), binFolder, everyUserFolder, installState, lockName, nextName, oneUserFolder, patiently, programEntry, servedStore, uninstallerName)
-import Nix.Cli.Self.Plan (EveryUser (..), everyUserOf)
+import Nix.Cli.Self.Plan (Audience (..), EveryUser (..), Place (..), StoreFate (..), everyUserOf)
 import Nix.Cli.Self.Run (Machine (..), Rights (..))
+import Nix.Cli.Self.UserState (UserState (..), leftInPlace, namesIn)
+import qualified Nix.Cli.Self.UserState as UserState
 import Nix.Cli.Self.Windows.Plan
-  ( Audience (..),
-    Folder (..),
+  ( Folder (..),
     Found (..),
     Kept (..),
     PathFound (..),
-    Place (..),
     ProgramAt (..),
     Refusal (..),
     SettingsFound (..),
     Step (..),
-    StoreFate (..),
     StoreFound (..),
     UserFolders (..),
     binPathEntry,
@@ -101,7 +100,6 @@ import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Daemon.Pipe (systemAccounts)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall (Removal (..), describeUninstall, planUninstall, registeredCommand, sameDirectory, serviceInstalled, uninstallService)
-import Nix.Fetch.Cache (downloadCacheName)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, readCacheHome)
 import Nix.Logger (Logger, plainLogger)
 import Nix.Pc (Session (..), giveBackLeavingHandChanges)
@@ -690,7 +688,7 @@ forgetSettings say places = placePc places >>= either (pure . Left) onPlaces
         -- and then nothing else removes this one.
         Right (Right Nothing) -> Right Nothing <$ removeIfNothing (takeDirectory record)
     removeIfNothing folder =
-      namesIn folder >>= \case
+      namesIn kindAt folder >>= \case
         Right (Just []) -> removeEmptyWaiting say folder
         _ -> pure ()
 
@@ -721,94 +719,31 @@ removeStore say storeDir = do
   where
     root = takeDirectory storeDir
 
--- | The most links a profile is followed through.
-linkHops :: Int
-linkHops = 40
-
 removeUserState :: (Text -> IO ()) -> FilePath -> Maybe FilePath -> UserFolders -> IO ()
 removeUserState say storeDir record folders = do
   for_ (offDriveFolders folders) $ \folder -> leftInPlace say folder "it is not on a drive."
-  for_ (onDrive (fetchCacheFolder folders)) $ \cache ->
-    try (kindAt cache) >>= \case
-      Left failure -> unopened cache failure
-      Right (Just TreeLink)
+  UserState.removeUserState
+    say
+    UserState
+      { stateFetches = onDrive (fetchCacheFolder folders),
+        stateDownloads = onDrive (NE.head (downloadCacheFolders folders)),
+        stateHome = onDrive (homeFolder folders),
+        stateProfiles = onDrive (NE.head (stateFolders folders)),
+        stateEmptied = emptiedFolders folders,
+        stateStore = storeDir,
+        stateKind = kindAt,
+        stateRemove = removeWaiting say,
+        stateRemoveEmpty = removeEmptyWaiting say,
+        stateRemoveLink = removeLink say,
+        stateLeads = linkHop,
+        stateInStore = insideFolder storeDir,
         -- The record that stays is reached through this link.
-        | any (insideFolder cache) record -> leftInPlace say cache "the record of nova-nix pc is still there through it."
-        | otherwise -> removeWaiting say cache
-      Right _ -> removeOpened (cache </> "fetch")
-  for_ (onDrive (NE.head (downloadCacheFolders folders))) $ \cache -> removeOpened (cache </> downloadCacheName)
-  candidates <- profileLinks
-  -- Every chain is read before any link goes, since one profile may lead
-  -- through another.
-  judged <- for candidates $ \profile ->
-    try (kindAt profile) >>= \case
-      Left failure -> Nothing <$ unopened profile failure
-      Right Nothing -> pure Nothing
-      Right (Just TreeLink) -> Just . (profile,) <$> leadsIntoStore linkHops profile
-      Right (Just _) -> pure (Just (profile, False))
-  for_ (catMaybes judged) $ \(profile, ours) ->
-    if ours
-      then do
-        removeLink say profile
-        -- The lock nova-nix leaves beside a profile goes with its link.
-        lock <- kindAt (profile <> ".lock")
-        when (lock == Just TreeFile) $ removeWaiting say (profile <> ".lock")
-      else leftInPlace say profile ("it is not a link into " <> T.pack storeDir <> ".")
-  -- Each folder that holds nothing now, the innermost first.
-  for_ (emptiedFolders folders) $ \folder ->
-    namesIn folder >>= \case
-      Left failure -> unopened folder failure
-      Right Nothing -> pure ()
-      Right (Just []) -> removeEmptyWaiting say folder
-      Right (Just _) -> leftInPlace say folder "it holds more than --remove-store removes."
+        stateKeepsLink = \cache -> "the record of nova-nix pc is still there through it." <$ find (insideFolder cache) record
+      }
   where
     onDrive = \case
       OnDrive path -> Just path
       OffDrive _ -> Nothing
-    unopened path (failure :: IOException) = leftInPlace say path ("it cannot be opened: " <> T.pack (displayException failure))
-    -- Remove what is at a path, unless it is a folder that cannot be opened.
-    removeOpened path =
-      namesIn path >>= \case
-        Left failure -> unopened path failure
-        Right _ -> removeWaiting say path
-    profileLinks = do
-      entries <- case NE.head (stateFolders folders) of
-        OnDrive state -> do
-          let profiles = state </> "profiles"
-          -- One that cannot be opened is named with the emptied folders.
-          either (const []) (maybe [] (map (profiles </>))) <$> namesIn profiles
-        OffDrive _ -> pure []
-      pure $
-        [home </> ".nix-profile" | OnDrive home <- [homeFolder folders]]
-          <> [state </> "profile" | OnDrive state <- [NE.head (stateFolders folders)]]
-          <> filter (not . (".lock" `T.isSuffixOf`) . T.pack) entries
-    -- Whether a link leads into the store, by the text of its targets.
-    leadsIntoStore hops link
-      | hops <= 0 = pure False
-      | otherwise = do
-          target <- try (Dir.getSymbolicLinkTarget link)
-          case target of
-            Left (_ :: IOException) -> pure False
-            Right named -> case linkHop link named of
-              Nothing -> pure False
-              Just next
-                | insideFolder storeDir next -> pure True
-                | otherwise ->
-                    try (kindAt next) >>= \case
-                      Right (Just TreeLink) -> leadsIntoStore (hops - 1) next
-                      (_ :: Either IOException (Maybe TreeKind)) -> pure False
-
-leftInPlace :: (Text -> IO ()) -> FilePath -> Text -> IO ()
-leftInPlace say path why = say ("Left " <> T.pack path <> " in place: " <> why)
-
--- | The names in a folder, 'Nothing' where there is no folder, or why it
--- cannot be opened.
-namesIn :: FilePath -> IO (Either IOException (Maybe [FilePath]))
-namesIn folder =
-  try $
-    kindAt folder >>= \case
-      Just TreeDirectory -> Just <$> Dir.listDirectory folder
-      _ -> pure Nothing
 
 -- | Remove a link as the one entry it is: should a folder with something in it
 -- have taken its place, this fails and the folder stays.

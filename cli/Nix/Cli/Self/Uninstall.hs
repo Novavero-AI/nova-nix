@@ -1,25 +1,44 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE ExistentialQuantification #-}
 
 -- | What @nova-nix self uninstall@ runs on: a Windows machine
--- (@Nix.Cli.Self.Windows@), and on any other system the reason there is none.
+-- (@Nix.Cli.Self.Windows@) or a POSIX one (@Nix.Cli.Self.Posix@), of which
+-- only Linux is served.
 module Nix.Cli.Self.Uninstall
-  ( uninstallMachine,
+  ( Uninstall (..),
+    uninstallOn,
     selfDeleteFinish,
   )
 where
 
 import Data.Text (Text)
-import Nix.Cli.Self.Run (Machine, Rights)
-import Nix.Cli.Self.Windows.Plan (Audience, Found, Step, StoreFate)
+import Nix.Cli.Self.Elevate (Again)
+import Nix.Cli.Self.Plan (Audience, SelfPlan, StoreFate)
+import Nix.Cli.Self.Run (Machine)
 import System.Exit (ExitCode)
 #if defined(mingw32_HOST_OS)
+import Data.Bifunctor (first)
+import Nix.Cli.Self.Elevate (rightsFor)
 import qualified Nix.Cli.Self.Windows as Windows
+import qualified Nix.Cli.Self.Windows.Plan as Plan
+#else
+import Data.Bifunctor (bimap)
+import qualified Nix.Cli.Self.Posix as Posix
+import qualified Nix.Cli.Self.Posix.Plan as Plan
+import System.Info (os)
 #endif
 
--- | This machine, for the install of the audience given, and given the rights
--- of this process and where to say what a step passes over or leaves, or why
+-- | A machine that an uninstall looks at and changes, and the plan of what is
+-- found on it, or why it is refused.
+data Uninstall
+  = forall found step.
+    (Eq step) =>
+    Uninstall !(Machine StoreFate found step) !(found -> Either Text (SelfPlan step Again))
+
+-- | This machine, for the install of the audience and with the store's fate
+-- given, and given where to say what a step passes over or leaves, or why
 -- there is no uninstall on it.
-uninstallMachine :: Audience -> Rights -> (Text -> IO ()) -> IO (Either Text (Machine StoreFate Found Step))
+uninstallOn :: Audience -> StoreFate -> (Text -> IO ()) -> IO (Either Text Uninstall)
 
 -- | The work of the copy of the program that deletes the program an
 -- uninstall ran, for a command line that asks for it, and 'Nothing' for any
@@ -28,14 +47,20 @@ selfDeleteFinish :: [String] -> Maybe (IO ExitCode)
 
 #if defined(mingw32_HOST_OS)
 
-uninstallMachine = Windows.thisMachine
+uninstallOn audience fate say = do
+  rights <- rightsFor audience
+  let planned = first Plan.refusedLines . Plan.uninstallPlan audience fate
+  fmap (\machine -> Uninstall machine (fmap (Plan.selfPlan audience fate rights) . planned)) <$> Windows.thisMachine audience rights say
 
 selfDeleteFinish = Windows.finishSelfDelete
 
 #else
 
-uninstallMachine _ _ _ =
-  pure (Left "nova-nix self uninstall removes an install on Windows; here, run the installer of https://github.com/Novavero-AI/install-nova-nix with --uninstall")
+uninstallOn audience fate say = case Plan.systemRefusal os audience of
+  Just why -> pure (Left why)
+  Nothing -> do
+    let planned = bimap Plan.refusedLines Plan.selfPlan . Plan.uninstallPlan fate
+    fmap (`Uninstall` planned) <$> Posix.thisMachine say
 
 selfDeleteFinish _ = Nothing
 

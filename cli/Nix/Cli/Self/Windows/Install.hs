@@ -35,7 +35,7 @@ import Data.Word (Word32)
 import GHC.Clock (getMonotonicTimeNSec)
 import Nix.Cli.Exchange (FoundService (..), Install (..), InstallState (..), Service (..), Steps (..), WhenFound (..), checkRelease, findService, installState, patiently, putWholeAgain, replaceRelease, saying, serviceSteps, uninstallerName)
 import Nix.Cli.Release (binFolder, releaseContents, releaseRequired, saidRelease)
-import Nix.Cli.Self.Plan (EveryUser)
+import Nix.Cli.Self.Plan (Audience (..), EveryUser, Place (..), Scope (..))
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.Windows (anotherService, everyUserMarks, findInstall, heldByAnother, holdInstall, kindAt, listedFolder, oneUserInstall, placeAt, programIn, samePlace, storeDirectory, userPathVariables)
 import qualified Nix.Cli.Self.Windows as Windows
@@ -48,7 +48,6 @@ import Nix.Cli.Self.Windows.InstallPlan
     Listing (..),
     ProgramFound (..),
     RootFound (..),
-    Scope (..),
     Served (..),
     ServiceFound (..),
     Step (..),
@@ -58,7 +57,7 @@ import Nix.Cli.Self.Windows.InstallPlan
     isOn,
     ownStoreText,
   )
-import Nix.Cli.Self.Windows.Plan (Audience (..), Place (..), binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
+import Nix.Cli.Self.Windows.Plan (binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.ServiceInstall (registeredCommand)
 import Nix.Pc.PathList (Variables)

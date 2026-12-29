@@ -17,10 +17,7 @@
 -- no program, until the @self install@ of a release unpacked elsewhere puts a
 -- whole one there.
 module Nix.Cli.Self.Windows.InstallPlan
-  ( -- * What is asked
-    Scope (..),
-
-    -- * What was found
+  ( -- * What was found
     Found (..),
     Keeper (..),
     DaemonFound (..),
@@ -69,24 +66,12 @@ import Data.Version (Version, showVersion)
 import Data.Word (Word32)
 import Nix.Cli.Exchange (InstallState (..), toStartIt)
 import Nix.Cli.Release (releaseName)
-import Nix.Cli.Self.Plan (EveryUser (..))
-import Nix.Cli.Self.Windows.Plan (Audience (..), Place (..), binPathEntry, profilePathEntry)
+import Nix.Cli.Self.Plan (Audience (..), EveryUser (..), Place (..))
+import Nix.Cli.Self.Windows.Plan (binPathEntry, profilePathEntry)
 import Nix.Daemon.Service (serviceName)
 import Nix.Pc.Registry (RegistryValue, dwordValue, textValue)
 import Nix.Store.Access (OwnStorePart (..), OwnStoreRefusal (..))
 import qualified System.FilePath.Windows as Windows
-
--- ---------------------------------------------------------------------------
--- What is asked
--- ---------------------------------------------------------------------------
-
--- | How much is installed.
-data Scope
-  = -- | The store's root alone, of one user.
-    StoreOnly
-  | -- | The release the program is part of, with its store, for this audience.
-    WholeInstall !Audience
-  deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
 -- What was found

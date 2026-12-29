@@ -465,6 +465,7 @@ import Test.Release (testRelease)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.SelfInstall (testSelfInstall, testSelfInstallIO)
 import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
+import Test.SelfUninstallPosix (testSelfUninstallPosix, testSelfUninstallPosixIO)
 import Test.SlotWait (testSlotWait)
 import Test.Store
   ( deepStagingChild,
@@ -997,8 +998,10 @@ runSuite = do
           testExchangeIO,
           testSelfInstall,
           testSelfUninstall,
+          testSelfUninstallPosix,
           testSelfInstallIO,
           testSelfUninstallIO,
+          testSelfUninstallPosixIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

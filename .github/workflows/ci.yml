@@ -5680,6 +5680,14 @@ jobs:
             [ "$mode" = 755 ] || { echo "::error::the release's shell has mode $mode"; exit 1; }
           fi
 
+      # An install by the installer's script, removed by the program it
+      # installed, on the runner's own /nix.
+      - name: nova-nix self uninstall removes an install of the installer's (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: .github/posix-exe/check-self.sh staged
+
       # The commands themselves, on the profile and the registry of the
       # runner's account, which are thrown away with the runner.  The store is
       # in the drive's root, since other accounts may change the runner's own

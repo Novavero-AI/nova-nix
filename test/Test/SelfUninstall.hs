@@ -25,22 +25,18 @@ import qualified Data.Text as T
 import Data.Version (makeVersion)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Self.Elevate (Again (..), RelayRefusal (..), againArguments, readRelay, relayLine, relayRefusal)
-import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), Console (..), EveryUser (..), Input (..), agreed, everyUserOf, givenBackText, noRightsText, stoppedWith, waitsForEnter)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), Console (..), EveryUser (..), Input (..), Place (..), Scope (..), StoreFate (..), agreed, everyUserOf, givenBackText, noRightsText, stoppedWith, waitsForEnter)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Prompted (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
-import Nix.Cli.Self.Windows.InstallPlan (Scope (..))
 import Nix.Cli.Self.Windows.Plan
-  ( Audience (..),
-    Folder (..),
+  ( Folder (..),
     Found (..),
     Kept (..),
     PathFound (..),
-    Place (..),
     Plan,
     ProgramAt (..),
     Refusal (..),
     SettingsFound (..),
     Step (..),
-    StoreFate (..),
     StoreFound (..),
     UserFolders (..),
     binPathEntry,

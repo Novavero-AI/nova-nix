@@ -1,10 +1,22 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | What the plans of the @nova-nix self@ commands share: the question before
--- a plan is carried out, the look for an install for every user, and the
--- words of a refusal and of a run that stopped.
+-- | What the plans of the @nova-nix self@ commands share: what is asked of
+-- them, the question before a plan is carried out, the look for an install
+-- for every user, and the words of a refusal and of a run that stopped.
 module Nix.Cli.Self.Plan
-  ( -- * The question
+  ( -- * What is asked
+    Audience (..),
+    StoreFate (..),
+    Scope (..),
+
+    -- * What a command says of its plan
+    SelfPlan (..),
+    Escalation (..),
+
+    -- * Where an install goes
+    Place (..),
+
+    -- * The question
     Confirmation (..),
     Consent (..),
     questionPrompt,
@@ -14,6 +26,7 @@ module Nix.Cli.Self.Plan
     EveryUser (..),
     everyUserOf,
     scriptUninstall,
+    posixScriptUninstall,
 
     -- * The window of a run that failed
     Input (..),
@@ -34,8 +47,73 @@ where
 import Data.List.NonEmpty (NonEmpty, toList)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Cli.Self.Run (Ended (..))
+import Nix.Cli.Self.Run (Ended (..), Rights)
 import System.Exit (ExitCode (..))
+
+-- | Whose install is removed.
+data Audience
+  = -- | The one of the user who runs the command.
+    OneUser
+  | -- | The one for every user of the machine, which has a service.
+    EveryUser
+  deriving (Eq, Show)
+
+-- | What becomes of the store and of what nova-nix keeps for the user.
+data StoreFate = KeepStore | RemoveStore
+  deriving (Eq, Show)
+
+-- | How much is installed.
+data Scope
+  = -- | The store's root alone, of one user.
+    StoreOnly
+  | -- | The release the program is part of, with its store, for this audience.
+    WholeInstall !Audience
+  deriving (Eq, Show)
+
+-- | What is where an install goes.
+data Place
+  = NoFolder
+  | -- | A folder with nothing in it.
+    EmptyFolder
+  | -- | A folder that holds the program, or the script that installed it, or
+    -- what a first install that was cut short leaves.
+    HoldsInstall
+  | -- | Anything else: a file, a link, or a folder of something else.
+    HoldsSomethingElse
+  deriving (Eq, Show)
+
+-- | What a @self@ command that shows its plan and asks says of a plan, and
+-- the steps it has.
+data SelfPlan step again = SelfPlan
+  { -- | The command after @self@.
+    selfVerb :: !Text,
+    selfSteps :: ![step],
+    selfDescribe :: !(step -> Text),
+    -- | What a dry run says below a step's line.
+    selfChanges :: !(step -> [Text]),
+    -- | What is said where there is no step.
+    selfNothing :: ![Text],
+    -- | What a dry run says after the steps.
+    selfNotes :: ![Text],
+    selfConsent :: !Consent,
+    selfQuestion :: ![Text],
+    selfFinished :: ![Text],
+    -- | What is done after the last line of a run that changed nothing or did
+    -- every step.
+    selfAfter :: !(IO ()),
+    -- | How the rights the steps take are got, where the process lacks them.
+    selfEscalation :: !(Maybe (Escalation step again))
+  }
+
+-- | How a run that lacks the rights for its steps goes on.
+data Escalation step again = Escalation
+  { escalationRights :: !Rights,
+    -- | Whether a step is one that is done without rights before they are
+    -- asked for.
+    escalationOwn :: !(step -> Bool),
+    -- | The command that does the rest with them.
+    escalationAgain :: !again
+  }
 
 -- | Whether the plan is shown and agreed to before it is carried out.
 data Confirmation = AskFirst | AssumeYes
@@ -78,6 +156,10 @@ everyUserOf = foldr (\look rest -> look >>= \marked -> if marked then pure HasEv
 -- | The install script's uninstall, for what this program does not do.
 scriptUninstall :: Text
 scriptUninstall = "install.ps1 of https://github.com/Novavero-AI/install-nova-nix with -Uninstall"
+
+-- | The install script's uninstall of Linux and macOS.
+posixScriptUninstall :: Text
+posixScriptUninstall = "install.sh of https://github.com/Novavero-AI/install-nova-nix with --uninstall"
 
 -- | What a refused command says, every reason on a line of its own.
 refusedWith :: (refusal -> Text) -> NonEmpty refusal -> Text

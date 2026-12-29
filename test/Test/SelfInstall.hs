@@ -19,7 +19,7 @@ import qualified Data.Text as T
 import Data.Version (Version, makeVersion)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Exchange (InstallState (..))
-import Nix.Cli.Self.Plan (Confirmation (..), Consent (..), EveryUser (..), agreed, questionPrompt)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Consent (..), EveryUser (..), Place (..), Scope (..), StoreFate (..), agreed, questionPrompt)
 import Nix.Cli.Self.Run (Rights (..))
 import Nix.Cli.Self.Windows.InstallPlan
   ( DaemonFound (..),
@@ -32,7 +32,6 @@ import Nix.Cli.Self.Windows.InstallPlan
     ProgramFound (..),
     Refusal (..),
     RootFound (..),
-    Scope (..),
     Served (..),
     ServiceFound (..),
     Step (..),
@@ -51,7 +50,6 @@ import Nix.Cli.Self.Windows.InstallPlan
     refusalText,
     symlinkWarning,
   )
-import Nix.Cli.Self.Windows.Plan (Audience (..))
 import qualified Nix.Cli.Self.Windows.Plan as Uninstall
 import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Pc.Registry (dwordValue, textValue)
@@ -112,7 +110,7 @@ absent :: InstallFolder
 absent =
   InstallFolder
     { installRoot = installFolder,
-      installPlace = Uninstall.NoFolder,
+      installPlace = NoFolder,
       installProgram = ReleaseProgram releaseFolder [],
       installVersion = release,
       installListing = ListedOtherwise,
@@ -124,7 +122,7 @@ absent =
 whole :: InstallFolder
 whole =
   absent
-    { installPlace = Uninstall.HoldsInstall,
+    { installPlace = HoldsInstall,
       installListing = ListedRight,
       installPathLacks = Just []
     }
@@ -185,7 +183,7 @@ daemonInstalls =
     ("all as it should be", everyUserFound served inside, Right []),
     ("long paths off alone", everyUserFound served {daemonLongPaths = False} inside, Right [TurnOnLongPaths]),
     ( "every reason at once",
-      everyUserFound served {daemonService = ServiceOfAnother "why", daemonOneUser = True} absent {installPlace = Uninstall.HoldsSomethingElse, installProgram = LooseProgram "p"},
+      everyUserFound served {daemonService = ServiceOfAnother "why", daemonOneUser = True} absent {installPlace = HoldsSomethingElse, installProgram = LooseProgram "p"},
       Left [InstalledForThisUser, ServiceStays "why", NotAnInstall installFolder, NoRelease "p"]
     )
   ]
@@ -198,11 +196,11 @@ installs =
     ("an entry that is not this install's", installing whole {installListing = ListedOtherwise}, Right [placed, listedApp]),
     ("the installed program", installing inside {installPathLacks = Just [binEntry]}, Right [AddToPath (pure binEntry)]),
     ("a Path that is no text", installing inside {installPathLacks = Nothing}, Right []),
-    ("something else in the place", installing absent {installPlace = Uninstall.HoldsSomethingElse}, Left [NotAnInstall installFolder]),
+    ("something else in the place", installing absent {installPlace = HoldsSomethingElse}, Left [NotAnInstall installFolder]),
     ("no release", installing absent {installProgram = LooseProgram "C:\\x\\nova-nix.exe"}, Left [NoRelease "C:\\x\\nova-nix.exe"]),
     ("a release that lacks a file", installing absent {installProgram = ReleaseProgram releaseFolder ["NOTICE"]}, Left [IncompleteRelease releaseFolder (pure "NOTICE")]),
     ( "every reason at once",
-      keptBy (KeptByUser HasEveryUser (RootRefused grants)) (installing absent {installPlace = Uninstall.HoldsSomethingElse, installProgram = LooseProgram "p"}),
+      keptBy (KeptByUser HasEveryUser (RootRefused grants)) (installing absent {installPlace = HoldsSomethingElse, installProgram = LooseProgram "p"}),
       Left [InstalledForEveryUser, StoreUntrusted "C:\\nix lets S-1-1-0 change it", NotAnInstall installFolder, NoRelease "p"]
     )
   ]
@@ -245,7 +243,7 @@ foundBy audience from world = Found store keeper (Just folder)
             }
     folder =
       absent
-        { installPlace = maybe Uninstall.NoFolder (const Uninstall.HoldsInstall) (worldFiles world),
+        { installPlace = maybe NoFolder (const HoldsInstall) (worldFiles world),
           installProgram = case (from, worldFiles world) of
             (Inside, Just state) -> InstalledProgram state
             _ -> ReleaseProgram releaseFolder [],
@@ -289,12 +287,12 @@ installedIn audience from world = either (const world) (foldl' applied world . p
 
 -- | An uninstall with the store, over the same machine.
 uninstalledIn :: Audience -> World -> World
-uninstalledIn audience world = either (const world) (foldl' removed world . Uninstall.planSteps) (Uninstall.uninstallPlan audience Uninstall.RemoveStore found)
+uninstalledIn audience world = either (const world) (foldl' removed world . Uninstall.planSteps) (Uninstall.uninstallPlan audience RemoveStore found)
   where
     found =
       Uninstall.Found
         { Uninstall.foundRoot = installFolder,
-          Uninstall.foundOwn = maybe Uninstall.NoFolder (const Uninstall.HoldsInstall) (worldFiles world),
+          Uninstall.foundOwn = maybe NoFolder (const HoldsInstall) (worldFiles world),
           Uninstall.foundOtherInstall = False,
           Uninstall.foundRights = RightsHeld,
           Uninstall.foundService = Right (Described ["deleting the service" | isJust (worldService world)] []),
