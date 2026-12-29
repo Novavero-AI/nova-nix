@@ -238,7 +238,14 @@ jobs:
           if [ "${{ matrix.ext }}" = "zip" ]; then
             7z a -tzip "$stem.zip" "$stem" >/dev/null
           else
-            tar czf "$stem.tar.gz" "$stem"
+            # Root's tar gives each file to the owner the archive names, which
+            # is to be root and not this machine's user.  The systems' tars
+            # spell that each in its own way.
+            case "$RUNNER_OS" in
+              Linux) owner=(--owner=0 --group=0 --numeric-owner) ;;
+              macOS) owner=(--uid 0 --gid 0 --numeric-owner) ;;
+            esac
+            tar czf "$stem.tar.gz" "${owner[@]}" "$stem"
           fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,1 @@
+- **The Linux and macOS archives name root as the owner of their files.** Unpacked by root, they gave the files to the user id of the machine that built them, and `daemon install` refuses a program that is not root's.
