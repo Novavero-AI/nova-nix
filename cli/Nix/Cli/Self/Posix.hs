@@ -15,6 +15,7 @@ module Nix.Cli.Self.Posix
     CommonPlaces (..),
     commonPlaces,
     asRoot,
+    runStorePart,
     attempt,
     holdFolder,
     letGoFolder,
@@ -30,28 +31,29 @@ module Nix.Cli.Self.Posix
   )
 where
 
-import Control.Exception (IOException, bracketOnError, displayException, try)
-import Control.Monad (filterM, mfilter, unless, void, when)
+import Control.Exception (IOException, displayException, try)
+import Control.Monad (filterM, join, mfilter, unless, void, when)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
-import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, writeIORef)
 import Data.List (sortOn)
+import Data.List.NonEmpty (toList)
 import Data.Maybe (isJust, isNothing)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Foreign.C.Error (Errno (..), eNOTDIR)
-import GHC.IO.Exception (IOException (ioe_errno))
 import Nix.Cli.Exchange (binFolder, lockName, nextName, posixInstallName, programEntry)
-import Nix.Cli.Self.Plan (Place (..), StoreFate (..))
+import Nix.Cli.Self.Plan (Place (..), StoreFate (..), StorePart (..), storePartArguments, storePartFailed)
+import Nix.Cli.Self.Posix.Files (attempt, kindAt, kindOf, renameOver, statusAt)
 import Nix.Cli.Self.Posix.Plan
+import qualified Nix.Cli.Self.Posix.Volume as Volume
+import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import Nix.Cli.Self.Run (Machine (..))
-import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), lineMark, startupFiles, strayLines, withoutInstallerLines)
+import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), ZshReads (..), lineMark, startupFiles, strayLines, withoutInstallerLines)
 import Nix.Cli.Self.UserState (UserState (..), leftInPlace)
 import qualified Nix.Cli.Self.UserState as UserState
 import Nix.Fetch.CacheHome (cacheDirectory, fetchCacheDirectory, readCacheHome)
@@ -59,7 +61,7 @@ import Nix.Logger (plainLogger)
 import Nix.Process (runOnConsole)
 import Nix.Profile.Generation (ProfileEnvironment (..), readHome, readProfileEnvironment, stateDirectory)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir)
-import Nix.Store.Tree (flushFile, removeTree)
+import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..))
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
 import qualified System.Directory as Dir
@@ -67,8 +69,8 @@ import System.Environment (getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FileLock (FileLock, SharedExclusive (..), tryLockFile, unlockFile)
 import System.FilePath (dropTrailingPathSeparator, isAbsolute, takeDirectory, takeFileName, (</>))
-import System.IO (IOMode (..), hClose, openBinaryTempFile, openBinaryTempFileWithDefaultPermissions, withBinaryFile)
-import System.IO.Error (isDoesNotExistError)
+import System.IO (IOMode (..), openBinaryTempFile, openBinaryTempFileWithDefaultPermissions, withBinaryFile)
+import System.Info (os)
 import qualified System.OsPath as OP
 import qualified System.Posix.Files as Posix
 import System.Posix.Types (UserID)
@@ -87,13 +89,16 @@ data CommonPlaces = CommonPlaces
     -- | The program that runs.
     placeProgram :: !FilePath,
     placeUser, placeRootUser :: !UserID,
-    -- | Run a program that does what takes root, and answer whether it did.
-    placeRun :: !(FilePath -> [String] -> IO Bool)
+    -- | Run a program that does what takes root, on this console and in @\/@,
+    -- and answer how it ended.
+    placeRun :: !(FilePath -> [String] -> IO ExitCode),
+    -- | The store's volume, where the system keeps the store on one.
+    placeVolume :: !(Maybe Volume.System)
   }
 
 -- | Those of this machine, or why there are none.
-commonPlaces :: IO (Either Text CommonPlaces)
-commonPlaces = do
+commonPlaces :: (Text -> IO ()) -> IO (Either Text CommonPlaces)
+commonPlaces say = do
   named <- mfilter isAbsolute <$> lookupEnv "HOME"
   there <- traverse Dir.doesDirectoryExist named
   case named of
@@ -106,17 +111,18 @@ commonPlaces = do
         Right
           CommonPlaces
             { placeHome = home,
-              placeStartup = startupFiles home zdotdir configHome,
+              placeStartup = startupFiles (if onMac then ZprofileAlone else BothZshFiles) home zdotdir configHome,
               placeStoreDir = unStoreDir defaultStoreDir,
               placeEveryUser = everyUserMarks,
               placeProgram = program,
               placeUser = user,
               placeRootUser = 0,
-              placeRun = runsProgram
+              placeRun = \command arguments -> runOnConsole (Process.proc command arguments) {Process.cwd = Just "/"},
+              placeVolume = if onMac then Just (Volume.macSystem say) else Nothing
             }
     _ -> pure (Left "HOME names no home folder")
   where
-    runsProgram command arguments = (== ExitSuccess) <$> runOnConsole (Process.proc command arguments)
+    onMac = os == "darwin"
 
 -- | Where the parts of an install are.
 data Places = Places
@@ -129,7 +135,7 @@ data Places = Places
 -- | This machine, given where to say what a step passes over or leaves.
 thisMachine :: (Text -> IO ()) -> IO (Either Text (Machine StoreFate Found Step))
 thisMachine say =
-  commonPlaces >>= \case
+  commonPlaces say >>= \case
     Left why -> pure (Left why)
     Right common -> do
       let quiet = plainLogger (\_ _ -> pure ()) (\_ -> pure ())
@@ -158,16 +164,29 @@ thisMachine say =
 -- answer whether it succeeded.
 asRoot :: CommonPlaces -> FilePath -> [String] -> IO Bool
 asRoot common command arguments =
-  fromRight False
+  either (const False) (== ExitSuccess)
     <$> attempt
       ( if placeUser common == placeRootUser common
           then placeRun common command arguments
           else placeRun common "/usr/bin/sudo" (["--", command] <> arguments)
       )
 
--- | An action's answer, or the words of its failure.
-attempt :: IO a -> IO (Either Text a)
-attempt action = first (\(failure :: IOException) -> T.pack (displayException failure)) <$> try action
+-- | Have root do its part for the store's volume, and say why it was not done.
+-- Where @sudo@ did not run it, the answer is the command for a person to run
+-- as root another way.
+runStorePart :: CommonPlaces -> StorePart -> IO (Either Text ())
+runStorePart common part = do
+  let program = placeProgram common
+      arguments = storePartArguments part (fromIntegral (placeUser common))
+  ran <- attempt (placeRun common "/usr/bin/sudo" (["--set-home", "--", program] <> arguments))
+  pure $ case ran of
+    Right ExitSuccess -> Right ()
+    Right (ExitFailure status) | status == storePartFailed -> Left "the part that takes root did not finish, for the reason above"
+    _ -> Left ("sudo did not run it; to do it another way, run as root: " <> T.unwords (map (quoted . T.pack) (program : arguments)))
+  where
+    quoted word
+      | T.all (`notElem` (" \t'\"$`\\&;|<>()*?#~" :: String)) word = word
+      | otherwise = "'" <> T.replace "'" "'\\''" word <> "'"
 
 -- | The install at the places given.
 machineAt :: (Text -> IO ()) -> Places -> IO (Machine StoreFate Found Step)
@@ -178,7 +197,7 @@ machineAt say places = do
     Machine
       { machineLook = look places,
         machineHold = holdFolder held root,
-        machinePerform = attempt . perform say places,
+        machinePerform = \step -> join <$> attempt (perform say places step),
         machineLetGo = letGoFolder held
       }
 
@@ -203,25 +222,6 @@ installRoot places = placeHome (placeCommon places) </> posixInstallName
 -- Looking
 -- ---------------------------------------------------------------------------
 
--- | The status of what is at a path, a link as itself, if anything is.
-statusAt :: FilePath -> IO (Maybe Posix.FileStatus)
-statusAt path =
-  try (Posix.getSymbolicLinkStatus path) >>= \case
-    Right status -> pure (Just status)
-    -- A path through a file leads nowhere too.
-    Left failure
-      | isDoesNotExistError failure || fmap Errno (ioe_errno failure) == Just eNOTDIR -> pure Nothing
-      | otherwise -> ioError failure
-
-kindAt :: FilePath -> IO (Maybe TreeKind)
-kindAt path = fmap kindOf <$> statusAt path
-
-kindOf :: Posix.FileStatus -> TreeKind
-kindOf status
-  | Posix.isSymbolicLink status = TreeLink
-  | Posix.isDirectory status = TreeDirectory
-  | otherwise = TreeFile
-
 look :: Places -> StoreFate -> IO Found
 look places fate = do
   own <- placeAt (installRoot places)
@@ -230,8 +230,11 @@ look places fate = do
   let removes = fate == RemoveStore
       store = placeStoreDir (placeCommon places)
   storeThere <- (== Just TreeDirectory) <$> kindAt store
-  nixRoot <- if removes then nixRootAt places [takeFileName store] else pure NoNixRoot
-  refusals <- if removes then storeRefusals places else pure []
+  (volume, volumeRefusals) <- if removes then lookRemoval (placeCommon places) else pure (NoVolumeRemoval, [])
+  -- macOS makes the folder of the store and removes it, and the volume takes
+  -- the store with it.
+  nixRoot <- if removes && isNothing (placeVolume (placeCommon places)) then nixRootAt places [takeFileName store] else pure NoNixRoot
+  refusals <- if removes && not (takesStore volume) then storeRefusals places else pure []
   startup <- traverse startupAt (placeStartup (placeCommon places))
   runs <-
     if storeThere
@@ -247,11 +250,33 @@ look places fate = do
         foundStoreDir = store,
         foundStore = storeThere,
         foundNixRoot = nixRoot,
-        foundStoreRefusals = refusals,
+        foundStoreRefusals = volumeRefusals <> refusals,
+        foundVolume = volume,
         foundStartup = [file | (file, True, _) <- startup],
         foundStartupNotes = concat [notes | (_, _, notes) <- startup],
         foundRunsFromStore = runs
       }
+
+-- | What root has to remove of the store's volume, or why it cannot.
+lookRemoval :: CommonPlaces -> IO (VolumeRemoval, [Text])
+lookRemoval common = case placeVolume common of
+  Nothing -> pure (NoVolumeRemoval, [])
+  Just system ->
+    Volume.lookVolume system Volume.AsUser (placeUser common) >>= \case
+      Left why -> pure (NoVolumeRemoval, [why])
+      Right facts -> pure $ case Volumes.removeSteps (Volume.systemNix system) facts of
+        Left refusals -> (NoVolumeRemoval, map Volumes.refusalText (toList refusals))
+        Right [] -> (NoVolumeRemoval, [])
+        Right steps ->
+          ( case [volume | Volumes.DeleteVolume uuid <- steps, volume <- Volumes.factVolumes facts, Volumes.volumeUuid volume == uuid] of
+              [volume] -> RemoveVolume (Volumes.volumeUuid volume) (useOf volume)
+              _ -> RemoveRecords,
+            [Volumes.rootAccountText | placeUser common == placeRootUser common]
+          )
+        where
+          useOf volume
+            | Volumes.volumeMount volume == Just (Volume.systemNix system) = AtNix
+            | otherwise = NotAtNix
 
 placeAt :: FilePath -> IO Place
 placeAt root =
@@ -393,24 +418,26 @@ userState say places = do
         stateKeepsLink = const Nothing
       }
 
-perform :: (Text -> IO ()) -> Places -> Step -> IO ()
+perform :: (Text -> IO ()) -> Places -> Step -> IO (Either Text ())
 perform say places = \case
-  RemoveStoreTree store -> removeTree store
+  RemoveStoreVolume _ -> runStorePart (placeCommon places) TakeDownStore
+  RemoveStoreTree store -> done (removeTree store)
   RemoveNixRoot root ->
-    nixRootAt places [] >>= \case
-      NoNixRoot -> pure ()
-      NixRootStays why -> say why
-      NixRootGoes -> do
-        removed <- asRoot (placeCommon places) "/bin/rmdir" [root]
-        unless removed $
-          leftInPlace say root ("/bin/rmdir did not remove it" <> byHand root)
-  RemoveUserState -> userState say places
-  RemoveStartupLines (StartupFile path dialect _) -> leftAsItWas say path $ do
+    done $
+      nixRootAt places [] >>= \case
+        NoNixRoot -> pure ()
+        NixRootStays why -> say why
+        NixRootGoes -> do
+          removed <- asRoot (placeCommon places) "/bin/rmdir" [root]
+          unless removed $
+            leftInPlace say root ("/bin/rmdir did not remove it" <> byHand root)
+  RemoveUserState -> done (userState say places)
+  RemoveStartupLines (StartupFile path dialect _) -> done . leftAsItWas say path $ do
     kept <- putStartup path (withoutInstallerLines dialect)
     -- The fish file goes once nothing is left in it.
     link <- (== Just TreeLink) <$> kindAt path
     when (dialect == Fish && BS.null kept && not link) (Dir.removeFile path)
-  RemoveFiles root -> do
+  RemoveFiles root -> done $ do
     let bin = root </> binFolder
     kindAt bin >>= \case
       Just TreeDirectory -> Dir.listDirectory bin >>= traverse_ (removeTree . (bin </>)) . filter (/= takeFileName programEntry)
@@ -419,7 +446,7 @@ perform say places = \case
     -- The folder a release arrives in goes last: with the lock it says what
     -- this is where there is no program.
     for_ (sortOn (== nextName) (filter (`notElem` [binFolder, lockName]) names)) (removeTree . (root </>))
-  RemoveProgram root -> do
+  RemoveProgram root -> done $ do
     removeTree (root </> programEntry)
     -- With the program gone, a folder that will not go is no failed step:
     -- NFS keeps the file of a running program in it.
@@ -430,6 +457,8 @@ perform say places = \case
     try (removeTree (root </> lockName) >> folders) >>= \case
       Left (failure :: IOException) -> leftInPlace say root (T.pack (displayException failure) <> "; to remove it, run: rm -r " <> T.pack root)
       Right () -> pure ()
+  where
+    done = fmap Right
 
 -- | Do a thing to a startup file, and where that fails say that it is left.
 leftAsItWas :: (Text -> IO ()) -> FilePath -> IO () -> IO ()
@@ -457,16 +486,13 @@ putStartup path change = do
       -- A file that cannot be written fails here: the rename would replace
       -- it all the same.
       Just _ -> withBinaryFile target AppendMode (\_ -> pure ())
-    bracketOnError
+    renameOver
       (create (takeDirectory target) (takeFileName target <> posixInstallName))
-      (\(temporary, handle) -> hClose handle >> Dir.removeFile temporary)
-      $ \(temporary, handle) -> do
-        BS.hPut handle changed
-        hClose handle
-        for_ status $ \kept -> do
+      ( \temporary -> for_ status $ \kept -> do
           -- The owner first, since a change of owner can clear mode bits.
           Posix.setOwnerAndGroup temporary (Posix.fileOwner kept) (Posix.fileGroup kept)
           Posix.setFileMode temporary (Posix.fileMode kept)
-        flushFile temporary
-        Dir.renameFile temporary target
+      )
+      changed
+      target
   pure changed

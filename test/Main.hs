@@ -467,6 +467,7 @@ import Test.SelfInstall (testSelfInstall, testSelfInstallIO)
 import Test.SelfInstallPosix (testSelfInstallPosix, testSelfInstallPosixIO)
 import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
 import Test.SelfUninstallPosix (testSelfUninstallPosix, testSelfUninstallPosixIO)
+import Test.SelfVolume (testSelfVolume, testSelfVolumeIO)
 import Test.SlotWait (testSlotWait)
 import Test.Store
   ( deepStagingChild,
@@ -1001,10 +1002,12 @@ runSuite = do
           testSelfInstallPosix,
           testSelfUninstall,
           testSelfUninstallPosix,
+          testSelfVolume,
           testSelfInstallIO,
           testSelfInstallPosixIO,
           testSelfUninstallIO,
           testSelfUninstallPosixIO,
+          testSelfVolumeIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

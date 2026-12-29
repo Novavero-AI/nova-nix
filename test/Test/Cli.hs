@@ -87,6 +87,7 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Console (CodePage (..), OutputTarget (..), codePageToRestore, utf8CodePage)
 import Nix.Cli.Missing (missingLines)
 import qualified Nix.Cli.Reference as Ref
+import qualified Nix.Cli.Self.Plan as Plan
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Dial (AddressPresence (..), addressPresence)
@@ -5245,7 +5246,7 @@ globalAnswer flagName = case flagName of
 
 -- | A value for each value a flag needs, one for each name its entry gives
 -- outside brackets: a number for @N@, which the flags that set a number of
--- seconds read as they are parsed, and otherwise a word, which the parser
+-- seconds read as they are parsed, and for @UID@, and otherwise a word, which the parser
 -- accepts unchecked, or, for a flag whose value it reads as it reads the
 -- flag, as @store add@'s @--mode@ and @--hash-algo@, refuses, which still
 -- selects the command.
@@ -5253,7 +5254,7 @@ cliValue :: Ref.FlagEntry -> [String]
 cliValue entry = maybe [] (map sample . filter (not . ("[" `T.isPrefixOf`)) . T.words) (Ref.flagArgument entry)
   where
     sample name
-      | name == "N" = "1"
+      | name `elem` ["N", "UID"] = "1"
       | otherwise = "value"
 
 -- | A command line with a flag and its values in it, completed by the
@@ -5310,8 +5311,8 @@ cliOperands name flagName = case name of
   Ref.PcHistoryCommand -> []
   Ref.PcRemoveCommand -> []
   Ref.SelfUpgradeCommand -> []
-  Ref.SelfUninstallCommand -> []
-  Ref.SelfInstallCommand -> []
+  Ref.SelfUninstallCommand -> ["--remove-store" | flagName == Ref.OwnerFlag]
+  Ref.SelfInstallCommand -> ["--store-only" | flagName == Ref.OwnerFlag]
   where
     expression = concat [["--expr", "1"] | flagName /= Ref.ExprFlag]
 
@@ -5352,6 +5353,9 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.SelfUpgradeCommand, Cli.CmdSelfUpgrade _ _) -> True
   (Ref.SelfUninstallCommand, Cli.CmdSelfUninstall {}) -> True
   (Ref.SelfInstallCommand, Cli.CmdSelfInstall {}) -> True
+  -- --owner makes either command root's part alone.
+  (Ref.SelfInstallCommand, Cli.CmdSelfStorePart Plan.SetUpStore _ _ _) -> True
+  (Ref.SelfUninstallCommand, Cli.CmdSelfStorePart Plan.TakeDownStore _ _ _) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what

@@ -45,7 +45,7 @@ module Nix.Cli.Args
 where
 
 import Control.Applicative ((<|>))
-import Data.Char (isAsciiLower, isAsciiUpper)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
@@ -55,8 +55,9 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Scope (..), StoreFate (..))
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Scope (..), StoreFate (..), StorePart (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))
@@ -71,6 +72,7 @@ import Nix.Profile.Generation (Changes (..))
 import Nix.Refusal (Refusal)
 import Nix.SearchPath (NixPathFlag (..))
 import Nix.Store.Import (SourceMethod (..), parseSourceMethod)
+import Text.Read (readMaybe)
 
 -- | Parsed CLI options.
 data CliOpts = CliOpts
@@ -280,6 +282,10 @@ data Command
     -- the program is part of, or set up the store alone, asking first unless
     -- @--yes@ is given.
     CmdSelfInstall !Scope !Confirmation !Changes
+  | -- | @self install --store-only --owner UID@ and @self uninstall
+    -- --remove-store --owner UID@: root's part on macOS, for the user with
+    -- this id.
+    CmdSelfStorePart !StorePart !Word32 !Confirmation !Changes
   | -- | @self uninstall [--daemon] [--remove-store] [--yes] [--dry-run]@:
     -- remove the install for one user, or with @--daemon@ for every user,
     -- asking first unless @--yes@ is given.
@@ -298,6 +304,7 @@ data Command
 commandQuestion :: Command -> Maybe Confirmation
 commandQuestion = \case
   CmdSelfInstall _ confirmation MakeChanges -> Just confirmation
+  CmdSelfStorePart _ _ confirmation MakeChanges -> Just confirmation
   CmdSelfUninstall _ _ confirmation MakeChanges -> Just confirmation
   _ -> Nothing
 
@@ -367,6 +374,7 @@ storeFlagOf (CmdPc {}) = ValueFlag
 storeFlagOf (CmdSelfUpgrade {}) = ValueFlag
 storeFlagOf (CmdSelfUninstall {}) = ValueFlag
 storeFlagOf (CmdSelfInstall {}) = ValueFlag
+storeFlagOf (CmdSelfStorePart {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -1172,28 +1180,47 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goSelf _ [] = Left "self: expected a subcommand (install, upgrade, uninstall)"
     goSelf opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelf opts ("upgrade" : rest) = goSelfUpgrade opts Nothing MakeChanges rest
-    goSelf opts ("install" : rest) = goSelfInstall opts (WholeInstall OneUser) AskFirst MakeChanges rest
-    goSelf opts ("uninstall" : rest) = goSelfUninstall opts OneUser KeepStore AskFirst MakeChanges rest
+    goSelf opts ("install" : rest) = goSelfInstall opts (WholeInstall OneUser) Nothing AskFirst MakeChanges rest
+    goSelf opts ("uninstall" : rest) = goSelfUninstall opts OneUser KeepStore Nothing AskFirst MakeChanges rest
     goSelf _ (sub : _) = Left ("unknown self subcommand: " ++ sub ++ " (expected: install, upgrade, uninstall)")
-    goSelfInstall opts scope confirmation changes [] = Right opts {optCommand = CmdSelfInstall scope confirmation changes}
-    goSelfInstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goSelfInstall opts scope confirmation changes ("--store-only" : rest)
+    goSelfInstall opts scope owner confirmation changes [] = case owner of
+      Nothing -> Right opts {optCommand = CmdSelfInstall scope confirmation changes}
+      Just user
+        | scope == StoreOnly -> Right opts {optCommand = CmdSelfStorePart SetUpStore user confirmation changes}
+        | otherwise -> Left "self install: --owner goes with --store-only"
+    goSelfInstall opts _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goSelfInstall opts scope owner confirmation changes ("--store-only" : rest)
       | scope == WholeInstall EveryUser = Left storeOfOneUser
-      | otherwise = goSelfInstall opts StoreOnly confirmation changes rest
-    goSelfInstall opts scope confirmation changes ("--daemon" : rest)
+      | otherwise = goSelfInstall opts StoreOnly owner confirmation changes rest
+    goSelfInstall opts scope owner confirmation changes ("--daemon" : rest)
       | scope == StoreOnly = Left storeOfOneUser
-      | otherwise = goSelfInstall opts (WholeInstall EveryUser) confirmation changes rest
-    goSelfInstall opts scope _ changes ("--yes" : rest) = goSelfInstall opts scope AssumeYes changes rest
-    goSelfInstall opts scope confirmation _ ("--dry-run" : rest) = goSelfInstall opts scope confirmation DryRun rest
-    goSelfInstall _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
+      | otherwise = goSelfInstall opts (WholeInstall EveryUser) owner confirmation changes rest
+    goSelfInstall opts scope _ confirmation changes ("--owner" : value : rest) =
+      ownerId value >>= \user -> goSelfInstall opts scope (Just user) confirmation changes rest
+    goSelfInstall opts scope owner _ changes ("--yes" : rest) = goSelfInstall opts scope owner AssumeYes changes rest
+    goSelfInstall opts scope owner confirmation _ ("--dry-run" : rest) = goSelfInstall opts scope owner confirmation DryRun rest
+    goSelfInstall _ _ _ _ _ ["--owner"] = Left ownerNeedsValue
+    goSelfInstall _ _ _ _ _ (arg : _) = Left ("unknown self install argument: " ++ arg)
     storeOfOneUser = "self install: --store-only sets up the store of one user, so it does not go with --daemon"
-    goSelfUninstall opts audience store confirmation changes [] = Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
-    goSelfUninstall opts _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goSelfUninstall opts _ store confirmation changes ("--daemon" : rest) = goSelfUninstall opts EveryUser store confirmation changes rest
-    goSelfUninstall opts audience _ confirmation changes ("--remove-store" : rest) = goSelfUninstall opts audience RemoveStore confirmation changes rest
-    goSelfUninstall opts audience store _ changes ("--yes" : rest) = goSelfUninstall opts audience store AssumeYes changes rest
-    goSelfUninstall opts audience store confirmation _ ("--dry-run" : rest) = goSelfUninstall opts audience store confirmation DryRun rest
-    goSelfUninstall _ _ _ _ _ (arg : _) = Left ("unknown self uninstall argument: " ++ arg)
+    ownerNeedsValue = "--owner requires a value"
+    -- Root owns no store of one user.
+    ownerId value = case readMaybe value :: Maybe Integer of
+      Just user | all isDigit value, user > 0, user <= toInteger (maxBound :: Word32) -> Right (fromInteger user)
+      _ -> Left ("--owner takes the id of a user other than root, not '" ++ value ++ "'")
+    goSelfUninstall opts audience store owner confirmation changes [] = case owner of
+      Nothing -> Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
+      Just user
+        | audience == OneUser, store == RemoveStore -> Right opts {optCommand = CmdSelfStorePart TakeDownStore user confirmation changes}
+        | otherwise -> Left "self uninstall: --owner goes with --remove-store, and not with --daemon"
+    goSelfUninstall opts _ _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goSelfUninstall opts _ store owner confirmation changes ("--daemon" : rest) = goSelfUninstall opts EveryUser store owner confirmation changes rest
+    goSelfUninstall opts audience _ owner confirmation changes ("--remove-store" : rest) = goSelfUninstall opts audience RemoveStore owner confirmation changes rest
+    goSelfUninstall opts audience store _ confirmation changes ("--owner" : value : rest) =
+      ownerId value >>= \user -> goSelfUninstall opts audience store (Just user) confirmation changes rest
+    goSelfUninstall opts audience store owner _ changes ("--yes" : rest) = goSelfUninstall opts audience store owner AssumeYes changes rest
+    goSelfUninstall opts audience store owner confirmation _ ("--dry-run" : rest) = goSelfUninstall opts audience store owner confirmation DryRun rest
+    goSelfUninstall _ _ _ _ _ _ ["--owner"] = Left ownerNeedsValue
+    goSelfUninstall _ _ _ _ _ _ (arg : _) = Left ("unknown self uninstall argument: " ++ arg)
     -- The version is not read here, so that a wrong one is refused by the
     -- command with its own message.
     goSelfUpgrade opts named changes [] = Right opts {optCommand = CmdSelfUpgrade named changes}

@@ -5689,9 +5689,9 @@ jobs:
 
       # An install by the program and one by the installer's script, each
       # removed by the installed program, on the runner's own /nix.
-      - name: nova-nix self install and self uninstall for one user (Linux)
-        if: runner.os == 'Linux'
-        timeout-minutes: 10
+      - name: nova-nix self install and self uninstall for one user (Linux, macOS)
+        if: runner.os != 'Windows'
+        timeout-minutes: 15
         shell: bash
         run: .github/posix-exe/check-self.sh staged
 

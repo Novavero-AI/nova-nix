@@ -22,6 +22,7 @@ import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (sort)
+import Data.List.NonEmpty (toList)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
@@ -29,10 +30,12 @@ import qualified Data.Text as T
 import Data.Version (Version)
 import Nix.Cli.Exchange (Install (..), Steps (..), binFolder, copyRelease, posixInstallName, programAt, programEntry, putWholeAgain, replaceRelease)
 import Nix.Cli.Release (saysRelease)
-import Nix.Cli.Self.Plan (Place (..), Scope (..))
-import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, kindAt, kindOf, leftAsItWas, letGoFolder, placeAt, putStartup, readStartup, statusAt, strayNotes, unclaimedRoot)
+import Nix.Cli.Self.Plan (Place (..), Scope (..), StorePart (..))
+import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, kindAt, kindOf, leftAsItWas, letGoFolder, placeAt, putStartup, readStartup, runStorePart, statusAt, strayNotes, unclaimedRoot)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, pathFolders, refusalText)
 import Nix.Cli.Self.Posix.Plan (insideStore)
+import qualified Nix.Cli.Self.Posix.Volume as Volume
+import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.StartupFile (StartupFile (..), Written (..), withInstallerLine)
 import Nix.Store.Path (StoreDir (..))
@@ -67,7 +70,7 @@ data Places = Places
 -- and where to say what a step leaves.
 thisMachine :: Scope -> Version -> (Text -> IO ()) -> IO (Either Text (Machine () Found Step))
 thisMachine scope version say =
-  commonPlaces >>= \case
+  commonPlaces say >>= \case
     Left why -> pure (Left why)
     Right common -> do
       shell <- fmap takeFileName <$> lookupEnv "SHELL"
@@ -173,7 +176,24 @@ lookStore places = do
       else upstreamManagedRefusal ReplacesUpstreamPaths (StoreDir store)
   case upstream of
     Just why -> pure (UpstreamManaged why)
-    Nothing -> do
+    Nothing -> case placeVolume common of
+      Nothing -> lookFolder
+      Just system ->
+        Volume.lookVolume system Volume.AsUser (placeUser common) >>= \case
+          Left why -> pure (VolumeRefused (pure why))
+          Right facts -> case Volumes.setUpSteps (Volume.systemNix system) facts of
+            Left refusals -> pure (VolumeRefused (Volumes.refusalText <$> refusals))
+            Right [] -> lookFolder
+            Right _
+              | placeUser common == rootUser -> pure (VolumeRefused (pure Volumes.rootAccountText))
+              | otherwise -> pure VolumeToSetUp
+  where
+    common = placeCommon places
+    rootUser = placeRootUser common
+    store = placeStoreDir common
+    root = takeDirectory store
+    lookFolder = do
+      above <- statusAt root
       unclaimed <- unclaimedRoot rootUser (placeUser common) root
       case above of
         Nothing -> pure ToMake
@@ -188,11 +208,6 @@ lookStore places = do
           | otherwise -> do
               let top = judged Top root status Map.empty
               Standing . Map.toList <$> if kindOf status == TreeDirectory then walk Top top store else pure top
-  where
-    common = placeCommon places
-    rootUser = placeRootUser common
-    store = placeStoreDir common
-    root = takeDirectory store
     -- The flaws found, with this node's where it is the first of its flaw.
     noted path flaw = Map.insertWith (\_ earlier -> earlier) flaw path
     judged position path status found =
@@ -250,6 +265,7 @@ lookInstall places = do
       Always -> pure True
       WhereThere -> Dir.doesFileExist (startupPath file)
       WithShell shell -> pure (shell `elem` placeShells places)
+      Never -> pure False
     -- A startup file, whether an install would change it, and what is to be
     -- said of it.
     startupAt file@(StartupFile path dialect _) =
@@ -276,11 +292,10 @@ perform say places = \case
     ran <- liftIO (asRoot (placeCommon places) install arguments)
     unless ran $
       throwError ("it was not done; to do it another way, run as root: " <> T.pack (unwords (install : arguments)))
-    liftIO (lookStore places) >>= \case
-      Standing [] -> pure ()
-      Standing flaws -> throwError (T.intercalate "; " [refusalText (StoreRefused flaw path) | (flaw, path) <- flaws])
-      ToMake -> throwError (T.pack root <> " is still not yours")
-      UpstreamManaged why -> throwError why
+    liftIO (lookStore places) >>= stands root
+  SetUpVolume -> do
+    ExceptT (runStorePart (placeCommon places) SetUpStore)
+    liftIO (lookStore places) >>= stands (takeDirectory (placeStoreDir (placeCommon places)))
   PlaceRelease _ from root -> ExceptT $ do
     Dir.createDirectoryIfMissing True (root </> binFolder)
     replaceRelease
@@ -295,3 +310,15 @@ perform say places = \case
       root
   WriteStartupLine (StartupFile path dialect _) ->
     liftIO . leftAsItWas (say . (<> byHand places)) path . void $ putStartup path (withInstallerLine dialect)
+
+-- | The store has to be the user's once root is done, given what is there now.
+stands :: FilePath -> StoreFound -> ExceptT Text IO ()
+stands root = \case
+  Standing [] -> pure ()
+  Standing flaws -> throwError (T.intercalate "; " [refusalText (StoreRefused flaw path) | (flaw, path) <- flaws])
+  ToMake -> notYet
+  VolumeToSetUp -> notYet
+  VolumeRefused refusals -> throwError (T.intercalate "; " (toList refusals))
+  UpstreamManaged why -> throwError why
+  where
+    notYet = throwError (T.pack root <> " is still not yours")

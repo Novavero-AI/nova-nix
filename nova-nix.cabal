@@ -553,6 +553,7 @@ library cli
     Nix.Cli.Self.Plan
     Nix.Cli.Self.Posix.InstallPlan
     Nix.Cli.Self.Posix.Plan
+    Nix.Cli.Self.Posix.VolumePlan
     Nix.Cli.Self.Run
     Nix.Cli.Self.StartupFile
     Nix.Cli.Self.Uninstall
@@ -600,7 +601,9 @@ library cli
   else
     exposed-modules:
         Nix.Cli.Self.Posix
+        Nix.Cli.Self.Posix.Files
         Nix.Cli.Self.Posix.Install
+        Nix.Cli.Self.Posix.Volume
     build-depends:
         unix              >= 2.8.8 && < 2.9
 
@@ -755,6 +758,7 @@ test-suite nova-nix-test
     Test.SelfInstallPosix
     Test.SelfUninstall
     Test.SelfUninstallPosix
+    Test.SelfVolume
     Test.SlotWait
     Test.Store
     Test.StoreChoice

@@ -1,6 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | What @nova-nix self uninstall@ does on Linux, given what it found: the
+-- | What @nova-nix self uninstall@ does on Linux and macOS, given what it found: the
 -- steps, the reasons to refuse, and the words for both.  Nothing here touches
 -- a machine ("Nix.Cli.Self.Posix" does), so every case is a value.
 module Nix.Cli.Self.Posix.Plan
@@ -11,6 +11,9 @@ module Nix.Cli.Self.Posix.Plan
     -- * What was found
     Found (..),
     NixRoot (..),
+    VolumeRemoval (..),
+    VolumeUse (..),
+    takesStore,
 
     -- * The plan
     Step (..),
@@ -44,10 +47,10 @@ import System.FilePath.Posix (splitDirectories, takeDirectory)
 -- Where an install goes
 -- ---------------------------------------------------------------------------
 
--- | What an install for every user leaves on a Linux machine: its unit file,
--- its folder and its record.
+-- | What an install for every user leaves on a POSIX machine: the unit file of
+-- Linux or the job of macOS, its folder and its record.
 everyUserMarks :: [FilePath]
-everyUserMarks = ["/etc/systemd/system/nova-nix-daemon.service", posixDaemonFolder, "/nix/.nova-nix-daemon"]
+everyUserMarks = ["/etc/systemd/system/nova-nix-daemon.service", "/Library/LaunchDaemons/ai.novavero.nova-nix.daemon.plist", posixDaemonFolder, "/nix/.nova-nix-daemon"]
 
 -- | What is in the folder of an install, given the names in it, whether it has
 -- the program, and whether @bin@ is missing or an empty folder.  A folder with
@@ -75,6 +78,27 @@ data NixRoot
     NixRootStays !Text
   deriving (Eq, Show)
 
+-- | What root has to remove of the store's volume on macOS.
+data VolumeRemoval
+  = NoVolumeRemoval
+  | -- | What mounts it at boot, with the store elsewhere or gone.
+    RemoveRecords
+  | -- | The volume with this UUID, all it holds, and what mounts it.
+    RemoveVolume !Text !VolumeUse
+  deriving (Eq, Show)
+
+-- | Whether the volume that goes is mounted at the folder of the store.
+data VolumeUse = AtNix | NotAtNix
+  deriving (Eq, Show)
+
+-- | Whether the store goes with the volume.
+takesStore :: VolumeRemoval -> Bool
+takesStore = \case
+  RemoveVolume _ AtNix -> True
+  RemoveVolume _ NotAtNix -> False
+  NoVolumeRemoval -> False
+  RemoveRecords -> False
+
 -- | What a look at the machine found.
 data Found = Found
   { foundHome :: !FilePath,
@@ -89,6 +113,7 @@ data Found = Found
     foundNixRoot :: !NixRoot,
     -- | Why the store is not the user's to remove, where it is to be.
     foundStoreRefusals :: ![Text],
+    foundVolume :: !VolumeRemoval,
     -- | The startup files that hold lines of the installer's.
     foundStartup :: ![StartupFile],
     -- | The startup files' lines that end as the installer's do and are none
@@ -106,7 +131,10 @@ data Found = Found
 -- | One thing an uninstall does.  Each can be done again after it was cut
 -- short.
 data Step
-  = RemoveStoreTree !FilePath
+  = -- | Root's part for the store's volume on macOS, with the volume where
+    -- one is deleted.
+    RemoveStoreVolume !(Maybe (Text, VolumeUse))
+  | RemoveStoreTree !FilePath
   | -- | The folder that holds the store, which takes root.
     RemoveNixRoot !FilePath
   | -- | The profiles, fetches and downloads kept for the user.
@@ -154,7 +182,9 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
     hasOwnInstall = foundOwn found `elem` [HoldsInstall, EmptyFolder] || not (null ours)
     steps =
       catMaybes $
-        [ only (removesStore && foundStore found) (RemoveStoreTree (foundStoreDir found)),
+        [ -- First, since root may be refused, and then nothing has changed.
+          only removesStore () >> volumeStep,
+          only (removesStore && foundStore found && not (takesStore (foundVolume found))) (RemoveStoreTree (foundStoreDir found)),
           only (removesStore && foundNixRoot found == NixRootGoes) (RemoveNixRoot (takeDirectory (foundStoreDir found))),
           only removesStore RemoveUserState
         ]
@@ -178,6 +208,10 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
         <> [why | removesStore, NixRootStays why <- [foundNixRoot found]]
         <> foundStartupNotes found
     only condition value = if condition then Just value else Nothing
+    volumeStep = case foundVolume found of
+      NoVolumeRemoval -> Nothing
+      RemoveRecords -> Just (RemoveStoreVolume Nothing)
+      RemoveVolume uuid use -> Just (RemoveStoreVolume (Just (uuid, use)))
 
 -- ---------------------------------------------------------------------------
 -- The words
@@ -186,6 +220,8 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
 -- | A step as a line of the plan, of a dry run and of the progress.
 describeStep :: Step -> Text
 describeStep = \case
+  RemoveStoreVolume (Just (uuid, use)) -> "delete nova-nix's volume " <> uuid <> ", with the store and everything else on it, and what mounts it, which takes root" <> elsewhere use
+  RemoveStoreVolume Nothing -> "remove what mounts nova-nix's volume at /nix, which takes root"
   RemoveStoreTree store -> "remove the store in " <> T.pack store
   RemoveNixRoot root -> "remove " <> T.pack root <> ", which takes root"
   RemoveUserState -> "remove the profiles, fetches and downloads nova-nix keeps for you"
@@ -195,6 +231,11 @@ describeStep = \case
       Fish -> ", and remove it where nothing is left"
   RemoveFiles root -> "remove nova-nix's files in " <> T.pack root
   RemoveProgram root -> "remove the program and the folder " <> T.pack root
+  where
+    elsewhere = \case
+      AtNix -> ""
+      -- Two systems of macOS on one disk share the label, and often the user.
+      NotAtNix -> "; it is not mounted at /nix now, and may be another macOS system's on this disk"
 
 refusalText :: Refusal -> Text
 refusalText = \case

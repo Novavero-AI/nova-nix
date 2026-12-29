@@ -49,7 +49,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Void (Void, absurd)
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import Database.SQLite.Simple (SQLError)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
@@ -161,8 +161,8 @@ import Nix.Cli.Release
     saysRelease,
   )
 import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
-import Nix.Cli.Self.Install (installOn)
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Install (installOn, storePartOn)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, StorePart, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
 import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallOn)
 import Nix.Cli.Self.Windows.Plan (otherAccountText)
@@ -555,7 +555,7 @@ import System.Directory
   )
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getArgs, getExecutablePath, lookupEnv)
-import System.Exit (ExitCode (..), exitFailure, exitWith)
+import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
 import qualified System.File.OsPath as OsFile
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
 import System.IO
@@ -780,6 +780,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
     CmdSelfUninstall audience fate confirmation changes -> selfUninstallCommand audience fate confirmation changes
     CmdSelfInstall scope confirmation changes -> selfInstallCommand scope confirmation changes
+    CmdSelfStorePart part owner confirmation changes -> selfStorePartCommand part owner confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -790,6 +791,7 @@ runCommand = withUtf8Console $ \console -> do
 commandSettings :: CliOpts -> IO (NixConfig, Config.AssignedSettings)
 commandSettings opts = case optCommand opts of
   CmdSelfInstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
+  CmdSelfStorePart {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfUninstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   _ -> loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
 
@@ -1011,6 +1013,15 @@ selfUpgradeCommand config named changes = do
 selfInstallCommand :: Scope -> Confirmation -> Changes -> IO ()
 selfInstallCommand scope confirmation changes =
   installOn scope version (toStdout . TIO.putStrLn) reportWarnings >>= preparedCommand confirmation changes
+
+-- | Root's part for the store's volume on macOS, which a run of the user's
+-- starts.  It ends with a status of its own where it was not done.
+selfStorePartCommand :: StorePart -> Word32 -> Confirmation -> Changes -> IO ()
+selfStorePartCommand part owner confirmation changes =
+  (storePartOn part owner (toStdout . TIO.putStrLn) >>= preparedCommand confirmation changes)
+    `catch` \case
+      ExitSuccess -> exitSuccess
+      ExitFailure _ -> exitWith (ExitFailure storePartFailed)
 
 -- | @self uninstall@: remove an install, the one for one user or for every
 -- user ("Nix.Cli.Self.Uninstall").

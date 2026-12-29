@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Check nova-nix self install and self uninstall for one user on Linux, from a
-# release made of a release tree, over nothing and over an install of the
-# installer's script.  It makes and removes /nix, with sudo, and installs zsh,
-# fish and the sandbox's programs with apt, so it runs on a machine that is
-# thrown away and that has no /nix.
+# Check nova-nix self install and self uninstall for one user on Linux and
+# macOS, from a release made of a release tree, over nothing and over an install
+# of the installer's script.  With sudo it makes and removes /nix, which on
+# macOS is an APFS volume, and on Linux it installs zsh, fish and the sandbox's
+# programs with apt, so it runs on a machine that is thrown away and that has no
+# /nix.
 #
 # Usage: .github/posix-exe/check-self.sh RELEASE
 #   RELEASE   the tree a release archive holds, as stage.sh lays it out
@@ -15,15 +16,32 @@ if [ "$#" -ne 1 ]; then
 fi
 release=$(cd "$1" && pwd)
 installer_url=https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.sh
-stem=nova-nix-linux-x64
+os=$(uname -s)
 # The startup files that are there before the install.
 startup=(.profile .bashrc zsh/.zshenv)
 # The line self install writes in a POSIX shell's startup file.
 # shellcheck disable=SC2016 # The variables expand in the startup file.
 line='if [ -e "$HOME/.nova-nix/etc/profile.d/nova-nix.sh" ]; then . "$HOME/.nova-nix/etc/profile.d/nova-nix.sh"; fi # added by the nova-nix installer'
 mark='# added by the nova-nix installer'
-# The unit file of an install for every user.
-unit=/etc/systemd/system/nova-nix-daemon.service
+# The boot job of macOS and the folder of its script.
+label=ai.novavero.nova-nix.store
+plist=/Library/LaunchDaemons/$label.plist
+support='/Library/Application Support/nova-nix'
+# The stem of the release's archive, the file that alone says there is an
+# install for every user, the shells whose login is checked, and the startup
+# files that are to hold the line of self install.
+if [ "$os" = Linux ]; then
+  stem=nova-nix-linux-x64
+  every_user=/etc/systemd/system/nova-nix-daemon.service
+  shells=(sh bash zsh fish)
+  line_files=(.profile .bashrc zsh/.zshenv .zshenv .zprofile zsh/.zprofile)
+else
+  stem=nova-nix-macos-arm64
+  every_user=/Library/LaunchDaemons/ai.novavero.nova-nix.daemon.plist
+  shells=(sh bash zsh)
+  # /etc/zprofile would put what .zshenv adds to PATH last.
+  line_files=(.profile .bashrc .zprofile zsh/.zprofile)
+fi
 
 fail() {
   echo "::error::$*"
@@ -31,9 +49,10 @@ fail() {
 }
 
 [ ! -e /nix ] || fail "this machine has a /nix, which the check would remove"
-[ ! -e "$unit" ] || fail "this machine has $unit, which the check would remove"
+[ ! -e "$every_user" ] || fail "this machine has $every_user, which the check would remove"
 
-work=$(mktemp -d)
+# By its real path: a Mac's temporary folder is behind a link.
+work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/from/$stem" "$work/home/zsh"
@@ -42,12 +61,14 @@ cp -R "$release/." "$work/from/$stem"
 # notices stand in for the generated ones.
 while read -r document; do cp "$document" "$work/from/$stem/"; done <.github/executables/documents.txt
 echo notices >"$work/from/$stem/THIRD-PARTY-NOTICES.txt"
-.github/executables/linux-programs.sh "$work/from/$stem"
-# Real shells, to read the startup files and the release's scripts.
-sudo apt-get install -y -qq --no-install-recommends zsh fish
+if [ "$os" = Linux ]; then
+  .github/executables/linux-programs.sh "$work/from/$stem"
+  # Real shells, to read the startup files and the release's scripts.
+  sudo apt-get install -y -qq --no-install-recommends zsh fish
+fi
 chmod +x "$work/from/$stem/bin/"*
 tar -C "$work/from" -czf "$work/from/$stem.tar.gz" "$stem"
-(cd "$work/from" && sha256sum "$stem.tar.gz" >SHA256SUMS)
+(cd "$work/from" && shasum -a 256 "$stem.tar.gz" >SHA256SUMS)
 curl -fsSL --retry 3 -o "$work/install.sh" "$installer_url"
 
 export HOME="$work/home" ZDOTDIR="$work/home/zsh"
@@ -73,25 +94,87 @@ install_and_build() {
   sh "$work/install.sh" --from "$work/from"
   build
   local file
-  for file in "${startup[@]/#/$HOME/}" "$HOME/.zshenv" "$fish_file"; do
-    [ "$(grep -c '# added by the nova-nix installer$' "$file")" = 2 ] || fail "the installer did not add its lines to $file"
+  for file in "${startup[@]/#/$HOME/}" "$HOME/.zshenv"; do
+    [ "$(grep -c "$mark\$" "$file")" = 2 ] || fail "the installer did not add its lines to $file"
   done
+  if [ "$os" = Linux ]; then
+    [ "$(grep -c "$mark\$" "$fish_file")" = 2 ] || fail "the installer did not add its lines to $fish_file"
+  fi
 }
 
-# Every startup file holds the line of self install, once, and none of the
-# script's.
+# Every startup file that self install writes holds its line, once, and none of
+# the script's.
 our_line_only() {
   local file
-  for file in "${startup[@]/#/$HOME/}" "$HOME/.zshenv" "$HOME/.zprofile" "$ZDOTDIR/.zprofile"; do
+  for file in "${line_files[@]/#/$HOME/}"; do
     grep -qxF -e "$line" "$file" || fail "$file lacks the line of self install"
     [ "$(grep -c "$mark\$" "$file")" = 1 ] || fail "$file holds another of the installer's lines"
   done
-  [ "$(grep -c "$mark\$" "$fish_file")" = 1 ] || fail "$fish_file does not hold one line"
+  if [ "$os" = Linux ]; then
+    [ "$(grep -c "$mark\$" "$fish_file")" = 1 ] || fail "$fish_file does not hold one line"
+  fi
 }
 
-# /nix is the user's.
+# One field of what diskutil says of a volume of macOS.
+volume_field() {
+  diskutil info -plist "$1" | plutil -extract "$2" raw -o - -
+}
+
+# How many volumes have the store's label.
+labelled_volumes() {
+  diskutil apfs list | grep -c 'nova-nix Store' || true
+}
+
+# /nix is the user's, and on macOS a volume that is mounted again at boot.
 nix_is_ours() {
-  [ "$(stat -c '%u %a' /nix)" = "$(id -u) 755" ] || fail "/nix is not this user's with mode 755"
+  if [ "$os" = Linux ]; then
+    [ "$(stat -c '%u %a' /nix)" = "$(id -u) 755" ] || fail "/nix is not this user's with mode 755"
+  else
+    [ "$(stat -f '%u %Lp' /nix)" = "$(id -u) 755" ] || fail "/nix is not this user's with mode 755"
+    [ "$(volume_field /nix VolumeName)" = 'nova-nix Store' ] || fail "the store's volume is not mounted at /nix"
+    [ "$(grep -c ' /nix apfs rw,noatime,noauto,nobrowse,nosuid,owners$' /etc/fstab)" = 1 ] || fail "fstab does not name the volume"
+    sudo launchctl print "system/$label" >/dev/null || fail "the boot job is not loaded"
+    [ -x "$support/nova-nix-mount" ] || fail "the boot job has no script"
+  fi
+}
+
+# Nothing of what mounts the store's volume is there.
+no_records() {
+  [ ! -e "$plist" ] || fail "$plist is still there"
+  [ ! -e "$support" ] || fail "$support is still there"
+  [ ! -e /etc/synthetic.d/nova-nix ] || fail "the synthetic file is still there"
+  if grep -qx nix /etc/synthetic.conf 2>/dev/null; then
+    fail "synthetic.conf still makes /nix"
+  fi
+  if grep -q ' /nix ' /etc/fstab 2>/dev/null; then
+    fail "fstab still mounts /nix"
+  fi
+}
+
+# Nothing is left of the store.  macOS keeps the empty /nix until a restart.
+store_gone() {
+  if [ "$os" = Linux ]; then
+    [ ! -e /nix ] || fail "/nix is still there"
+  else
+    [ -d /nix ] || fail "/nix is gone before a restart"
+    [ -z "$(ls -A /nix)" ] || fail "/nix is not empty"
+    [ "$(labelled_volumes)" = 0 ] || fail "a volume of the store is still there"
+    no_records
+  fi
+}
+
+# Remove a store that no installed program is there to remove.
+remove_store() {
+  if [ "$os" = Linux ]; then
+    if [ -e /nix/store ]; then
+      chmod -R u+w /nix/store
+      rm -rf /nix/store
+    fi
+    sudo rmdir /nix
+  else
+    "$release_program" self uninstall --remove-store --yes
+  fi
+  store_gone
 }
 
 # The files that were there are the same bytes, and those an install made are
@@ -107,8 +190,75 @@ startup_as_before() {
   [ ! -e "$fish_file" ] || fail "$fish_file is still there"
 }
 
+# Every file below the folders given, but for what macOS keeps on a volume by
+# itself.
+files_below() {
+  if [ "$os" = Linux ]; then
+    find "$@" -printf '%p %y %m %s %l\n' | sort
+  else
+    find "$@" -mindepth 1 \( -name .Trashes -o -name .fseventsd -o -name .Spotlight-V100 -o -name .TemporaryItems \) -prune \
+      -o -exec stat -f '%N %HT %p %z %Y' {} + | sort
+  fi
+}
+
 snapshot() {
-  find /nix "$HOME" -printf '%p %y %m %s %l\n' | sort
+  files_below /nix "$HOME"
+}
+
+# A file of the installer's lines that an update of macOS removed, a volume that
+# is in use where it has to move from, and a volume with the store's label that
+# is not the user's.
+check_volume() {
+  "$release_program" self install --yes
+  nix_is_ours
+  sudo launchctl bootout "system/$label"
+  sudo rm /etc/fstab /etc/synthetic.d/nova-nix "$plist"
+  "$release_program" self install --yes
+  nix_is_ours
+
+  local uuid holder said
+  uuid=$(volume_field /nix VolumeUUID)
+  echo held >/nix/held
+  sudo diskutil unmount /nix
+  mkdir "$work/elsewhere"
+  sudo diskutil mount -mountPoint "$work/elsewhere" "$uuid"
+  tail -f "$work/elsewhere/held" >/dev/null &
+  holder=$!
+  if said=$("$release_program" self install --yes 2>&1); then
+    fail "a volume in use was moved"
+  fi
+  [[ $said == *"tail (process $holder)"* ]] || fail "the holder of the volume is not named: $said"
+  kill "$holder"
+  wait "$holder" || true
+  "$release_program" self install --yes
+  nix_is_ours
+  [ "$(cat /nix/held)" = held ] || fail "the volume lost its file"
+  "$nova_nix" self uninstall --remove-store --yes
+  store_gone
+
+  local container device other before
+  container=$(volume_field / APFSContainerReference)
+  device=$(sudo diskutil apfs addVolume "$container" 'Case-sensitive APFS' 'nova-nix Store' -nomount |
+    awk '/^Created new APFS Volume / { print $5 }')
+  other=$(volume_field "$device" VolumeUUID)
+  mkdir "$work/other"
+  sudo diskutil mount -mountPoint "$work/other" "$other"
+  echo theirs | sudo tee "$work/other/data" >/dev/null
+  sudo diskutil unmount "$work/other"
+  before=$(snapshot)
+  if "$release_program" self install --yes; then
+    fail "root's volume that holds a file was taken"
+  fi
+  if "$release_program" self uninstall --remove-store --yes; then
+    fail "root's volume that holds a file was not refused to an uninstall"
+  fi
+  [ "$before" = "$(snapshot)" ] || fail "a refused run changed something"
+  no_records
+  [ "$(labelled_volumes)" = 1 ] || fail "the refused volume is not there alone"
+  sudo diskutil mount -mountPoint "$work/other" "$other"
+  [ "$(cat "$work/other/data")" = theirs ] || fail "the refused volume was changed"
+  sudo diskutil unmount "$work/other"
+  sudo diskutil apfs deleteVolume "$other"
 }
 
 # Over nothing, from the unpacked release.
@@ -122,50 +272,63 @@ again=$("$nova_nix" self install --yes)
 build
 
 # A login shell of each kind finds nova-nix and the profile's programs.
-for shell in sh bash zsh fish; do
+for shell in "${shells[@]}"; do
   found=$(env -i HOME="$HOME" ZDOTDIR="$ZDOTDIR" PATH=/usr/bin:/bin "$shell" -lc 'command -v nova-nix; command -v checked' || true)
   [ "$found" = "$nova_nix"$'\n'"$HOME/.nix-profile/bin/checked" ] || fail "a login shell of $shell found: $found"
 done
 
 "$nova_nix" self uninstall --remove-store --yes
-[ ! -e /nix ] || fail "/nix is still there"
+store_gone
 startup_as_before
 
-# A /nix of root's that others can write is refused.
-sudo mkdir -m 0777 /nix
-before=$(snapshot)
-if "$release_program" self install --yes; then
-  fail "a /nix that others can write was not refused"
+if [ "$os" = Linux ]; then
+  # A /nix of root's that others can write is refused.
+  sudo mkdir -m 0777 /nix
+  before=$(snapshot)
+  if "$release_program" self install --yes; then
+    fail "a /nix that others can write was not refused"
+  fi
+  [ "$before" = "$(snapshot)" ] || fail "a refused install changed something"
+  sudo rmdir /nix
+
+  # Over a /nix that root made and left empty.
+  sudo mkdir -m 0755 /nix
+  "$release_program" self install --yes
+  nix_is_ours
+  "$nova_nix" self uninstall --remove-store --yes
+  store_gone
+  startup_as_before
+else
+  check_volume
+  startup_as_before
 fi
-[ "$before" = "$(snapshot)" ] || fail "a refused install changed something"
-sudo rmdir /nix
-
-# Over a /nix that root made and left empty.
-sudo mkdir -m 0755 /nix
-"$release_program" self install --yes
-nix_is_ours
-"$nova_nix" self uninstall --remove-store --yes
-[ ! -e /nix ] || fail "/nix is still there"
-startup_as_before
 
 install_and_build
 before=$(snapshot)
 "$nova_nix" self uninstall --remove-store --dry-run
 [ "$before" = "$(snapshot)" ] || fail "a dry run changed something"
 
-# The unit file alone says there is an install for every user, whose store this
-# is.
-sudo mkdir -p "$(dirname "$unit")"
-sudo touch "$unit"
+# Its file alone says there is an install for every user, whose store this is.
+sudo mkdir -p "$(dirname "$every_user")"
+sudo touch "$every_user"
 if "$nova_nix" self uninstall --remove-store --yes; then
-  sudo rm "$unit"
+  sudo rm "$every_user"
   fail "the store of an install for every user was not refused"
 fi
-sudo rm "$unit"
+sudo rm "$every_user"
+[ "$before" = "$(snapshot)" ] || fail "a refused uninstall changed something"
+
+# Its database alone says that upstream Nix manages the store too.
+mkdir -p /nix/var/nix/db
+touch /nix/var/nix/db/db.sqlite
+if "$nova_nix" self uninstall --remove-store --yes; then
+  fail "a store that upstream Nix manages too was not refused"
+fi
+rm -r /nix/var
 [ "$before" = "$(snapshot)" ] || fail "a refused uninstall changed something"
 
 "$nova_nix" self uninstall --remove-store --yes
-[ ! -e /nix ] || fail "/nix is still there"
+store_gone
 [ ! -e "$HOME/.nova-nix" ] || fail "$HOME/.nova-nix is still there"
 [ ! -L "$HOME/.nix-profile" ] || fail "$HOME/.nix-profile is still there"
 startup_as_before
@@ -177,16 +340,15 @@ package=$(readlink -f "$HOME/.nix-profile/bin/checked")
 [ ! -e "$HOME/.nova-nix" ] || fail "$HOME/.nova-nix is still there"
 [ -e "$package" ] || fail "the store is gone"
 startup_as_before
-chmod -R u+w /nix/store
-rm -rf /nix/store
-sudo rmdir /nix
+remove_store
 
 # Over an install of the script's, whose lines go and whose store stays.
 install_and_build
-before=$(find /nix -printf '%p %y %m %s %l\n' | sort)
+before=$(files_below /nix)
 "$release_program" self install --yes
+nix_is_ours
 our_line_only
-[ "$before" = "$(find /nix -printf '%p %y %m %s %l\n' | sort)" ] || fail "an install over the script's changed the store"
+[ "$before" = "$(files_below /nix)" ] || fail "an install over the script's changed the store"
 "$nova_nix" self uninstall --remove-store --yes
 startup_as_before
 
@@ -196,4 +358,4 @@ nix_is_ours
 [ ! -e "$HOME/.nova-nix" ] || fail "--store-only installed the program"
 again=$("$release_program" self install --store-only --yes)
 [[ $again == *"nothing was changed"* ]] || fail "a second --store-only said: $again"
-sudo rmdir /nix
+remove_store
