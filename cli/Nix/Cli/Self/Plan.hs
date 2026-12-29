@@ -11,6 +11,11 @@ module Nix.Cli.Self.Plan
     Scope (..),
     Asked (..),
 
+    -- * The part that is root's on macOS
+    StorePart (..),
+    storePartArguments,
+    storePartFailed,
+
     -- * Whether a system is served
     systemRefusal,
 
@@ -55,6 +60,7 @@ where
 import Data.List.NonEmpty (NonEmpty, toList)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Word (Word32)
 import Nix.Cli.Self.Run (Ended (..), Machine, Rights)
 import System.Exit (ExitCode (..))
 
@@ -78,6 +84,25 @@ data Scope
     WholeInstall !Audience
   deriving (Eq, Show)
 
+-- | What of the store's volume on macOS is done as root, for one user.
+data StorePart = SetUpStore | TakeDownStore
+  deriving (Eq, Show)
+
+-- | The arguments that have the program do root's part alone, for the user
+-- with this id, without asking.
+storePartArguments :: StorePart -> Word32 -> [String]
+storePartArguments part user =
+  ["self"] <> command <> ["--owner", show user, "--yes"]
+  where
+    command = case part of
+      SetUpStore -> ["install", "--store-only"]
+      TakeDownStore -> ["uninstall", "--remove-store"]
+
+-- | The status root's part ends with where it was refused or failed, having
+-- said why.  It tells that from a failure of @sudo@, which ends with 1.
+storePartFailed :: Int
+storePartFailed = 3
+
 -- | What a command that installs or removes is asked for.
 data Asked
   = ToInstall !Scope
@@ -90,7 +115,7 @@ systemRefusal :: String -> Asked -> Maybe Text
 systemRefusal system asked = case asked of
   ToInstall (WholeInstall EveryUser) -> instead "install does not install for every user" (posixScript <> " with --daemon")
   ToUninstall EveryUser -> instead "uninstall does not remove the install for every user" (posixScriptUninstall <> " --daemon")
-  _ | system == "linux" -> Nothing
+  _ | system `elem` ["linux", "darwin"] -> Nothing
   ToInstall StoreOnly -> instead installsHere (posixScript <> " with --store-only")
   ToInstall (WholeInstall OneUser) -> instead installsHere posixScript
   ToUninstall OneUser -> instead "uninstall does not remove an install on this system" posixScriptUninstall

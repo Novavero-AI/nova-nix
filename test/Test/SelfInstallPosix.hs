@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
 
--- | @nova-nix self install@ on Linux: the plans and their words
+-- | @nova-nix self install@ on Linux and macOS: the plans and their words
 -- ("Nix.Cli.Self.Posix.InstallPlan"), the line in the startup files
 -- ("Nix.Cli.Self.StartupFile"), and on POSIX the steps themselves
 -- ("Nix.Cli.Self.Posix.Install") and the release's scripts, on folders of the
@@ -20,7 +20,7 @@ import Data.Version (makeVersion)
 import Nix.Cli.Exchange (InstallState (..), ProgramFound (..))
 import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), Scope (..), SelfPlan (..), systemRefusal)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, installPlan, planNotes, planSteps, selfPlan)
-import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), installerLine, installerLines, startupFiles, withInstallerLine, withoutInstallerLines)
+import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), ZshReads (..), installerLine, installerLines, startupFiles, withInstallerLine, withoutInstallerLines)
 import Nix.Store.TreeWalk (TreeKind (..))
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
@@ -39,6 +39,7 @@ import qualified Nix.Cli.Self.Posix.Plan as Uninstalling
 import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
 import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
+import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.Temp as Temp
@@ -120,12 +121,13 @@ plans =
 applied :: Found -> Step -> Found
 applied found = \case
   MakeNixRoot _ -> found {foundStore = Standing []}
+  SetUpVolume -> found {foundStore = Standing []}
   PlaceRelease {} -> withInstall (\there -> there {installPlace = HoldsInstall}) found
   WriteStartupLine written -> withInstall (\there -> there {installStartup = filter (/= written) (installStartup there)}) found
 
 genFound :: QC.Gen Found
 genFound = do
-  store <- QC.elements [ToMake, Standing [], UpstreamManaged "why"]
+  store <- QC.elements [ToMake, VolumeToSetUp, Standing [], UpstreamManaged "why"]
   startup <- QC.sublistOf [profile, fishFile]
   there <- QC.elements [NoFolder, EmptyFolder, HoldsInstall]
   pure (withInstall (\install -> install {installStartup = startup, installPlace = there}) fresh {foundStore = store})
@@ -201,12 +203,12 @@ testSelfInstallPosix = do
                 alone "u" ["v"] accounts,
                 alone "u" [] (("w", 5) : accounts)
               ],
-      runTest "only Linux, and never for every user" $
+      runTest "Linux and macOS, and never for every user" $
         assertEqual
           "refused"
-          [False, False, True, True, True]
+          [False, False, True, False, False, True]
           [ isJust (systemRefusal system (ToInstall scope))
-          | (system, scope) <- [("linux", WholeInstall OneUser), ("linux", StoreOnly), ("linux", WholeInstall EveryUser), ("darwin", WholeInstall OneUser), ("darwin", StoreOnly)]
+          | (system, scope) <- [("linux", WholeInstall OneUser), ("linux", StoreOnly), ("linux", WholeInstall EveryUser), ("darwin", WholeInstall OneUser), ("darwin", StoreOnly), ("freebsd", StoreOnly)]
           ],
       runTest "whose a node is" $
         let node = Node
@@ -245,7 +247,12 @@ testSelfInstallPosix = do
         assertEqual
           "written"
           [Always, WhereThere, WhereThere, WhereThere, WithShell "zsh", WithShell "zsh", WithShell "fish"]
-          (map startupWritten (startupFiles "/h" Nothing Nothing))
+          (map startupWritten (startupFiles BothZshFiles "/h" Nothing Nothing)),
+      runTest "on macOS zsh's .zshenv is only looked in" $
+        assertEqual
+          "written"
+          [Always, WhereThere, WhereThere, WhereThere, Never, WithShell "zsh", WithShell "fish"]
+          (map startupWritten (startupFiles ZprofileAlone "/h" Nothing Nothing))
     ]
 
 #if !defined(mingw32_HOST_OS)
@@ -289,7 +296,7 @@ unpacked base = do
   writeNode (base </> "home/.bashrc") ("export A=1\n" <> BS.concat (map (<> "\n") (drop 1 (installerLines PosixShell))))
   writeNode (base </> "home/.bash_login") "no newline"
 
-placesIn :: Scope -> FilePath -> FilePath -> (FilePath -> [String] -> IO Bool) -> IO Install.Places
+placesIn :: Scope -> FilePath -> FilePath -> (FilePath -> [String] -> IO ExitCode) -> IO Install.Places
 placesIn scope base running runs = do
   user <- User.getEffectiveUserID
   let home = base </> "home"
@@ -298,13 +305,14 @@ placesIn scope base running runs = do
       { Install.placeCommon =
           Uninstall.CommonPlaces
             { Uninstall.placeHome = home,
-              Uninstall.placeStartup = startupFiles home (Just (home </> "z")) Nothing,
+              Uninstall.placeStartup = startupFiles BothZshFiles home (Just (home </> "z")) Nothing,
               Uninstall.placeStoreDir = base </> "nix" </> "store",
               Uninstall.placeEveryUser = [base </> "unit"],
               Uninstall.placeProgram = running,
               Uninstall.placeUser = user,
               Uninstall.placeRootUser = user + 1,
-              Uninstall.placeRun = runs
+              Uninstall.placeRun = runs,
+              Uninstall.placeVolume = Nothing
             },
         Install.placeScope = scope,
         Install.placeShells = ["zsh", "fish"],
@@ -337,7 +345,7 @@ installIn rootGiven count scope changed running base = do
   said <- newIORef []
   places <- placesIn scope base running $ \command arguments -> do
     modifyIORef' ran (<> [(command, arguments)])
-    if rootGiven then folder (base </> "nix") >> pure True else pure False
+    if rootGiven then folder (base </> "nix") >> pure ExitSuccess else pure (ExitFailure 1)
   machine <- Install.machineAt (\line -> modifyIORef' said (<> [line])) (changed places)
   found <- machineLook machine ()
   (planned, notes, finished) <- case installPlan found of
@@ -436,7 +444,7 @@ testSelfInstallPosixIO = do
         writeNode (base </> "home/.bashrc") "export A=1\n"
         _ <- wholly (WholeInstall OneUser) (released base) base
         let home = base </> "home"
-        places <- placesIn (WholeInstall OneUser) base (installedProgram base) (\_ _ -> pure False)
+        places <- placesIn (WholeInstall OneUser) base (installedProgram base) (\_ _ -> pure (ExitFailure 1))
         machine <-
           Uninstall.machineAt
             (\_ -> pure ())
@@ -503,7 +511,7 @@ testSelfInstallPosixIO = do
             `andThen` assertEqual "a plain file" True (refused (StoreRefused NotAFolder nix) file),
       runTestM "a root's command that says yes and does nothing fails the step" . onFolder $ \base -> do
         folder (base </> "home")
-        outcome <- installIn True maxBound StoreOnly (inCommon (\common -> common {Uninstall.placeRun = \_ _ -> pure True})) (released base) base
+        outcome <- installIn True maxBound StoreOnly (inCommon (\common -> common {Uninstall.placeRun = \_ _ -> pure ExitSuccess})) (released base) base
         pure (assertEqual "ended" (Just (Stopped [] (MakeNixRoot (base </> "nix")) (T.pack (base </> "nix") <> " is still not yours") [])) (outEnded outcome)),
       runTestM "a read-only and a dangling startup file are left, with what to add to PATH" . onFolder $ \base -> do
         unpacked base

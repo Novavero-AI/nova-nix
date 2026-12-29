@@ -1,6 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | What @nova-nix self install@ does on Linux, given what it found: the
+-- | What @nova-nix self install@ does on Linux and macOS, given what it found: the
 -- steps, the reasons to refuse, and the words for both.  Nothing here touches
 -- a machine ("Nix.Cli.Self.Posix.Install" does), so every case is a value.
 --
@@ -115,6 +115,10 @@ data StoreFound
   | -- | The folder is there, with the first node of each flaw it and the store
     -- have, which is none where they are the user's.
     Standing ![(Flaw, FilePath)]
+  | -- | The volume of macOS has to be set up, which root does.
+    VolumeToSetUp
+  | -- | Why that cannot be.
+    VolumeRefused !(NonEmpty Text)
   deriving (Eq, Show)
 
 -- | What a look found of the install, where more than the store is asked for.
@@ -155,6 +159,8 @@ data Step
   = -- | Make the folder that holds the store, or take root's empty one, which
     -- takes root.
     MakeNixRoot !FilePath
+  | -- | Root's part for the store's volume on macOS.
+    SetUpVolume
   | -- | Put the release of this version, from the first folder, in the
     -- install's folder.
     PlaceRelease !Version !FilePath !FilePath
@@ -186,6 +192,7 @@ data Refusal
   = HomeOfAnother !FilePath
   | InstalledForEveryUser
   | StoreRefused !Flaw !FilePath
+  | VolumeRefusal !Text
   | -- | The install's place holds something else.
     NotAnInstall !FilePath
   | -- | The program, at this path, is no program of a release to install.
@@ -203,6 +210,7 @@ installPlan found = maybe (Right (Plan steps notes storeDir (installVersion <$> 
     install = foundInstall found
     steps =
       [MakeNixRoot (takeDirectory storeDir) | foundStore found == ToMake]
+        <> [SetUpVolume | foundStore found == VolumeToSetUp]
         <> maybe [] placing install
         <> maybe [] (map WriteStartupLine . installStartup) whole
     -- An installed program that lacks files of its release has no script for
@@ -213,6 +221,7 @@ installPlan found = maybe (Right (Plan steps notes storeDir (installVersion <$> 
       [HomeOfAnother (foundHome found) | not (foundOwnHome found)]
         <> [InstalledForEveryUser | foundEveryUser found]
         <> [StoreRefused flaw path | Standing flaws <- [foundStore found], (flaw, path) <- flaws]
+        <> [VolumeRefusal why | VolumeRefused whys <- [foundStore found], why <- toList whys]
         <> maybe [] installRefusals install
     installRefusals there =
       [NotAnInstall (installRoot there) | installPlace there == HoldsSomethingElse]
@@ -247,6 +256,7 @@ pathFolders home root = T.pack (home </> ".nix-profile" </> binFolder) <> " and 
 describeStep :: Step -> Text
 describeStep = \case
   MakeNixRoot root -> "make " <> T.pack root <> " yours, for the store, which takes root"
+  SetUpVolume -> "set up an APFS volume of its own for your store at /nix, which takes root"
   PlaceRelease version _ root -> "put " <> releaseName version <> " in " <> T.pack root
   WriteStartupLine (StartupFile path _ _) -> "have " <> T.pack path <> " put nova-nix and your profile on PATH"
 
@@ -262,6 +272,7 @@ refusalText = \case
       OpenToOthers -> " can be changed by other accounts"
       Unwritable -> " cannot be written by you, its owner"
       Unreadable -> " cannot be read, so whose it is cannot be told"
+  VolumeRefusal why -> why
   NotAnInstall root -> T.pack root <> " exists and does not hold a nova-nix install; move it away, then run this again"
   NoRelease program -> T.pack program <> " is not the installed program, nor the program of a release unpacked elsewhere; " <> unpack
   IncompleteRelease from lacking -> "the release in " <> T.pack from <> " lacks " <> T.intercalate ", " (map T.pack (toList lacking)) <> "; " <> unpack

@@ -2,7 +2,7 @@
 
 -- | What @nova-nix self uninstall@ runs on: a Windows machine
 -- (@Nix.Cli.Self.Windows@) or a POSIX one (@Nix.Cli.Self.Posix@), of which
--- only Linux is served.
+-- Linux and macOS are served.
 module Nix.Cli.Self.Uninstall
   ( uninstallOn,
     selfDeleteFinish,

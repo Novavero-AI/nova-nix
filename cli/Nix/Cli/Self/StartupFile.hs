@@ -6,6 +6,7 @@
 module Nix.Cli.Self.StartupFile
   ( Dialect (..),
     StartupFile (..),
+    ZshReads (..),
     startupFiles,
     Written (..),
     lineMark,
@@ -35,30 +36,36 @@ data StartupFile = StartupFile
   }
   deriving (Eq, Show)
 
+-- | Which of zsh's startup files an install writes.  On macOS @\/etc\/zprofile@
+-- runs @path_helper@ after @.zshenv@, which puts what was there last, so the
+-- line goes in @.zprofile@ alone.
+data ZshReads = BothZshFiles | ZprofileAlone
+  deriving (Eq, Show)
+
 -- | Every startup file the installer may have written to, given the home
 -- folder, @ZDOTDIR@ and @XDG_CONFIG_HOME@, an empty variable being unset.
-startupFiles :: FilePath -> Maybe FilePath -> Maybe FilePath -> [StartupFile]
-startupFiles home zdotdir configHome =
+startupFiles :: ZshReads -> FilePath -> Maybe FilePath -> Maybe FilePath -> [StartupFile]
+startupFiles zsh home zdotdir configHome =
   nubOrdOn
     startupPath
     ( [posix Always (home </> profileFile)]
         <> [posix WhereThere (home </> file) | file <- [".bash_profile", ".bash_login", ".bashrc"]]
-        <> [posix (WithShell "zsh") (folder </> file) | folder <- home : maybeToList (set zdotdir), file <- zshFiles]
+        <> [posix (zshWritten file) (folder </> file) | folder <- home : maybeToList (set zdotdir), file <- [zshenv, ".zprofile"]]
     )
     <> [StartupFile (fromMaybe (home </> ".config") (set configHome) </> "fish" </> "conf.d" </> "nova-nix.fish") Fish (WithShell "fish")]
   where
     posix written path = StartupFile path PosixShell written
+    zshenv = ".zshenv"
+    zshWritten file
+      | file == zshenv && zsh == ZprofileAlone = Never
+      | otherwise = WithShell "zsh"
     set = \case
       Just "" -> Nothing
       named -> named
 
--- | The file of every login shell but those with a login file of their own,
--- and the files zsh reads.
+-- | The file of every login shell but those with a login file of their own.
 profileFile :: FilePath
 profileFile = ".profile"
-
-zshFiles :: [FilePath]
-zshFiles = [".zshenv", ".zprofile"]
 
 -- | When an install writes to a startup file.
 data Written
@@ -68,6 +75,8 @@ data Written
     WhereThere
   | -- | Where the shell of this name is installed.
     WithShell !String
+  | -- | Never: an uninstall alone looks in it.
+    Never
   deriving (Eq, Show)
 
 -- | What the installer ends its lines with.

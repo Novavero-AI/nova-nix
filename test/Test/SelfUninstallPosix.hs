@@ -2,7 +2,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | @nova-nix self uninstall@ on Linux: the plans and their words
+-- | @nova-nix self uninstall@ on Linux and macOS: the plans and their words
 -- ("Nix.Cli.Self.Posix.Plan"), the startup files' lines
 -- ("Nix.Cli.Self.StartupFile"), and on POSIX the steps themselves
 -- ("Nix.Cli.Self.Posix") on folders of the test's own.
@@ -17,7 +17,7 @@ import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
 import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), SelfPlan (..), StoreFate (..), systemRefusal)
 import Nix.Cli.Self.Posix.Plan
-import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), installerLine, installerLines, startupFiles, strayLines, withoutInstallerLines)
+import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), ZshReads (..), installerLine, installerLines, startupFiles, strayLines, withoutInstallerLines)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket, try)
@@ -30,6 +30,7 @@ import Nix.Cli.Self.Posix (CommonPlaces (..), Places (..), machineAt)
 import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
 import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
+import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (..), tryLockFile, unlockFile)
 import System.FilePath (takeDirectory, (</>))
 import qualified System.Posix.Files as Posix
@@ -61,6 +62,7 @@ installed =
       foundStore = True,
       foundNixRoot = NixRootGoes,
       foundStoreRefusals = [],
+      foundVolume = NoVolumeRemoval,
       foundStartup = [profile, fishFile],
       foundStartupNotes = [],
       foundRunsFromStore = False
@@ -92,6 +94,21 @@ plans =
       installed {foundOwnHome = False, foundOwn = HoldsSomethingElse, foundStoreRefusals = ["a", "b"], foundRunsFromStore = True},
       Left [HomeOfAnother "/home/u", NotAnInstall "/home/u/.nova-nix", StoreRefused "a", StoreRefused "b", RunsFromStore]
     ),
+    ( "on macOS root goes first, and the volume takes the store",
+      RemoveStore,
+      installed {foundVolume = RemoveVolume "V" AtNix, foundNixRoot = NoNixRoot},
+      Right ([RemoveStoreVolume (Just ("V", AtNix)), RemoveUserState] <> lineSteps <> programSteps)
+    ),
+    ( "on macOS a store that is not on the volume is removed by the user",
+      RemoveStore,
+      bare {foundVolume = RemoveVolume "V" NotAtNix, foundStore = True},
+      Right [RemoveStoreVolume (Just ("V", NotAtNix)), RemoveStoreTree "/nix/store", RemoveUserState]
+    ),
+    ( "on macOS a store beside the records is removed by the user",
+      RemoveStore,
+      bare {foundVolume = RemoveRecords, foundStore = True},
+      Right [RemoveStoreVolume Nothing, RemoveStoreTree "/nix/store", RemoveUserState]
+    ),
     ("a store that stays is not judged", KeepStore, installed {foundStoreRefusals = ["a"], foundRunsFromStore = True}, Right (lineSteps <> programSteps))
   ]
 
@@ -101,6 +118,7 @@ plans =
 
 applied :: Found -> Step -> Found
 applied found = \case
+  RemoveStoreVolume _ -> found {foundVolume = NoVolumeRemoval, foundStore = foundStore found && not (takesStore (foundVolume found))}
   RemoveStoreTree _ -> found {foundStore = False}
   RemoveNixRoot _ -> found {foundNixRoot = NoNixRoot}
   RemoveUserState -> found
@@ -114,7 +132,8 @@ genFound = do
   store <- QC.arbitrary
   nixRoot <- QC.elements [NoNixRoot, NixRootGoes, NixRootStays "why"]
   startup <- QC.sublistOf [profile, fishFile]
-  pure installed {foundOwn = own, foundStore = store, foundNixRoot = nixRoot, foundStartup = startup}
+  volume <- QC.elements ([NoVolumeRemoval, RemoveRecords] <> map (RemoveVolume "V") [AtNix, NotAtNix])
+  pure installed {foundOwn = own, foundStore = store, foundNixRoot = nixRoot, foundStartup = startup, foundVolume = volume}
 
 -- | Cut a run off after any step, or within the last, and run it again.
 prop_runAgainEndsTheSame :: QC.Property
@@ -176,16 +195,22 @@ testSelfUninstallPosix = do
   putStrLn "self uninstall on Linux:"
   sequence
     [ runTest "plans" $ allFailures [assertEqual label expected (stepsOf fate found) | (label, fate, found, expected) <- plans],
+      runTest "the words for each volume that root removes" $
+        let removing = "delete nova-nix's volume V, with the store and everything else on it, and what mounts it, which takes root"
+         in assertEqual
+              "words"
+              [removing, removing <> "; it is not mounted at /nix now, and may be another macOS system's on this disk", "remove what mounts nova-nix's volume at /nix, which takes root"]
+              (map (describeStep . RemoveStoreVolume) [Just ("V", AtNix), Just ("V", NotAtNix), Nothing]),
       runTest "the notes are said in the question, in a dry run, at the end and where there is nothing to do" $
         let said found = either (const []) (lists . selfPlan) (uninstallPlan KeepStore found)
             lists :: SelfPlan Step () -> [[Text]]
             lists wording = [selfQuestion wording, selfNotes wording, selfFinished wording, selfNothing wording]
          in assertEqual "said" (replicate 4 True) (map (elem "x") (said installed {foundStartupNotes = ["x"]})),
       runTestM "a run cut short and run again ends where a whole one does" (quickly prop_runAgainEndsTheSame),
-      runTest "only Linux, for one user" $
+      runTest "Linux and macOS, for one user" $
         assertEqual
           "refused"
-          [False, True, True, True]
+          [False, True, False, True]
           (map (/= Nothing) [systemRefusal system (ToUninstall audience) | (system, audience) <- [("linux", OneUser), ("linux", EveryUser), ("darwin", OneUser), ("freebsd", OneUser)]]),
       runTest "what an install's folder is" $
         assertEqual
@@ -209,7 +234,7 @@ testSelfUninstallPosix = do
       runTest "a line with the mark that the installer does not write is named" $
         assertEqual "strays" ["x # added by the nova-nix installer"] (strayLines Fish (BS.intercalate "\n" (fishLines <> ["x # added by the nova-nix installer", "y"]))),
       runTest "the startup files" $
-        let paths zdotdir configHome = map startupPath (startupFiles "/h" zdotdir configHome)
+        let paths zdotdir configHome = map startupPath (startupFiles BothZshFiles "/h" zdotdir configHome)
             inHome = ["/h/.profile", "/h/.bash_profile", "/h/.bash_login", "/h/.bashrc", "/h/.zshenv", "/h/.zprofile"]
          in allFailures
               [ assertEqual "unset" (inHome <> ["/h/.config/fish/conf.d/nova-nix.fish"]) (paths Nothing (Just "")),
@@ -267,7 +292,7 @@ install base = do
   writeNode (home </> "z/.zshenv") (withLines shLines)
   writeNode (home </> ".config/fish/conf.d/nova-nix.fish") (mconcat (map (<> "\n") fishLines))
 
-placesIn :: FilePath -> (FilePath -> [String] -> IO Bool) -> IO Places
+placesIn :: FilePath -> (FilePath -> [String] -> IO ExitCode) -> IO Places
 placesIn base runs = do
   user <- User.getEffectiveUserID
   let home = base </> "home"
@@ -276,14 +301,15 @@ placesIn base runs = do
       { placeCommon =
           CommonPlaces
             { placeHome = home,
-              placeStartup = startupFiles home (Just (home </> "z")) Nothing,
+              placeStartup = startupFiles BothZshFiles home (Just (home </> "z")) Nothing,
               placeStoreDir = base </> "nix" </> "store",
               placeEveryUser = [base </> "unit", base </> "nix/var/nova-nix", base </> "nix/.nova-nix-daemon"],
               placeProgram = home </> ".nova-nix/bin/nova-nix",
               placeUser = user,
               -- Not the test's user, so what takes root goes through sudo.
               placeRootUser = user + 1,
-              placeRun = runs
+              placeRun = runs,
+              placeVolume = Nothing
             },
         placeFetches = home </> ".cache/nova-nix",
         placeDownloads = home </> ".cache/nix",
@@ -309,7 +335,7 @@ uninstallIn rootGiven changed fate base = do
   ran <- newIORef []
   places <- placesIn base $ \program arguments -> do
     modifyIORef' ran (<> [(program, arguments)])
-    if rootGiven then Dir.removeDirectory (base </> "nix") >> pure True else pure False
+    if rootGiven then Dir.removeDirectory (base </> "nix") >> pure ExitSuccess else pure (ExitFailure 1)
   machine <- machineAt (\line -> modifyIORef' said (<> [line])) (changed places)
   found <- machineLook machine fate
   (result, notes) <- case uninstallPlan fate found of
@@ -343,7 +369,7 @@ snapshot path = do
 cutShort :: Int -> (FilePath -> (Text -> IO ()) -> Places -> [Step] -> IO a) -> IO a
 cutShort count check = onFolder $ \base -> do
   install base
-  places <- placesIn base (\_ _ -> Dir.removeDirectory (base </> "nix") >> pure True)
+  places <- placesIn base (\_ _ -> Dir.removeDirectory (base </> "nix") >> pure ExitSuccess)
   let quiet _ = pure ()
   machine <- machineAt quiet places
   found <- machineLook machine RemoveStore
