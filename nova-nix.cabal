@@ -544,8 +544,9 @@ library cli
   exposed-modules:
     Nix.Cli.Args
     Nix.Cli.Console
+    Nix.Cli.Daemon.Command
+    Nix.Cli.Daemon.Posix.InstallPlan
     Nix.Cli.Daemon.Posix.Plan
-    Nix.Cli.Daemon.Uninstall
     Nix.Cli.Exchange
     Nix.Cli.Missing
     Nix.Cli.Reference
@@ -603,7 +604,8 @@ library cli
         Win32             >= 2.12 && < 2.15
   else
     -- cbits/nn_handback.c reads and gives away an entry of a folder held
-    -- open, for the store that daemon uninstall hands back
+    -- open, for the store that daemon install takes and daemon uninstall
+    -- hands back
     -- (Nix.Cli.Daemon.Posix).
     exposed-modules:
         Nix.Cli.Daemon.Posix
@@ -734,6 +736,7 @@ test-suite nova-nix-test
     Test.DaemonService
     Test.DaemonServiceInstall
     Test.DaemonStore
+    Test.DaemonInstallPosix
     Test.DaemonUninstallPosix
     Test.Derivation
     Test.DerivationShow
@@ -857,6 +860,9 @@ test-suite nova-nix-test
   -- an account's password through secur32;
   -- elsewhere the store metadata tests read lstat (NodeStatus): a node's
   -- group and other bits, and a symlink's own time.
+  if !os(windows)
+    other-modules:    Test.DaemonTree
+
   if os(windows)
     c-sources:
         test/cbits/nn_test_dacl.c

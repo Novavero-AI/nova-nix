@@ -8,6 +8,10 @@
 module Test.DaemonUninstallPosix
   ( testDaemonUninstallPosix,
     testDaemonUninstallPosixIO,
+
+    -- * What the tests of the install use too
+    bare,
+    ourAccount,
   )
 where
 
@@ -20,20 +24,18 @@ import Nix.Cli.Daemon.Posix.Plan
 import Nix.Profile.Generation (Changes (..))
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (IOException, try)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Either (fromLeft)
-import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Traversable (for)
 import Nix.Cli.Daemon.Posix (Accounts (..), Places (..), lookAt, perform)
-import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath ((</>))
 import System.IO.Error (isUserError)
 import qualified System.Posix.Files as Posix
-import qualified System.Posix.Temp as Temp
 import qualified System.Posix.User as User
+import Test.DaemonTree (nodeAt, onFolder, otherGroup, placesIn, writeNode)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 #else
 import Test.Harness (allFailures, assertEqual, quickly, runTest, runTestM)
@@ -59,9 +61,9 @@ installed =
       foundOwner = Just installer,
       foundRootUser = 0,
       foundService = True,
-      foundRecord = Recorded,
+      foundRecord = RecordedInstalled,
       foundUsers = [(1, ourAccount 1), (2, ourAccount 2)],
-      foundGroup = Just (Group 30000 ["nixbld1", "nixbld2"]),
+      foundGroup = Just (Group 30000 ["nixbld1", "nixbld2"] ["nixbld1", "nixbld2"]),
       foundNix = Just (NixDir 0 0 0o755),
       foundLinks = [],
       foundUpstream = Nothing,
@@ -119,7 +121,7 @@ plans :: [(Text, Found, Either [Refusal] [Step])]
 plans =
   [ ("all of it, in order", installed, Right allSteps),
     ("nothing", bare, Right []),
-    ("an empty group and another's account are no install", bare {foundGroup = Just (Group 30000 []), foundUsers = [(1, Account 30001 30000 "Nix build user 1")], foundLinks = ["/nix"]}, Right []),
+    ("an empty group and another's account are no install", bare {foundGroup = Just (Group 30000 [] []), foundUsers = [(1, Account 30001 30000 "Nix build user 1")], foundLinks = ["/nix"]}, Right []),
     ("a unit alone", bare {foundService = True}, Right [MarkRemoving "/nix/.nova-nix-daemon", RemoveService, GiveNixDir "/nix" installer, RemoveRecord "/nix/.nova-nix-daemon"]),
     ( "cut short before the last step",
       bare {foundRecord = RecordedRemoving, foundNix = Just (NixDir 1000 1000 0o755)},
@@ -193,6 +195,7 @@ applied found = \case
   RemoveEmptyDir _ -> found {foundState = Nothing, foundVar = fmap (filter (/= "nix")) (foundVar found)}
   GiveNixDir _ owner -> found {foundNix = Just (NixDir (ownerUser owner) (ownerGroup owner) 0o755)}
   RemoveRecord _ -> found {foundRecord = NoRecord}
+  _ -> found
 
 genFound :: QC.Gen Found
 genFound = do
@@ -247,7 +250,7 @@ testDaemonUninstallPosix = do
       runTest "a group with a stranger in it, or of another id, is left" $
         allFailures
           [ assertEqual "steps" (Right (filter (/= RemoveGroup) allSteps)) (stepsOf installed {foundGroup = Just group})
-          | group <- [Group 30000 ["nixbld1", "nixbld2", "ada"], Group 999 ["nixbld1"]]
+          | group <- [Group 30000 ["nixbld1", "nixbld2", "ada"] [], Group 999 ["nixbld1"] []]
           ],
       runTestM "a run cut short and run again does the rest" (quickly prop_runAgainDoesTheRest),
       runTest "a mount that a walk would enter, or that a user can make, is refused" $
@@ -267,7 +270,7 @@ testDaemonUninstallPosix = do
                 assertEqual "a mount" [changes, "Left /nix/var/nix in place: it is a mount of its own."] (notesOf installed {foundOwnMounts = ["/nix/var/nix"]})
               ],
       runTest "the faults of a node: another's, a device, and a folder alone on another device" $
-        let fault = faultOf (handBackRule installer 0 [30001] 1) Nothing
+        let fault = faultOf (handBackRule installer 0 [30001] 1) "p" Nothing
          in allFailures
               [ assertEqual "root's" Nothing (fault folder),
                 assertEqual "a build user's" Nothing (fault folder {nodeUser = 30001}),
@@ -277,7 +280,7 @@ testDaemonUninstallPosix = do
                 assertEqual "a file elsewhere" Nothing (fault folder {nodeKind = File, nodeDevice = 9})
               ],
       runTest "what is another account's than the folder it is in may have been moved there" $
-        let under owner = faultOf (handBackRule owner 0 [30001] 1) . Just
+        let under owner = faultOf (handBackRule owner 0 [30001] 1) "p" . Just
             owners = folder {nodeUser = 1000}
             builders = folder {nodeUser = 30001}
          in allFailures
@@ -306,13 +309,13 @@ testDaemonUninstallPosix = do
           ["/nix/var", "/nix/var/nix"]
           (ownMounts "/nix" (mconcat ["1 0 8:1 / " <> point <> " rw - ext4 src rw\n" | point <- ["/nix", "/nix/var", "/nix/var/nix", "/nix/var/log"]])),
       runTest "who the store goes to" $
-        let asked user sudo = ownerAsked (Caller user sudo "/p q/nova-nix") MakeChanges
+        let asked user sudo = ownerAsked "uninstall" (Caller user sudo "/p q/nova-nix") MakeChanges
          in allFailures
               [ assertEqual "root itself" (Right 0) (asked 0 Nothing Nothing),
                 assertEqual "named" (Right 1000) (asked 0 (Just "1001") (Just 1000)),
                 assertEqual "sudo by root" (Right 0) (asked 0 (Just "0") Nothing),
-                assertEqual "sudo" (Left "under sudo, name the user the store goes to with --owner; run: sudo '/p q/nova-nix' daemon uninstall --owner 1000") (asked 0 (Just "1000") Nothing),
-                assertEqual "not root" (Left "this takes root; run: sudo '/p q/nova-nix' daemon uninstall --owner 1000 --dry-run") (ownerAsked (Caller 1000 Nothing "/p q/nova-nix") DryRun Nothing)
+                assertEqual "sudo" (Left "under sudo, name whose store it is with --owner; run: sudo '/p q/nova-nix' daemon uninstall --owner 1000") (asked 0 (Just "1000") Nothing),
+                assertEqual "not root" (Left "this takes root; run: sudo '/p q/nova-nix' daemon uninstall --owner 1000 --dry-run") (ownerAsked "uninstall" (Caller 1000 Nothing "/p q/nova-nix") DryRun Nothing)
               ]
     ]
 
@@ -321,15 +324,6 @@ testDaemonUninstallPosix = do
 -- ---------------------------------------------------------------------------
 -- A tree of the test's own
 -- ---------------------------------------------------------------------------
-
-onFolder :: (FilePath -> IO a) -> IO a
-onFolder = bracket (Temp.mkdtemp "/tmp/nova-handback-" >>= Dir.canonicalizePath) removeTree
-
-writeNode :: FilePath -> Word32 -> IO ()
-writeNode path mode = do
-  Dir.createDirectoryIfMissing True (takeDirectory path)
-  BS.writeFile path "x"
-  Posix.setFileMode path (fromIntegral mode)
 
 -- | A store as a daemon keeps it, with links that lead out of it.
 install :: FilePath -> IO ()
@@ -348,59 +342,6 @@ install base = do
   writeNode (base </> "nix/var/nix/userpool/30001") 0o600
   writeNode (base </> "unit") 0o644
   Posix.setFileMode (base </> "nix") 0o755
-
--- | A group of the test user's other than the one its files get, so that
--- giving the store away changes each node, where the user has one.
-otherGroup :: IO Word32
-otherGroup = do
-  own <- User.getEffectiveGroupID
-  groups <- User.getGroups
-  pure (fromIntegral (case filter (/= own) groups of group : _ -> group; [] -> own))
-
--- | The places of a folder, and the programs run there, the last last.
--- @userdel@ and @groupdel@ take from the accounts as they would.
-placesIn :: FilePath -> IO (Places, IO [(String, [String])])
-placesIn base = do
-  user <- fromIntegral <$> User.getEffectiveUserID
-  own <- fromIntegral <$> User.getEffectiveGroupID
-  given <- otherGroup
-  ran <- newIORef []
-  let was program arguments = elem (program, arguments) <$> readIORef ran
-      accounts =
-        Accounts
-          { accountNamed = \name -> do
-              gone <- was "userdel" [T.unpack name]
-              pure (if name == "nixbld1" && not gone then Just (ourAccount 1) else Nothing),
-            nameOfId = \_ -> pure Nothing,
-            ownerOfId = \asked -> pure (if asked == user then Just (Owner user given) else Nothing),
-            groupNamed = \_ -> do
-              gone <- was "groupdel" ["nixbld"]
-              pure (if gone then Nothing else Just (Group 30000 ["nixbld1"]))
-          }
-  pure
-    ( Places
-        { placeNix = base </> "nix",
-          placeUnit = base </> "unit",
-          placeSystemd = base,
-          placeStartup = [base </> "bashrc"],
-          placeRootUser = user,
-          placeRootGroup = own,
-          placeAccounts = accounts,
-          placeMounts = pure "",
-          placeUserOf = fromIntegral . Posix.fileOwner,
-          placeRun = \program arguments -> do
-            modifyIORef' ran (<> [(program, arguments)])
-            -- The service is neither running nor failed.
-            pure (take 1 arguments `notElem` [["is-active"], ["is-failed"]])
-        },
-      readIORef ran
-    )
-
--- | A node's mode and group, a link as itself.
-nodeAt :: FilePath -> IO (Word32, Word32)
-nodeAt path = do
-  status <- Posix.getSymbolicLinkStatus path
-  pure (fromIntegral (Posix.fileMode status) `mod` 0o10000, fromIntegral (Posix.fileGroup status))
 
 isStrayed :: Refusal -> Bool
 isStrayed = \case

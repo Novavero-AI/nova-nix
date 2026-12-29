@@ -118,17 +118,17 @@ pureTests =
                   sameDirectory path (map slash path) QC.=== True
                 ],
     runTest "daemon install and daemon uninstall are commands of their own, and daemon still takes its flags" $
-      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing MakeChanges)) (command ["daemon", "install"])
+      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing Nothing MakeChanges)) (command ["daemon", "install"])
         `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall Nothing MakeChanges)) (command ["daemon", "uninstall"])
         `andThen` assertEqual "install takes --store" (Right (Just "D:\\nix\\store")) (optStore <$> parseArgs ["daemon", "install", "--store", "D:\\nix\\store"])
         `andThen` assertEqual "install takes --store before the command" (Right (Just "S")) (optStore <$> parseArgs ["--store", "S", "daemon", "install"])
         `andThen` assertEqual "install needs a value for --store" (Left "--store requires a value") (command ["daemon", "install", "--store"])
-        `andThen` assertEqual "install takes the number of build accounts as it is written" (Right (CmdDaemonInstall (Just "8") Nothing MakeChanges)) (command ["daemon", "install", "--build-accounts", "8"])
-        `andThen` assertEqual "install takes a number that is out of range, which the command refuses" (Right (CmdDaemonInstall (Just "0") Nothing MakeChanges)) (command ["daemon", "install", "--build-accounts", "0"])
-        `andThen` assertEqual "install takes the number, then the store" (Right (CmdDaemonInstall (Just "2") Nothing MakeChanges, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "2", "--store", "S"])
-        `andThen` assertEqual "install takes the store, then the number" (Right (CmdDaemonInstall (Just "2") Nothing MakeChanges, Just "S")) (commandAndStore ["daemon", "install", "--store", "S", "--build-accounts", "2"])
-        `andThen` assertEqual "install takes the number of fixed-output build accounts as it is written, in either order with the other" (Right (CmdDaemonInstall (Just "4") (Just "3") MakeChanges), Right (CmdDaemonInstall (Just "4") (Just "3") MakeChanges)) (command ["daemon", "install", "--fixed-output-accounts", "3", "--build-accounts", "4"], command ["daemon", "install", "--build-accounts", "4", "--fixed-output-accounts", "3"])
-        `andThen` assertEqual "install takes the fixed-output number alone, and one out of range, which the command refuses" (Right (CmdDaemonInstall Nothing (Just "0") MakeChanges)) (command ["daemon", "install", "--fixed-output-accounts", "0"])
+        `andThen` assertEqual "install takes the number of build accounts as it is written" (Right (CmdDaemonInstall (Just "8") Nothing Nothing MakeChanges)) (command ["daemon", "install", "--build-accounts", "8"])
+        `andThen` assertEqual "install takes a number that is out of range, which the command refuses" (Right (CmdDaemonInstall (Just "0") Nothing Nothing MakeChanges)) (command ["daemon", "install", "--build-accounts", "0"])
+        `andThen` assertEqual "install takes the number, then the store" (Right (CmdDaemonInstall (Just "2") Nothing Nothing MakeChanges, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "2", "--store", "S"])
+        `andThen` assertEqual "install takes the store, then the number" (Right (CmdDaemonInstall (Just "2") Nothing Nothing MakeChanges, Just "S")) (commandAndStore ["daemon", "install", "--store", "S", "--build-accounts", "2"])
+        `andThen` assertEqual "install takes the number of fixed-output build accounts as it is written, in either order with the other" (Right (CmdDaemonInstall (Just "4") (Just "3") Nothing MakeChanges), Right (CmdDaemonInstall (Just "4") (Just "3") Nothing MakeChanges)) (command ["daemon", "install", "--fixed-output-accounts", "3", "--build-accounts", "4"], command ["daemon", "install", "--build-accounts", "4", "--fixed-output-accounts", "3"])
+        `andThen` assertEqual "install takes the fixed-output number alone, and one out of range, which the command refuses" (Right (CmdDaemonInstall Nothing (Just "0") Nothing MakeChanges)) (command ["daemon", "install", "--fixed-output-accounts", "0"])
         `andThen` assertEqual "install needs a value for --fixed-output-accounts" (Left "--fixed-output-accounts requires a value") (command ["daemon", "install", "--fixed-output-accounts"])
         `andThen` assertEqual "install needs a value for --build-accounts" (Left "--build-accounts requires a value") (command ["daemon", "install", "--build-accounts"])
         `andThen` assertEqual "install takes no daemon flag" (Left "unknown daemon install argument: --force-trusted") (command ["daemon", "install", "--force-trusted"])
@@ -142,9 +142,9 @@ pureTests =
         `andThen` assertEqual "the daemon itself" (Right (CmdDaemon ForceUntrusted (Just "P"))) (command ["daemon", "--socket-path", "P", "--force-untrusted"])
         `andThen` assertEqual "an unknown daemon argument" (Left "unknown daemon argument: installed") (command ["daemon", "installed"]),
     runTest "daemon install and daemon uninstall take --dry-run among their other flags, and daemon itself does not" $
-      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run"])
-        `andThen` assertEqual "install, among the others" (Right (CmdDaemonInstall (Just "4") (Just "2") DryRun, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "4", "--dry-run", "--fixed-output-accounts", "2", "--store", "S"])
-        `andThen` assertEqual "install, given twice" (Right (CmdDaemonInstall Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run", "--dry-run"])
+      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run"])
+        `andThen` assertEqual "install, among the others" (Right (CmdDaemonInstall (Just "4") (Just "2") Nothing DryRun, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "4", "--dry-run", "--fixed-output-accounts", "2", "--store", "S"])
+        `andThen` assertEqual "install, given twice" (Right (CmdDaemonInstall Nothing Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run", "--dry-run"])
         `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall Nothing DryRun)) (command ["daemon", "uninstall", "--dry-run"])
         `andThen` assertEqual "uninstall, with the store" (Right (CmdDaemonUninstall Nothing DryRun, Just "S")) (commandAndStore ["daemon", "uninstall", "--dry-run", "--store", "S"])
         `andThen` assertEqual "help after it" (Right CmdHelp) (command ["daemon", "install", "--dry-run", "--help"])

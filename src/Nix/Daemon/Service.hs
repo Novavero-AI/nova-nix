@@ -1,12 +1,17 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | The daemon as a Windows service.  A process the Service Control
 -- Manager starts for the service connects to it, reports its state, hears
 -- its requests to stop, and writes what it says to the Application event
 -- log.  A process started any other way, and any process on another
 -- system, runs in a console.  'withServiceHost' tells the two apart, and
--- the code it runs is told which it is in a t'ServiceHost'.
+-- the code it runs is told which it is in a t'ServiceHost'.  On another
+-- system a service manager that wants to hear when the daemon listens, as
+-- systemd does of a unit of @Type=notify@, is told through the socket it
+-- names ('reportRunning').
 --
 -- == As a service
 --
@@ -99,8 +104,12 @@ import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (
 import Nix.Utf16 (takeUtf16)
 import System.Win32.Types (ErrCode, failWith)
 #else
-import Control.Exception (AsyncException (ThreadKilled), Exception, SomeException, fromException)
-import Nix.Logger (Logger)
+import Control.Exception (AsyncException (ThreadKilled), Exception, IOException, SomeException, bracket, fromException, toException, try)
+import qualified Data.ByteString.Char8 as BC
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Datagram), close, defaultProtocol, socket)
+import Network.Socket.ByteString (sendAllTo)
+import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.Logger (Logger, logWarning)
 #endif
 
 -- ---------------------------------------------------------------------------
@@ -117,8 +126,8 @@ data ServiceHost
   deriving (Eq, Show)
 
 -- | As any process does: started by a user in a console, or on a system
--- with no services.  Nothing is reported to a service manager, and the
--- logger the command line gives is the one in use.
+-- with no services.  Nothing is reported to the Service Control Manager, and
+-- the logger the command line gives is the one in use.
 pattern InConsole :: ServiceHost
 pattern InConsole = HostConsole
 
@@ -159,16 +168,32 @@ withServiceHost name action = do
 withServiceHost _ action = Just <$> action HostConsole
 #endif
 
--- | Report the service as running, which it is once it is listening.  A
--- console has nothing to report to.
-reportRunning :: ServiceHost -> IO ()
-reportRunning HostConsole = pure ()
+-- | Report the service as running, which it is once it is listening: to the
+-- Service Control Manager, and on another system through the socket
+-- @NOTIFY_SOCKET@ names, where a service manager set it.  Started any other
+-- way it has nothing to report to.  A socket that takes no message is a
+-- warning to the logger, since the daemon serves all the same.
+reportRunning :: Logger -> ServiceHost -> IO ()
 #if defined(mingw32_HOST_OS)
-reportRunning HostService = do
+reportRunning _ HostConsole = pure ()
+reportRunning _ HostService = do
   reported <- c_service_running
   unless (reported == 0) (failWith "nn_service_running" reported)
 #else
-reportRunning HostService = pure ()
+reportRunning logger _ =
+  lookupEnvBytes "NOTIFY_SOCKET" >>= \case
+    -- The address takes a character for each byte.
+    EnvValue name -> case BC.unpack name of
+      path@('/' : _) -> tell path
+      -- An abstract address, which no file has: its first byte is zero.
+      '@' : rest -> tell ('\0' : rest)
+      _ -> pure ()
+    _ -> pure ()
+  where
+    tell address =
+      try (bracket (socket AF_UNIX Datagram defaultProtocol) close $ \sock -> sendAllTo sock "READY=1" (SockAddrUnix address)) >>= \case
+        Right () -> pure ()
+        Left (err :: IOException) -> logWarning logger ("daemon: the socket NOTIFY_SOCKET names was not told that the daemon is ready: " <> exceptionMessage (toException err))
 #endif
 
 -- ---------------------------------------------------------------------------

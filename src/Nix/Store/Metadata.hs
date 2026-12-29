@@ -67,6 +67,10 @@ module Nix.Store.Metadata
     canonicalizeOutput,
     whileEntriesChange,
 
+    -- * A node's extended attributes
+    removableAttributes,
+    removeExtendedAttributes,
+
     -- * Reading a node
     isPlainFile,
     writableByOthers,
@@ -87,6 +91,7 @@ module Nix.Store.Metadata
   )
 where
 
+import Data.ByteString (ByteString)
 import Data.Int (Int64)
 import Data.Word (Word32)
 import Nix.Store.Access (SlotIdentity)
@@ -97,7 +102,6 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Control.Exception (bracket, finally, throwIO, try)
 import Control.Monad (void, when)
 import Data.Bits (testBit, (.|.))
-import Data.ByteString (ByteString)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Set as Set
 import Data.Word (Word64)
@@ -566,42 +570,6 @@ ownedByAnother owner path = case owner of
   OwnedByBuildUser uid -> (/= fromIntegral uid) . fileOwner <$> getSymbolicLinkStatus path
   OwnedBySlot _ -> pure True
 
--- | Remove a node's extended attributes, read without following a link,
--- but for those upstream ignores by default.  A filesystem that keeps none
--- is no error.
--- Linux only, as upstream's is.
-removeExtendedAttributes :: FilePath -> IO ()
-#if defined(linux_HOST_OS)
-removeExtendedAttributes path = do
-  encoding <- getFileSystemEncoding
-  GHC.withCString encoding path $ \cpath -> do
-    size <- c_llistxattr cpath nullPtr 0
-    if size < 0
-      then do
-        errno <- getErrno
-        unless (errno == eNOTSUP || errno == eNODATA) (throwErrnoPath "querying extended attributes" path)
-      else when (size > 0) $
-        allocaBytes (fromIntegral size) $ \buffer -> do
-          listed <- throwErrnoPathIfMinus1 "querying extended attributes" path (c_llistxattr cpath buffer (fromIntegral size))
-          names <- BS.split 0 <$> BS.packCStringLen (buffer, fromIntegral listed)
-          for_ [name | name <- names, not (BS.null name), name `notElem` keptAttributes] $ \name ->
-            BS.useAsCString name $ \cname ->
-              throwErrnoPathIfMinus1_ "removing extended attribute" path (c_lremovexattr cpath cname)
-
--- | The attributes upstream's @ignored-acls@ keeps by default, which even
--- root may be unable to remove.
-keptAttributes :: [BS.ByteString]
-keptAttributes = ["security.selinux", "system.nfs4_acl", "security.csm"]
-
-foreign import ccall unsafe "sys/xattr.h llistxattr"
-  c_llistxattr :: CString -> CString -> CSize -> IO CSsize
-
-foreign import ccall unsafe "sys/xattr.h lremovexattr"
-  c_lremovexattr :: CString -> CString -> IO CInt
-#else
-removeExtendedAttributes _ = pure ()
-#endif
-
 -- A directory is changed before its entries are read, as upstream
 -- changes it, so one its owner may execute but not read becomes
 -- readable first.
@@ -665,4 +633,56 @@ statusMetadata user kind status =
   where
     CTime seconds = modificationTime status
 
+#endif
+
+-- | The names of the extended attributes of a node that
+-- 'removeExtendedAttributes' removes: all of them, its ACLs among them, but
+-- for those upstream ignores by default.  A link is read as itself.  A
+-- filesystem that keeps none is no error.  Linux only, as upstream's removal
+-- is, and none elsewhere.
+removableAttributes :: FilePath -> IO [ByteString]
+
+-- | Remove the 'removableAttributes' of a node.
+removeExtendedAttributes :: FilePath -> IO ()
+#if defined(linux_HOST_OS)
+removableAttributes path = withSystemPath path $ \cpath -> do
+  size <- c_llistxattr cpath nullPtr 0
+  case compare size 0 of
+    LT -> do
+        errno <- getErrno
+        unless (errno == eNOTSUP || errno == eNODATA) (throwErrnoPath "querying extended attributes" path)
+        pure []
+    EQ -> pure []
+    GT ->
+        allocaBytes (fromIntegral size) $ \buffer -> do
+          listed <- throwErrnoPathIfMinus1 "querying extended attributes" path (c_llistxattr cpath buffer (fromIntegral size))
+          names <- BS.split 0 <$> BS.packCStringLen (buffer, fromIntegral listed)
+          pure [name | name <- names, not (BS.null name), name `notElem` keptAttributes]
+
+removeExtendedAttributes path = do
+  names <- removableAttributes path
+  withSystemPath path $ \cpath ->
+    for_ names $ \name ->
+      BS.useAsCString name $ \cname ->
+        throwErrnoPathIfMinus1_ "removing extended attribute" path (c_lremovexattr cpath cname)
+
+withSystemPath :: FilePath -> (CString -> IO a) -> IO a
+withSystemPath path action = do
+  encoding <- getFileSystemEncoding
+  GHC.withCString encoding path action
+
+-- | The attributes upstream's @ignored-acls@ keeps by default, which even
+-- root may be unable to remove.
+keptAttributes :: [BS.ByteString]
+keptAttributes = ["security.selinux", "system.nfs4_acl", "security.csm"]
+
+foreign import ccall unsafe "sys/xattr.h llistxattr"
+  c_llistxattr :: CString -> CString -> CSize -> IO CSsize
+
+foreign import ccall unsafe "sys/xattr.h lremovexattr"
+  c_lremovexattr :: CString -> CString -> IO CInt
+#else
+removableAttributes _ = pure []
+
+removeExtendedAttributes _ = pure ()
 #endif

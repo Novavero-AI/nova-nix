@@ -38,7 +38,7 @@ import qualified Data.ByteString.Char8 as BC
 import Data.Char (isDigit)
 import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
-import Data.IORef (readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int32)
 import Data.List (find, intercalate, mapAccumL, sort)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -118,7 +118,7 @@ import Nix.Cli.Args
     storeFlagOf,
   )
 import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
-import Nix.Cli.Daemon.Uninstall (Output (..), posixUninstall)
+import Nix.Cli.Daemon.Command (Output (..), posixInstall, posixUninstall, windowsOnly)
 import Nix.Cli.Exchange
   ( Install (..),
     Steps (..),
@@ -773,7 +773,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
-    CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
+    CmdDaemonInstall accounts fixedOutput owner changes -> daemonInstallCommand accounts fixedOutput owner changes opts
     CmdDaemonUninstall owner changes -> daemonUninstallCommand owner changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
@@ -794,6 +794,7 @@ commandSettings opts = case optCommand opts of
   CmdSelfInstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfStorePart {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfUninstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
+  CmdDaemonInstall {} | isJust posixInstall -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdDaemonUninstall {} | isJust posixUninstall -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   _ -> loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
 
@@ -3218,7 +3219,7 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scBuilderAccount = builderAccount
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
-    (reportRunning host >> startDevicesService host logger >> servingUntilInterrupted (serveBesideCleanup (emptyLeftover logger (unStoreDir (stDir store))) (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
+    (reportRunning logger host >> startDevicesService host logger >> servingUntilInterrupted (serveBesideCleanup (emptyLeftover logger (unStoreDir (stDir store))) (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
   where
     socketPathBytes refuse arg = argumentBytes arg >>= maybe (refuse ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
     listenRefusal = \case
@@ -3327,6 +3328,40 @@ servingUntilInterrupted = handleJust userInterrupt (const (BS.hPut stderr shutti
 shuttingDownLine :: BS.ByteString
 shuttingDownLine = "\rshutting down\ESC[K"
 
+-- | @daemon install@.  On Linux it installs the daemon for every user
+-- ("Nix.Cli.Daemon.Command"); on Windows it is 'serviceInstallCommand'.
+daemonInstallCommand :: Maybe String -> Maybe String -> Maybe Word32 -> Changes -> CliOpts -> IO ()
+daemonInstallCommand accounts fixedOutput owner changes opts = case posixInstall of
+  Just install
+    | Just why <- windowsOnly (optStore opts) accounts fixedOutput -> failWith ("daemon install: " <> why)
+    | otherwise ->
+        install owner changes daemonBuildUsersGroup (daemonOutput "install")
+          >>= either (failWith . ("daemon install: " <>)) pure
+  Nothing
+    | isJust owner -> failWith "daemon install: --owner is for Linux; on Windows the store is handed to the service by the account that runs the command"
+    | otherwise -> serviceInstallCommand accounts fixedOutput changes opts
+
+-- | @build-users-group@ as the configuration files set it, with every path
+-- that was asked for, a file there or not.
+daemonBuildUsersGroup :: IO (Either T.Text (Maybe T.Text, [FilePath]))
+daemonBuildUsersGroup = do
+  locations <- configLocations
+  case Config.configFilePaths locations of
+    Left why -> pure (Left why)
+    Right paths -> do
+      seen <- newIORef []
+      let reader path = do
+            got <- readConfigFile path
+            OP.decodeFS path >>= \file -> modifyIORef' seen (file :)
+            pure got
+      (_, loaded) <- Config.loadConfigAssignedWith (const reader) paths Nothing
+      files <- reverse <$> readIORef seen
+      pure (fmap (\(config, _) -> (TE.decodeUtf8Lenient <$> ncBuildUsersGroup config, files)) loaded)
+
+-- | Where a @daemon@ command of the name given says what it does.
+daemonOutput :: T.Text -> Output
+daemonOutput name = Output (toStdout . TIO.putStrLn) (\steps -> dryRunReport name steps [])
+
 -- | Register the daemon as a Windows service for the store @--store@ names,
 -- as 'daemonStoreDir' resolves it and the volume spells it, make the system
 -- configuration folder, @nix@ in the ProgramData folder Windows names, one
@@ -3342,8 +3377,8 @@ shuttingDownLine = "\rshutting down\ESC[K"
 -- the service starts.  With @--dry-run@ the checks run, so that the command
 -- is refused as it would be, and the changes it would make are said and not
 -- made.
-daemonInstallCommand :: Maybe String -> Maybe String -> Changes -> CliOpts -> IO ()
-daemonInstallCommand given givenFixedOutput changes opts = do
+serviceInstallCommand :: Maybe String -> Maybe String -> Changes -> CliOpts -> IO ()
+serviceInstallCommand given givenFixedOutput changes opts = do
   storeDir <- daemonStoreDir "daemon install" failWith (installSpellingRefusal currentHost) opts
   let readCount flag = traverse (either (failWith . ("daemon install: " <>)) pure . parseSlotCount flag . T.pack)
   ordinary <- readCount "--build-accounts" given
@@ -3449,7 +3484,7 @@ daemonUninstallCommand owner changes opts = case posixUninstall of
   Just uninstall
     | isJust (optStore opts) -> failWith "daemon uninstall: --store names a Windows service's store; the store here is /nix/store"
     | otherwise ->
-        uninstall owner changes (Output (toStdout . TIO.putStrLn) (\steps -> dryRunReport "uninstall" steps []))
+        uninstall owner changes (daemonOutput "uninstall")
           >>= either (failWith . ("daemon uninstall: " <>)) pure
   Nothing
     | isJust owner -> failWith "daemon uninstall: --owner is for Linux; on Windows the store goes to the account that runs the command"
@@ -3457,7 +3492,7 @@ daemonUninstallCommand owner changes opts = case posixUninstall of
 
 -- | Remove the service, the service that grants a build's container the
 -- access to two devices, the entries it made on them, and the build accounts
--- 'daemonInstallCommand' makes, handing its store back to the user who runs
+-- 'serviceInstallCommand' makes, handing its store back to the user who runs
 -- this.  The store is the one
 -- the service is installed for, or the one @--store@ names, spelled as its
 -- volume spells it; @--store@ is the only way to hand back a store whose
@@ -3529,7 +3564,7 @@ refuseDaemon host logger message = case host of
 
 -- | Stop a daemon that runs as the service when its own executable, or a
 -- directory on the way to it, is one an account other than administrators
--- can change, which is the check 'daemonInstallCommand' made when it
+-- can change, which is the check 'serviceInstallCommand' made when it
 -- registered the service: a path changed since, a service registered by
 -- other means, or a copy of nova-nix elsewhere is not what the service is
 -- trusted to run.  The refusal goes to the event log and the service stops

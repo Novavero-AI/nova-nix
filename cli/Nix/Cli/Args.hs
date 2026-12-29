@@ -261,7 +261,7 @@ data Command
     -- given, the accounts that are there stay, and more are made where there
     -- are fewer than the default.  The counts are checked when the command
     -- runs.  With @--dry-run@ it makes the checks and changes nothing.
-    CmdDaemonInstall !(Maybe String) !(Maybe String) !Changes
+    CmdDaemonInstall !(Maybe String) !(Maybe String) !(Maybe Word32) !Changes
   | -- | @daemon uninstall@: remove that service, handing back the store it
     -- serves or, with @--store@ on Windows, the one that flag names; on Linux
     -- the store goes to the user with the id @--owner@ names.  With
@@ -1348,7 +1348,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goStoreOptimise _ (arg : _) = Left ("unknown store optimise argument: " ++ arg)
     -- The daemon's verbs, which nova-nix adds to upstream's daemon command:
     -- a first argument that is not one is a flag of the daemon itself.
-    goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing MakeChanges rest
+    goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing Nothing MakeChanges rest
     goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts Nothing MakeChanges rest
     goDaemonWord opts ("grant-devices" : rest) = goDaemonGrantDevices opts rest
     goDaemonWord opts args = goDaemon opts DefaultTrust Nothing args
@@ -1356,15 +1356,18 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     -- each kind, as the text it was given: the counts are not read here, so
     -- that a number out of range is refused by the command with its own
     -- message.
-    goDaemonInstall opts accounts fixedOutput changes [] = Right opts {optCommand = CmdDaemonInstall accounts fixedOutput changes}
-    goDaemonInstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goDaemonInstall opts accounts fixedOutput changes ("--store" : dir : rest) = goDaemonInstall (opts {optStore = Just dir}) accounts fixedOutput changes rest
-    goDaemonInstall opts _ fixedOutput changes ("--build-accounts" : count : rest) = goDaemonInstall opts (Just count) fixedOutput changes rest
-    goDaemonInstall opts accounts _ changes ("--fixed-output-accounts" : count : rest) = goDaemonInstall opts accounts (Just count) changes rest
-    goDaemonInstall opts accounts fixedOutput _ ("--dry-run" : rest) = goDaemonInstall opts accounts fixedOutput DryRun rest
-    goDaemonInstall _ _ _ _ [flag]
+    goDaemonInstall opts accounts fixedOutput owner changes [] = Right opts {optCommand = CmdDaemonInstall accounts fixedOutput owner changes}
+    goDaemonInstall opts _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDaemonInstall opts accounts fixedOutput owner changes ("--store" : dir : rest) = goDaemonInstall (opts {optStore = Just dir}) accounts fixedOutput owner changes rest
+    goDaemonInstall opts _ fixedOutput owner changes ("--build-accounts" : count : rest) = goDaemonInstall opts (Just count) fixedOutput owner changes rest
+    goDaemonInstall opts accounts _ owner changes ("--fixed-output-accounts" : count : rest) = goDaemonInstall opts accounts (Just count) owner changes rest
+    goDaemonInstall opts accounts fixedOutput _ changes ("--owner" : value : rest) =
+      userId value >>= \user -> goDaemonInstall opts accounts fixedOutput (Just user) changes rest
+    goDaemonInstall opts accounts fixedOutput owner _ ("--dry-run" : rest) = goDaemonInstall opts accounts fixedOutput owner DryRun rest
+    goDaemonInstall _ _ _ _ _ ["--owner"] = Left ownerNeedsValue
+    goDaemonInstall _ _ _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
-    goDaemonInstall _ _ _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
+    goDaemonInstall _ _ _ _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
     -- The uninstall takes the store and the owner, and no count of accounts.
     goDaemonUninstall opts owner changes [] = Right opts {optCommand = CmdDaemonUninstall owner changes}
     goDaemonUninstall opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}

@@ -20,6 +20,7 @@ module Nix.Builder.Settings
     machineDefaults,
     helperCandidates,
     helperBeside,
+    bundledFolder,
     settingsBuildConfig,
     settingsBuildUsers,
     configToCaches,
@@ -385,15 +386,21 @@ helperCandidates privilege exeDir binDir = case privilege of
 helperBeside :: FilePath -> FilePath
 helperBeside exeDir = exeDir </> sandboxHelperName
 
+-- | The folder a release archive for Linux carries its programs in, given the
+-- directory of nova-nix's own executable: @libexec\/nova-nix@ beside the
+-- directory holding the executable.
+bundledFolder :: FilePath -> FilePath
+bundledFolder exeDir = takeDirectory exeDir </> "libexec" </> "nova-nix"
+
 -- | A program a release archive for Linux carries for its sandbox, given
 -- the directory of nova-nix's own executable and the program's name: in
--- @libexec\/nova-nix@ beside the directory holding the executable.
+-- 'bundledFolder'.
 -- 'Nothing' where the archive carries none, and on any other system.
 bundledProgram :: FilePath -> FilePath -> IO (Maybe BS.ByteString)
 bundledProgram exeDir name
   | System.Info.os /= "linux" = pure Nothing
   | otherwise = do
-      let program = takeDirectory exeDir </> "libexec" </> "nova-nix" </> name
+      let program = bundledFolder exeDir </> name
       present <- doesFileExist program
       traverse filePathBytes (if present then Just program else Nothing)
 
