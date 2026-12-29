@@ -118,6 +118,7 @@ import Nix.Cli.Args
     storeFlagOf,
   )
 import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
+import Nix.Cli.Daemon.Uninstall (Output (..), posixUninstall)
 import Nix.Cli.Exchange
   ( Install (..),
     Steps (..),
@@ -773,7 +774,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
     CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
-    CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
+    CmdDaemonUninstall owner changes -> daemonUninstallCommand owner changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
@@ -793,6 +794,7 @@ commandSettings opts = case optCommand opts of
   CmdSelfInstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfStorePart {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfUninstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
+  CmdDaemonUninstall {} | isJust posixUninstall -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   _ -> loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
 
 -- | 'UserInterrupt' alone: every other asynchronous exception keeps
@@ -3439,6 +3441,20 @@ serviceConfigRefusals installed = do
       Config.CheckedRefused _ -> Config.CheckedUnread Config.ConfigFileUnreadable
       _ -> checked
 
+-- | @daemon uninstall@.  On Linux it removes the daemon of an install for
+-- every user ("Nix.Cli.Daemon.Uninstall"); on Windows it is
+-- 'serviceUninstallCommand'.
+daemonUninstallCommand :: Maybe Word32 -> Changes -> CliOpts -> IO ()
+daemonUninstallCommand owner changes opts = case posixUninstall of
+  Just uninstall
+    | isJust (optStore opts) -> failWith "daemon uninstall: --store names a Windows service's store; the store here is /nix/store"
+    | otherwise ->
+        uninstall owner changes (Output (toStdout . TIO.putStrLn) (\steps -> dryRunReport "uninstall" steps []))
+          >>= either (failWith . ("daemon uninstall: " <>)) pure
+  Nothing
+    | isJust owner -> failWith "daemon uninstall: --owner is for Linux; on Windows the store goes to the account that runs the command"
+    | otherwise -> serviceUninstallCommand changes opts
+
 -- | Remove the service, the service that grants a build's container the
 -- access to two devices, the entries it made on them, and the build accounts
 -- 'daemonInstallCommand' makes, handing its store back to the user who runs
@@ -3449,8 +3465,8 @@ serviceConfigRefusals installed = do
 -- @nix.conf@ stay as they are, and it says so where the folder is there.
 -- With @--dry-run@ the checks run, so that the command is refused as it
 -- would be, and the changes it would make are said and not made.
-daemonUninstallCommand :: Changes -> CliOpts -> IO ()
-daemonUninstallCommand changes opts = do
+serviceUninstallCommand :: Changes -> CliOpts -> IO ()
+serviceUninstallCommand changes opts = do
   given <- case optStore opts of
     Nothing -> pure Nothing
     Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith (const Nothing) opts

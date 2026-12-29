@@ -544,6 +544,8 @@ library cli
   exposed-modules:
     Nix.Cli.Args
     Nix.Cli.Console
+    Nix.Cli.Daemon.Posix.Plan
+    Nix.Cli.Daemon.Uninstall
     Nix.Cli.Exchange
     Nix.Cli.Missing
     Nix.Cli.Reference
@@ -599,11 +601,18 @@ library cli
     build-depends:
         Win32             >= 2.12 && < 2.15
   else
+    -- cbits/nn_handback.c reads and gives away an entry of a folder held
+    -- open, for the store that daemon uninstall hands back
+    -- (Nix.Cli.Daemon.Posix).
     exposed-modules:
+        Nix.Cli.Daemon.Posix
         Nix.Cli.Self.Posix
         Nix.Cli.Self.Posix.Files
         Nix.Cli.Self.Posix.Install
         Nix.Cli.Self.Posix.Volume
+    c-sources:      cbits/nn_handback.c
+    include-dirs:   cbits
+    cc-options:     -std=c99 -Wall -Wextra -pedantic
     build-depends:
         unix              >= 2.8.8 && < 2.9
 
@@ -723,6 +732,7 @@ test-suite nova-nix-test
     Test.DaemonService
     Test.DaemonServiceInstall
     Test.DaemonStore
+    Test.DaemonUninstallPosix
     Test.Derivation
     Test.DerivationShow
     Test.Devices
