@@ -545,6 +545,10 @@ GitLab owner can be `%2F` in `access-tokens` too.
   64-bit RISC-V. A build there is refused unless `filter-syscalls` is off.
 - A URL as a target. A target is a file, a directory, a `<NAME>` the search
   path finds, `-` for standard input, or an expression given with `--expr`.
+- Outputs after a `^` in the attribute path beside `--file` or `--expr`, as in
+  `nix build --file default.nix hello^dev`. The `^` is a part of the name here.
+- More than one attribute path beside `--file` or `--expr`, each of which
+  upstream builds. A second one is refused.
 - Automatic garbage collection, roots for the files a running program has open,
   and `keep-derivations` and `keep-outputs`: a collection deletes the `.drv` of
   an output it keeps, unless a live path refers to it.

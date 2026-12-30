@@ -99,7 +99,7 @@ verdict() {
 }
 
 # The flags both evaluators are given, the output flags (--json, --xml,
-# --raw, --no-location, --strict) and --read-write-mode, for the row a
+# --raw, --no-location, --strict), --read-write-mode and -A, for the row a
 # withFlags call runs.  They are split into words where they are used.
 evalFlags=""
 withFlags() {
@@ -720,6 +720,15 @@ check "path literal in a list" '[ ./data.txt ]'
 check "a nested list" '[ [ 1 2 ] ]'
 check "an empty list as an element" '[ [ ] ]'
 check "attrset values" '{ a = 1; b = "s"; }'
+withFlags '-A a.b' check "an attribute selected in what a function gives" '{ a = { x ? 1 }: { b = [ 1 x ]; }; }'
+for path in 0 01 +1 '"1".b'; do
+  withFlags "-A $path" check "a list selected at $path" '[ { b = 1; } { b = 2; } ]'
+done
+for path in 2 b -1 4294967296; do
+  withFlags "-A $path" refusedReport "a list selected at $path, where it has nothing" '[ { b = 1; } { b = 2; } ]'
+done
+withFlags '-A 0' refusedReport "a set selected at a number" '{ "0" = 1; }'
+withFlags '-A -1' check "a set selected at a name that is a number below zero" '{ "-1" = 1; }'
 check "map over a list" 'builtins.map (x: x * x) [ 1 2 3 ]'
 echo
 

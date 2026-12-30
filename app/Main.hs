@@ -64,6 +64,7 @@ import Command.Target
     DeriverUse (..),
     ReadTarget (..),
     StoredTarget (..),
+    attributeAt,
     builtOutput,
     derivationOfPath,
     evalBuildable,
@@ -97,7 +98,7 @@ import Control.Exception
     throwIO,
     try,
   )
-import Control.Monad (filterM, foldM_, forM_, mfilter, unless, void, when, (>=>))
+import Control.Monad (filterM, foldM_, forM_, join, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans (lift)
 import Data.Bifunctor (first)
@@ -650,16 +651,16 @@ runCommand = withUtf8Console $ \console -> do
   let window = maybe id keptOpen (commandQuestion (optCommand opts))
   window . handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure . handle reportDatabaseFailure $ case optCommand opts of
     CmdEval target ->
-      readTarget target >>= \given -> case optOutput opts of
+      readTarget config opts target >>= \given -> case optOutput opts of
         OutputAterm -> chosenStore >>= \store -> evalAterm config opts store openings dataDir given
         OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir given
-    CmdInstantiate target addRoot -> readTarget target >>= \given -> chosenStore >>= \store -> instantiateCommand config opts store openings dataDir given addRoot
-    CmdBuild target outLink changes -> readTarget target >>= \given -> chosenStore >>= \store -> buildCommand config opts store openings dataDir given outLink changes
-    CmdBundle target folder -> readTarget target >>= \given -> bundleCommand config opts chosenStore openings dataDir given folder
-    CmdDevelop target developArgs -> readTarget target >>= \given -> chosenStore >>= \store -> developCommand console config opts store openings dataDir given developArgs
-    CmdPrintDevEnv target format layout -> readTarget target >>= \given -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir given format layout
-    CmdTrust target format layout -> readTarget target >>= \given -> chosenStore >>= \store -> trustCommand config opts store openings dataDir given format layout
-    CmdDerivationShow target shown layout -> readTarget target >>= \given -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir given shown layout
+    CmdInstantiate target addRoot -> readTarget config opts target >>= \given -> chosenStore >>= \store -> instantiateCommand config opts store openings dataDir given addRoot
+    CmdBuild target outLink changes -> readTarget config opts target >>= \given -> chosenStore >>= \store -> buildCommand config opts store openings dataDir given outLink changes
+    CmdBundle target folder -> readTarget config opts target >>= \given -> bundleCommand config opts chosenStore openings dataDir given folder
+    CmdDevelop target developArgs -> readTarget config opts target >>= \given -> chosenStore >>= \store -> developCommand console config opts store openings dataDir given developArgs
+    CmdPrintDevEnv target format layout -> readTarget config opts target >>= \given -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir given format layout
+    CmdTrust target format layout -> readTarget config opts target >>= \given -> chosenStore >>= \store -> trustCommand config opts store openings dataDir given format layout
+    CmdDerivationShow target shown layout -> readTarget config opts target >>= \given -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir given shown layout
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config store pushArgs
     CmdStoreAdd (Left refusal) -> failError (refusalText (ncExperimentalFeatures config) refusal)
     CmdStoreAdd (Right addArgs) -> chosenStore >>= \store -> storeAddCommand config opts store addArgs
@@ -667,7 +668,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config store paths
     CmdStoreGc mode -> chosenStore >>= \store -> storeGcCommand config store mode
     CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config
-    CmdProfileAdd target selection priority -> readTarget target >>= \given -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir given selection priority
+    CmdProfileAdd target selection priority -> readTarget config opts target >>= \given -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir given selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
     CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
@@ -1008,13 +1009,13 @@ versionLine = T.unpack (releaseName version)
 -- evaluation that made nothing adds nothing, so it asks nothing of a store
 -- upstream Nix manages.
 evalCommand :: NixConfig -> CliOpts -> ValueOutput -> CommandStore -> OpeningScope -> FilePath -> ReadTarget -> IO ()
-evalCommand config opts valueOutput store openings dataDir (ReadSource source _) = do
+evalCommand config opts valueOutput store openings dataDir target = do
   regions <- regionsWanted
-  withEvalSessionStore config opts store openings $ \session -> withSource config opts (commandStoreDir store) session dataDir regions source $ \st autoArgs parsed -> do
+  withEvalSessionStore config opts store openings $ \session -> withSource config opts (commandStoreDir store) session dataDir regions (rtSource target) $ \st autoArgs parsed -> do
     let call
           | Map.null autoArgs = pure
           | otherwise = autoCallFunction autoArgs
-    (env, result, output) <- evalOrExit st (evalRooted opts valueOutput (evalBaseEnv st) call parsed)
+    (env, result, output) <- evalOrExit st (evalRooted opts valueOutput (evalBaseEnv st) (attributeAt target autoArgs >=> call) parsed)
     let finished write = addMade session st >> write >> writeCensus env result >> writeRegionCensus
     case output of
       PrintedValue val -> finished (printResult val)
@@ -1128,10 +1129,10 @@ writeRegionCensus = do
 -- (@main_nix_instantiate@ in nix-instantiate.cc): what an import from
 -- derivation names is added and built.
 evalAterm :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> ReadTarget -> IO ()
-evalAterm config opts store openings dataDir (ReadSource source _) =
-  withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> withSource config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect source $ \st autoArgs parsed -> do
+evalAterm config opts store openings dataDir target =
+  withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> withSource config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect (rtSource target) $ \st autoArgs parsed -> do
     val <- evalOrExit st $ do
-      val <- evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs
+      val <- evalParsed (pure (evalBaseEnv st)) parsed >>= attributeAt target autoArgs >>= autoCallFunction autoArgs
       val <$ forceDerivationAttrs val
     drvSP <- derivationPath val
     aterm <- derivationAterm st drvSP
@@ -2791,10 +2792,8 @@ priorityValue raw = maybe (failError ("'" <> T.pack raw <> "' is not an integer"
 -- installables read it ('builtOutputs').
 addedPaths :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> ReadTarget -> IO (Set.Set StorePath)
 addedPaths config opts storeDir dataDir ops target = do
-  inStore <- case target of
-    ReadSource (TargetFile raw) Nothing -> storePathLedTo storeDir raw
-    _ -> pure Nothing
-  case inStore of
+  inStore <- traverse (storePathLedTo storeDir) (rtPath target)
+  case join inStore of
     Just path -> Set.singleton path <$ requireValid storeDir ops (Set.singleton path)
     Nothing -> builtOutputs config opts storeDir dataDir ops target
 

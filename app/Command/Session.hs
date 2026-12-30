@@ -20,6 +20,7 @@ module Command.Session
     withReadOnlySession,
     addMade,
     sessionObjects,
+    pureEvalFor,
 
     -- * Builds
     BuildCommandStop (..),
