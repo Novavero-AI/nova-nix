@@ -419,7 +419,7 @@ row() {
   printf '          command  %s\n' "$(quoted "${novaCommand[@]}")"
   for side in upstream nova; do
     printf '          %s (exit %s)\n' "$side" "$(cat "$scratch/$side.status")"
-    sed 's/^/            /' "$scratch/$side.out" "$scratch/$side.err" "$scratch/$side.product"
+    LC_ALL=C awk '{ print "            " $0 }' "$scratch/$side.out" "$scratch/$side.err" "$scratch/$side.product"
   done
 }
 
