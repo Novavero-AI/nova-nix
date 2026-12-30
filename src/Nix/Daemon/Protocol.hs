@@ -105,6 +105,7 @@ module Nix.Daemon.Protocol
     namedOutputs,
     someOutputs,
     outputsSpecNames,
+    parseOutputsSpec,
     DerivedPath (..),
     getDerivedPath,
     putDerivedPath,

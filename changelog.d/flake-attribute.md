@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Attribute` says which attributes of a flake the part of an argument after its `#` may mean, finds the first that is there, and reads the outputs after its `^`. The new `Nix.Suggestion` words the names offered for one that is not there. `Nix.Daemon.Protocol` exports `parseOutputsSpec`.
