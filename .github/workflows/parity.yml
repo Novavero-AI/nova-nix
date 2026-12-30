@@ -20,10 +20,12 @@ name: Parity
 # upstream's adds do, directly and through upstream's daemon, that
 # `derivation show` prints the JSON upstream's does, that `print-dev-env`
 # and `develop` capture, print and enter the build environment of a
-# derivation as upstream's do, and, on the row of the Nix the package set
-# holds itself to, that both evaluators print the same derivation graph for
-# the package set that .github/nova-pkgs.json locks and find its fetchurl
-# to have the identity of upstream's <nix/fetchurl.nix>.
+# derivation as upstream's do, that a flake: entry of the search path which
+# carries a narHash is answered as upstream answers it, or as its case says
+# where nova-nix differs, and, on the row of the Nix the package set holds
+# itself to, that both evaluators print the same derivation graph for the
+# package set that .github/nova-pkgs.json locks and find its fetchurl to have
+# the identity of upstream's <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -381,6 +383,15 @@ jobs:
       - name: store add and store add-fixed vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/parity/store-cases.sh
+
+      # The groups of flake cases nova-nix holds to, which another joins with
+      # the change that makes nova-nix hold to it.  Lookup is of flake:
+      # entries of the search path that carry a narHash, beside those the
+      # evaluation case set has.  The cases read nothing of the nixpkgs tree,
+      # so they run whatever the evaluator cases found.
+      - name: Flakes vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/parity/flake-cases.sh lookup
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required
