@@ -280,6 +280,14 @@ testFlakeEvalCLI = withTestShell $ \shell ->
             (code, out, err) <- eval "needy" ["--json", ".#value"]
             written <- doesFileExist (root </> "needy" </> "flake.lock")
             pure (assertEqual "refused" (ExitFailure 1, [], True, False) (code, out, any ("Added input 'leaf'" `T.isInfixOf`) err, written)),
+          runTestM "a flake.nix that Git does not track is told of with the command that has it tracked, and one that is not there as such" $ do
+            _ <- makeGitFixture (root </> "forgotten") [("other", "")]
+            (_, _, missing) <- eval "forgotten" ["--json", "git+file://" <> T.unpack (urlPathOf (root </> "forgotten")) <> "#value"]
+            BS.writeFile (root </> "forgotten" </> "flake.nix") "{ outputs = { self }: { value = 1; }; }"
+            (code, _, untracked) <- eval "forgotten" ["--json", ".#value"]
+            pure $
+              assertEqual "missing" [True] (map ("error: Path 'flake.nix' does not exist in Git repository " `T.isPrefixOf`) (take 1 missing))
+                `andThen` assertEqual "untracked" (ExitFailure 1, [True], True) (code, map (" is not tracked by Git." `T.isSuffixOf`) (take 1 untracked), any ("add -N \"flake.nix\"" `T.isSuffixOf`) untracked),
           runTestM "a work tree is what Git tracks, and a changed one is warned of once"
             $ pure
             $ assertEqual "clean but for a file Git does not know" (ExitSuccess, ["[\"flake.nix\"]"], []) dirtied
