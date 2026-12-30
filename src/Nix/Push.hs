@@ -81,12 +81,13 @@
 -- 404, as a nova-cache without multipart upload does, gets the NAR in
 -- one @PUT@.
 --
--- The retries follow nova-cache's rule for a client.  A part, or the
--- request that begins an upload, is sent again under 'pcTransferPolicy'
--- when it fails as upstream's transfer layer retries a transfer, its
--- response lost or an error status such as 503 ('Nix.Http.exceptionFailure',
--- 'Nix.Http.responseError'): the server replaces a part it holds, and a
--- repeated beginning only leaves an empty upload it reclaims.  A part
+-- The retries follow nova-cache's rule for a client.  Every request but a
+-- completion is sent again under 'pcTransferPolicy' when it fails as
+-- upstream's transfer layer retries a transfer, its response lost or an
+-- error status such as 503 ('Nix.Http.exceptionFailure',
+-- 'Nix.Http.responseError'): the server replaces a NAR, a part or a narinfo
+-- it holds with the same one, and a repeated beginning only leaves an empty
+-- upload it reclaims.  A part
 -- answered 404 or 409 means the server no longer holds the parts before
 -- it, so a new upload begins.  A completion answered with anything but
 -- 200, or not at all, may still have joined the NAR, so the push goes
@@ -148,8 +149,8 @@ module Nix.Push
 where
 
 import Control.Exception (IOException, try)
-import Control.Monad (foldM, forM, unless, when)
-import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
+import Control.Monad (foldM, forM, when, (>=>))
+import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
@@ -277,9 +278,8 @@ data PushConfig = PushConfig
     -- size goes in one @PUT@, a larger one in parts of this size.  A
     -- property of the destination, whose proxy sets the limit.
     pcPartSize :: !PartSize,
-    -- | How often a request of a multipart upload that is safe to send
-    -- again is tried, the wait between tries, and when every request
-    -- gives up waiting.
+    -- | How often a request that is safe to send again is tried, the wait
+    -- between tries, and when every request gives up waiting.
     pcTransferPolicy :: !TransferPolicy
   }
   deriving (Eq, Show)
@@ -541,7 +541,7 @@ pushPaths cfg source roots =
     run = do
       manager <- liftIO (transferManager (tpTimeouts (pcTransferPolicy cfg)))
       closure <- ExceptT (computeClosure source roots)
-      remote <- fetchRemoteHashes manager cfg
+      remote <- fetchRemoteHashes logger manager cfg
       let missing = planMissing remote closure
           skipped = length closure - length missing
       logSkipped logger skipped
@@ -583,11 +583,9 @@ runPush push = runExceptT push `catchSync` (pure . Left . exceptionMessage)
 -- | Fetch the set of narinfo hashes the cache already stores.  The
 -- endpoint is push-tool plumbing and the server requires the write key
 -- for it (nova-cache 0.5), so the request authenticates like the PUTs.
-fetchRemoteHashes :: HTTP.Manager -> PushConfig -> ExceptT Text IO (Set Text)
-fetchRemoteHashes manager cfg = do
-  let url = pcCacheUrl cfg <> "/" <> narinfoHashesEndpoint
-  response <- httpRequest manager "GET" url (authHeaders cfg) Nothing
-  expectOk ("GET " <> narinfoHashesEndpoint) response
+fetchRemoteHashes :: Logger -> HTTP.Manager -> PushConfig -> ExceptT Text IO (Set Text)
+fetchRemoteHashes logger manager cfg = do
+  response <- asking logger manager cfg "GET" narinfoHashesEndpoint (authHeaders cfg) Nothing okay
   pure (Set.fromList (filter (not . T.null) (map T.strip (T.lines (responseText response)))))
 
 -- | Serialize a store path to a NAR, cross-check the source's NAR hash,
@@ -666,25 +664,33 @@ narHashMatches recorded computed =
 publishNarInfo :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> StorePath -> NarInfo -> NarUpload -> ExceptT Text IO NarInfo
 publishNarInfo logger manager cfg source sp narInfo upload = do
   let body = TE.encodeUtf8 (renderNarInfo narInfo)
-  response <- httpRequest manager "PUT" (cacheUrl cfg object) (authHeaders cfg) (Just body)
-  let status = HTTP.responseStatus response
-      refused = describeResponse label response
-  if status == HTTP.status200
-    then pure narInfo
-    else case upload of
-      NarUnconfirmed begun completion
-        | status == HTTP.status400 && begun < maxNarUploads -> do
-            logLine logger (retryTag <> refused <> "; uploading the NAR again")
-            -- The signatures the narinfo leaves out are the first upload's,
-            -- and were warned of then.
-            (resent, _, reupload) <- uploadNar logger manager cfg source begun sp
-            publishNarInfo logger manager cfg source sp resent reupload
-        | otherwise ->
-            throwError (refused <> "; the NAR's last completion: " <> completion <> " (" <> countedUploads begun <> " begun)")
-      NarStored -> throwError refused
+  answer <- withExceptT blaming (asking logger manager cfg "PUT" object (authHeaders cfg) (Just body) answered)
+  case (answer, upload) of
+    (NarInfoTaken, _) -> pure narInfo
+    (NarInfoRefused refused, NarUnconfirmed begun _) | begun < maxNarUploads -> do
+      logLine logger (retryTag <> refused <> "; uploading the NAR again")
+      -- The signatures the narinfo leaves out are the first upload's,
+      -- and were warned of then.
+      (resent, _, reupload) <- uploadNar logger manager cfg source begun sp
+      publishNarInfo logger manager cfg source sp resent reupload
+    (NarInfoRefused refused, _) -> throwError (blaming refused)
   where
     object = narInfoFileName sp
-    label = "PUT " <> object
+    answered label response
+      | HTTP.responseStatus response == HTTP.status400 = Right (NarInfoRefused (describeResponse label response))
+      | otherwise = NarInfoTaken <$ okay label response
+    -- A failure after a NAR that was not confirmed may be that NAR's.
+    blaming failure = case upload of
+      NarUnconfirmed begun completion -> failure <> "; the NAR's last completion: " <> completion <> " (" <> countedUploads begun <> " begun)"
+      NarStored -> failure
+
+-- | How the cache answered a narinfo.
+data NarInfoAnswer
+  = -- | 200: the cache holds it.
+    NarInfoTaken
+  | -- | 400: the cache does not accept it, or does not hold the NAR it
+    -- describes.  (the answer)
+    NarInfoRefused !Text
 
 -- | Fetch a just-pushed narinfo back and require the cache's signature on
 -- it, given the narinfo as it was sent: a @Sig@ line beyond those sent,
@@ -703,9 +709,7 @@ publishNarInfo logger manager cfg source sp narInfo upload = do
 verifySignedRoundTrip :: Logger -> HTTP.Manager -> PushConfig -> StorePath -> NarInfo -> ExceptT Text IO ()
 verifySignedRoundTrip logger manager cfg sp sent = do
   let object = narInfoFileName sp
-      url = pcCacheUrl cfg <> "/" <> object
-  response <- httpRequest manager "GET" url [] Nothing
-  expectOk ("GET " <> object) response
+  response <- asking logger manager cfg "GET" object [] Nothing okay
   narInfo <- liftEither (either (Left . T.pack) Right (parseNarInfo (responseText response)))
   when (null (niSigs narInfo \\ niSigs sent)) $
     throwError ("round-trip check failed: " <> object <> " came back unsigned by the cache")
@@ -757,14 +761,13 @@ data PartsAnswer
 -- part, in parts otherwise.
 sendNar :: Logger -> HTTP.Manager -> PushConfig -> Int -> Text -> BS.ByteString -> ExceptT Text IO NarUpload
 sendNar logger manager cfg begun object bytes
-  | BS.length bytes <= partSizeBytes (pcPartSize cfg) = putWholeNar manager cfg object bytes
+  | BS.length bytes <= partSizeBytes (pcPartSize cfg) = putWholeNar logger manager cfg object bytes
   | otherwise = uploadInParts logger manager cfg begun object bytes
 
 -- | Send a NAR's bytes in one @PUT@.
-putWholeNar :: HTTP.Manager -> PushConfig -> Text -> BS.ByteString -> ExceptT Text IO NarUpload
-putWholeNar manager cfg object bytes = do
-  response <- httpRequest manager "PUT" (cacheUrl cfg object) (authHeaders cfg) (Just bytes)
-  NarStored <$ expectOk ("PUT " <> object) response
+putWholeNar :: Logger -> HTTP.Manager -> PushConfig -> Text -> BS.ByteString -> ExceptT Text IO NarUpload
+putWholeNar logger manager cfg object bytes =
+  NarStored <$ asking logger manager cfg "PUT" object (authHeaders cfg) (Just bytes) okay
 
 -- | Send a NAR's bytes through a multipart upload, given how many uploads
 -- of it this push has begun before: begin one, send the parts, and
@@ -776,7 +779,7 @@ uploadInParts logger manager cfg begun object bytes = do
   case started of
     NoMultipart -> do
       logLine logger (narTag <> "POST " <> uploads <> " returned HTTP 404, so the NAR goes in one request")
-      putWholeNar manager cfg object bytes
+      putWholeNar logger manager cfg object bytes
     Begun (UploadId uploadId) -> do
       let upload = uploads <> "/" <> uploadId
       answer <- sendParts logger manager cfg upload parts
@@ -796,11 +799,9 @@ uploadInParts logger manager cfg begun object bytes = do
 -- lost or is one a retry could outlive.
 beginUpload :: Logger -> HTTP.Manager -> PushConfig -> Text -> ExceptT Text IO Begun
 beginUpload logger manager cfg uploads =
-  retrying logger cfg (answer <$> tryRequest manager "POST" (cacheUrl cfg uploads) (authHeaders cfg) Nothing)
+  asking logger manager cfg "POST" uploads (authHeaders cfg) Nothing answered
   where
-    label = "POST " <> uploads
-    answer (Left err) = Left (transportFailure label err)
-    answer (Right response)
+    answered label response
       | status == HTTP.status201 =
           maybe
             (Left (FatalFailure (label <> " answered with no upload id: " <> T.take errorBodyChars (responseText response))))
@@ -828,11 +829,9 @@ sendParts logger manager cfg upload = go . zip [1 :: Int ..]
 -- holds, so a part that did arrive is not doubled.
 sendPart :: Logger -> HTTP.Manager -> PushConfig -> Text -> BS.ByteString -> ExceptT Text IO PartsAnswer
 sendPart logger manager cfg path part =
-  retrying logger cfg (answer <$> tryRequest manager "PUT" (cacheUrl cfg path) (authHeaders cfg) (Just part))
+  asking logger manager cfg "PUT" path (authHeaders cfg) (Just part) answered
   where
-    label = "PUT " <> path
-    answer (Left err) = Left (transportFailure label err)
-    answer (Right response)
+    answered label response
       | status == HTTP.status200 = Right PartsHeld
       | status `elem` [HTTP.status404, HTTP.status409] = Right (PartsLost (describeResponse label response))
       | otherwise = Left (statusFailure label response)
@@ -849,14 +848,15 @@ sendPart logger manager cfg path part =
 -- either way.
 completeUpload :: Logger -> HTTP.Manager -> PushConfig -> Int -> Text -> Int -> Int -> ExceptT Text IO NarUpload
 completeUpload logger manager cfg begun upload count size = do
-  answer <- liftIO (tryRequest manager "POST" (cacheUrl cfg upload) (authHeaders cfg) (Just totals))
+  answer <- liftIO (tryRequest manager "POST" url (authHeaders cfg) (Just totals))
   case answer of
     Right response | HTTP.responseStatus response == HTTP.status200 -> pure NarStored
     unconfirmed -> do
-      let completion = either (attemptFailureMessage . transportFailure label) (describeResponse label) unconfirmed
+      let completion = either (attemptFailureMessage . transportFailure ("POST " <> url)) (describeResponse label) unconfirmed
       logLine logger (narTag <> completion <> "; the narinfo decides whether the NAR is stored")
       pure (NarUnconfirmed begun completion)
   where
+    url = cacheUrl cfg upload
     label = "POST " <> upload
     totals =
       TE.encodeUtf8
@@ -894,28 +894,35 @@ tryRequest manager method url headers body = try $ do
     chunks <- HTTP.brConsume (HTTP.responseBody response)
     pure (BS.concat chunks <$ response)
 
--- | 'tryRequest', with a failure of the request as a push error.
-httpRequest ::
+-- | Send a request that is safe to send again, for a path under the cache,
+-- under the push's retry policy, and read its response with the function
+-- given, which is given the request's name for a message.  A
+-- 'TransientFailure' is sent again after upstream's backoff, which
+-- upstream's transfer layer applies to an upload as to a download, and a
+-- 'FatalFailure', or the last attempt's failure, fails the push.  A
+-- retry is announced to the logger.
+asking ::
+  Logger ->
   HTTP.Manager ->
+  PushConfig ->
   BS.ByteString ->
   Text ->
   [(HTTP.HeaderName, BS.ByteString)] ->
   Maybe BS.ByteString ->
-  ExceptT Text IO (HTTP.Response BS.ByteString)
-httpRequest manager method url headers body =
-  ExceptT (first failed <$> tryRequest manager method url headers body)
-  where
-    failed = attemptFailureMessage . exceptionFailure (\detail -> "HTTP error for " <> url <> ": " <> T.pack detail)
-
--- | Run a request that is safe to send again under the push's retry
--- policy: a 'TransientFailure' is sent again after upstream's backoff,
--- which upstream's transfer layer applies to an upload as to a download
--- (@TransferItem::maybeRetry@ in @filetransfer.cc@ at 2.36.0), and a
--- 'FatalFailure', or the last attempt's failure, fails the push.  A
--- retry is announced to the logger.
-retrying :: Logger -> PushConfig -> IO (Either AttemptFailure a) -> ExceptT Text IO a
-retrying logger cfg attempt =
+  (Text -> HTTP.Response BS.ByteString -> Either AttemptFailure a) ->
+  ExceptT Text IO a
+asking logger manager cfg method path headers body answered =
   ExceptT (first attemptFailureMessage <$> retryTransient (pcTransferPolicy cfg) (ioRetryEffects logger) attempt)
+  where
+    attempt = (first (transportFailure (named url)) >=> answered (named path)) <$> tryRequest manager method url headers body
+    url = cacheUrl cfg path
+    named what = TE.decodeLatin1 method <> " " <> what
+
+-- | Read a response that has to be a 200, for 'asking'.
+okay :: Text -> HTTP.Response BS.ByteString -> Either AttemptFailure (HTTP.Response BS.ByteString)
+okay label response
+  | HTTP.responseStatus response == HTTP.status200 = Right response
+  | otherwise = Left (statusFailure label response)
 
 -- | A response the protocol gives no meaning, as an attempt's failure:
 -- transient when it is an error upstream's transfer layer retries
@@ -937,7 +944,8 @@ statusFailure label response
 
 -- | A request that got no response, as an attempt's failure, classified
 -- as upstream classifies a transfer's ('exceptionFailure'), with a
--- message naming the request and the client's failure.
+-- message naming the request by its whole URL, since the client's failure
+-- may not say which host it is of.
 transportFailure :: Text -> HTTP.HttpException -> AttemptFailure
 transportFailure label = exceptionFailure (\detail -> label <> " failed: " <> T.pack detail)
 
@@ -965,12 +973,6 @@ authHeaders :: PushConfig -> [(HTTP.HeaderName, BS.ByteString)]
 authHeaders cfg = case pcApiKey cfg of
   Nothing -> []
   Just key -> [("Authorization", bearerPrefix <> TE.encodeUtf8 key)]
-
--- | Require a 200 response, with a readable error otherwise.
-expectOk :: Text -> HTTP.Response BS.ByteString -> ExceptT Text IO ()
-expectOk label response =
-  unless (HTTP.responseStatus response == HTTP.status200) $
-    throwError (describeResponse label response)
 
 -- | The response body as text, decoded leniently: an error body need not
 -- be UTF-8, and what the protocol answers otherwise is ASCII.
