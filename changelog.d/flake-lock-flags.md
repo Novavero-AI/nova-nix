@@ -1,0 +1,1 @@
+- **Library API:** `NixConfig` gains `ncAllowDirtyLocks` and `ncCommitLockFileSummary`, for the settings `allow-dirty-locks` and `commit-lock-file-summary`, and `parseInputPath` is in `Nix.Flake.Lock`.

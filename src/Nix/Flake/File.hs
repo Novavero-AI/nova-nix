@@ -23,7 +23,6 @@ module Nix.Flake.File
     InputSource (..),
     FlakeSetting (..),
     ConfigSetting (..),
-    parseInputPath,
 
     -- * Reading
     FlakeSource (..),
@@ -35,8 +34,6 @@ import Control.Monad (foldM, forM_, unless, (>=>))
 import Data.Bifunctor (first)
 import Data.Bits (toIntegralSized)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BC
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -50,12 +47,12 @@ import Nix.Eval.Policy (hostPathRules)
 import Nix.Eval.SourcePos (PosIdx, RecordedPos (..), lookupPos, printPos)
 import Nix.Eval.Symbol (symbolText)
 import Nix.Eval.TreePath (SourceTree, TreePath, shownTreePath, treePathNames, treePathOf)
-import Nix.Eval.Types (AttrEntry (..), AttrSet, attrSetEntries, bytesToTextLossy, clistThunks, readThunkValueOrKind)
+import Nix.Eval.Types (AttrEntry (..), AttrSet, attrSetEntries, clistThunks, readThunkValueOrKind)
 import Nix.ExperimentalFeature (requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Print (positionText)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
-import Nix.Fetch.Input (TreeRequirement (..), isFlakeId)
-import Nix.Flake.Lock (InputName, InputPath (..))
+import Nix.Fetch.Input (TreeRequirement (..))
+import Nix.Flake.Lock (InputName, InputPath, parseInputPath)
 import Nix.Flake.Ref (FlakeRef, inputFlakeRefFromAttrs, parseFlakeRef, parseInputFlakeRef)
 import Nix.Json (renderJson)
 
@@ -99,15 +96,6 @@ data InputSource
     -- writes it.
     FromInput !InputPath
   deriving (Eq, Show)
-
--- | Read the path a @follows@ names an input by, its names separated by
--- slashes, an empty one passed over.
-parseInputPath :: ByteString -> Either Text InputPath
-parseInputPath = fmap InputPath . traverse name . filter (not . BS.null) . BC.split '/'
-  where
-    name element
-      | isFlakeId element = Right (bytesToTextLossy element)
-      | otherwise = Left ("invalid flake input attribute path element '" <> escapedControls (bytesToTextLossy element) <> "'")
 
 -- | The value of a setting a flake asks for.
 data ConfigSetting

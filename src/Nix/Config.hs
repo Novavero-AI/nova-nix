@@ -299,6 +299,12 @@ data NixConfig = NixConfig
     ncAllowDirty :: !Bool,
     -- | Upstream @warn-dirty@.
     ncWarnDirty :: !Bool,
+    -- | Upstream @allow-dirty-locks@: whether a lock file may hold an input
+    -- that a NAR hash checks but that is not locked, as a dirty work tree is.
+    ncAllowDirtyLocks :: !Bool,
+    -- | Upstream @commit-lock-file-summary@: the summary of the commit of a
+    -- lock file, empty for one that says what was done.
+    ncCommitLockFileSummary :: !ByteString,
     -- | Upstream @trust-tarballs-from-git-forges@.
     ncTrustTarballsFromGitForges :: !Bool,
     -- | Upstream's @sandbox@, when a source sets it.  Its default is
@@ -496,6 +502,8 @@ defaultNixConfigFor host =
       ncTraceImportFromDerivation = False,
       ncAllowDirty = True,
       ncWarnDirty = True,
+      ncAllowDirtyLocks = False,
+      ncCommitLockFileSummary = "",
       ncTrustTarballsFromGitForges = True,
       ncSandbox = Nothing,
       ncSandboxFallback = True,
@@ -1282,6 +1290,8 @@ resolveName name = case baseSetting name of
       | n == traceImportFromDerivationKey = Just (BoolSetting TraceImportFromDerivationField)
       | n == allowDirtyKey = Just (BoolSetting AllowDirtyField)
       | n == warnDirtyKey = Just (BoolSetting WarnDirtyField)
+      | n == allowDirtyLocksKey = Just (BoolSetting AllowDirtyLocksField)
+      | n == commitLockFileSummaryKey || n == commitLockFileSummaryAlias = Just (BytesSetting CommitLockFileSummaryField)
       | n == trustTarballsFromGitForgesKey = Just (BoolSetting TrustTarballsFromGitForgesField)
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
@@ -1376,6 +1386,7 @@ data BoolField
   | TraceImportFromDerivationField
   | AllowDirtyField
   | WarnDirtyField
+  | AllowDirtyLocksField
   | TrustTarballsFromGitForgesField
   | SandboxFallbackField
   | RequireDropGroupsField
@@ -1402,6 +1413,7 @@ data BytesField
   | BashPromptPrefixField
   | BashPromptSuffixField
   | FlakeRegistryField
+  | CommitLockFileSummaryField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
@@ -1467,6 +1479,7 @@ bytesFieldKey BashPromptField = bashPromptKey
 bytesFieldKey BashPromptPrefixField = bashPromptPrefixKey
 bytesFieldKey BashPromptSuffixField = bashPromptSuffixKey
 bytesFieldKey FlakeRegistryField = flakeRegistryKey
+bytesFieldKey CommitLockFileSummaryField = commitLockFileSummaryKey
 
 stringSetFieldKey :: StringSetField -> ByteString
 stringSetFieldKey SandboxPathsField = sandboxPathsKey
@@ -1559,6 +1572,7 @@ boolFieldKey AllowImportFromDerivationField = allowImportFromDerivationKey
 boolFieldKey TraceImportFromDerivationField = traceImportFromDerivationKey
 boolFieldKey AllowDirtyField = allowDirtyKey
 boolFieldKey WarnDirtyField = warnDirtyKey
+boolFieldKey AllowDirtyLocksField = allowDirtyLocksKey
 boolFieldKey TrustTarballsFromGitForgesField = trustTarballsFromGitForgesKey
 boolFieldKey SandboxFallbackField = sandboxFallbackKey
 boolFieldKey RequireDropGroupsField = requireDropGroupsKey
@@ -1586,6 +1600,7 @@ getBool AllowImportFromDerivationField = Just . ncAllowImportFromDerivation
 getBool TraceImportFromDerivationField = Just . ncTraceImportFromDerivation
 getBool AllowDirtyField = Just . ncAllowDirty
 getBool WarnDirtyField = Just . ncWarnDirty
+getBool AllowDirtyLocksField = Just . ncAllowDirtyLocks
 getBool TrustTarballsFromGitForgesField = Just . ncTrustTarballsFromGitForges
 getBool SandboxFallbackField = Just . ncSandboxFallback
 getBool RequireDropGroupsField = ncRequireDropSupplementaryGroups
@@ -1611,6 +1626,7 @@ setBool AllowImportFromDerivationField v config = config {ncAllowImportFromDeriv
 setBool TraceImportFromDerivationField v config = config {ncTraceImportFromDerivation = v}
 setBool AllowDirtyField v config = config {ncAllowDirty = v}
 setBool WarnDirtyField v config = config {ncWarnDirty = v}
+setBool AllowDirtyLocksField v config = config {ncAllowDirtyLocks = v}
 setBool TrustTarballsFromGitForgesField v config = config {ncTrustTarballsFromGitForges = v}
 setBool SandboxFallbackField v config = config {ncSandboxFallback = v}
 setBool RequireDropGroupsField v config = config {ncRequireDropSupplementaryGroups = Just v}
@@ -1647,6 +1663,7 @@ getBytes BashPromptField = Just . ncBashPrompt
 getBytes BashPromptPrefixField = Just . ncBashPromptPrefix
 getBytes BashPromptSuffixField = Just . ncBashPromptSuffix
 getBytes FlakeRegistryField = Just . ncFlakeRegistry
+getBytes CommitLockFileSummaryField = Just . ncCommitLockFileSummary
 
 -- | Upstream's @Setting\<std::string\>@: the value as it reads, its tokens
 -- joined by single spaces.
@@ -1661,6 +1678,7 @@ setBytes BashPromptField v config = config {ncBashPrompt = v}
 setBytes BashPromptPrefixField v config = config {ncBashPromptPrefix = v}
 setBytes BashPromptSuffixField v config = config {ncBashPromptSuffix = v}
 setBytes FlakeRegistryField v config = config {ncFlakeRegistry = v}
+setBytes CommitLockFileSummaryField v config = config {ncCommitLockFileSummary = v}
 
 -- | Upstream's Boolean spellings (@BaseSetting\<bool\>::parse@): anything
 -- else is an error with upstream's wording, which names the setting alone,
@@ -1697,8 +1715,8 @@ resolveConfigWarnings = applyWithWarnings defaultNixConfig
 
 -- | Apply assignments onto a configuration in order, with the warnings
 -- each gives ('resolveConfigWarnings').  The settings a feature gates so
--- far are @flake-registry@, @use-registries@ and @accept-flake-config@,
--- which @flakes@ gates.
+-- far are those of the flake registries, of lock files and of what a flake
+-- asks for, which @flakes@ gates.
 applyWithWarnings :: NixConfig -> [ConfigAssignment] -> ([Text], Either Text NixConfig)
 applyWithWarnings config [] = ([], Right config)
 applyWithWarnings config (assignment@(ConfigAssignment name value) : rest) = case resolveName name of
@@ -1713,7 +1731,9 @@ applyWithWarnings config (assignment@(ConfigAssignment name value) : rest) = cas
     continue said (Right applied) = first (said ++) (applyWithWarnings applied rest)
     ofFlakes = \case
       BytesSetting FlakeRegistryField -> Just flakeRegistryKey
+      BytesSetting CommitLockFileSummaryField -> Just commitLockFileSummaryKey
       BoolSetting UseRegistriesField -> Just useRegistriesKey
+      BoolSetting AllowDirtyLocksField -> Just allowDirtyLocksKey
       BoolSetting AcceptFlakeConfigField -> Just acceptFlakeConfigKey
       _ -> Nothing
     ignored key feature = "Ignoring setting '" <> TE.decodeUtf8 key <> "' because experimental feature '" <> featureName feature <> "' is not enabled"
@@ -1925,6 +1945,7 @@ boolCarriage AllowImportFromDerivationField = ClientsOwn
 boolCarriage TraceImportFromDerivationField = ClientsOwn
 boolCarriage AllowDirtyField = ClientsOwn
 boolCarriage WarnDirtyField = ClientsOwn
+boolCarriage AllowDirtyLocksField = ClientsOwn
 boolCarriage TrustTarballsFromGitForgesField = ClientsOwn
 boolCarriage SandboxFallbackField = everySystem
 boolCarriage RequireDropGroupsField = Sent (EverySystemBut [windowsOs])
@@ -1982,6 +2003,7 @@ bytesCarriage BashPromptField = ClientsOwn
 bytesCarriage BashPromptPrefixField = ClientsOwn
 bytesCarriage BashPromptSuffixField = ClientsOwn
 bytesCarriage FlakeRegistryField = ClientsOwn
+bytesCarriage CommitLockFileSummaryField = ClientsOwn
 
 stringSetCarriage :: StringSetField -> Carriage
 stringSetCarriage SandboxPathsField = everySystem
@@ -2100,6 +2122,12 @@ traceVerboseKey = "trace-verbose"
 allowDirtyKey, warnDirtyKey :: ByteString
 allowDirtyKey = "allow-dirty"
 warnDirtyKey = "warn-dirty"
+
+-- | The settings of a flake's lock file.
+allowDirtyLocksKey, commitLockFileSummaryKey, commitLockFileSummaryAlias :: ByteString
+allowDirtyLocksKey = "allow-dirty-locks"
+commitLockFileSummaryKey = "commit-lock-file-summary"
+commitLockFileSummaryAlias = "commit-lockfile-summary"
 
 -- | Whether a forge's archive of a commit is trusted to be that commit's.
 trustTarballsFromGitForgesKey :: ByteString

@@ -582,6 +582,7 @@ library cli
     Nix.Cli.Daemon.Posix.Plan
     Nix.Cli.Exchange
     Nix.Cli.FlakeSettings
+    Nix.Cli.Locking
     Nix.Cli.Missing
     Nix.Cli.Reference
     Nix.Cli.Release

@@ -1,12 +1,13 @@
 -- | Tests of locking a flake over made-up flakes, with nothing fetched, and
 -- of what becomes of the lock file it comes to, written to a Git work tree
--- included.
+-- included, and what a command's flags and settings say of either.
 module Test.FlakeLocking
   ( testLockWalk,
     testLockPlan,
     testLockPlace,
     testLockWriting,
     testLockWritingIO,
+    testLockFlags,
   )
 where
 
@@ -34,6 +35,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
+import Nix.Cli.Locking (LockFlag (..), Locker (..), lockFlag, lockUse, overriddenInput, updatedInputs, withLockSettings)
+import Nix.Config (ConfigAssignment (..), NixConfig (..), defaultNixConfig, resolveConfigWarnings)
 import Nix.Eval (repositoryVariables)
 import Nix.Eval.IO (foldHostProgram)
 import Nix.Eval.Policy (ForgeArchives (..), PathRules (..))
@@ -48,7 +51,7 @@ import Nix.Flake.Lock.Plan (LockChanges (..), LockCommit (..), LockPlace (..), L
 import Nix.Flake.Lock.Walk (InputFlake (..), LockRequest (..), Locking (..), SaidBy (..), Sources (..), UnlockedInputs (..), UpdatedInputs (..), lockFlake)
 import Nix.Flake.Lock.Write (LockWriter (..), carryOut, hostLockWriter, inStoreDirectory, lockPlace)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString, parseInputFlakeRef)
-import Nix.HostPath (hostPathFromBytes, hostPathText)
+import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
 import Nix.Store.Path (StoreDir (..))
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified System.Directory as Dir
@@ -1401,3 +1404,98 @@ testLockWritingIO = do
     carriedOut = either (pure . Left) (carryOut (hostLockWriter (const (pure ()))) one) . fst . runChecked
     -- A refusal, by how it begins and ends.
     isLike start end = first (\why -> start `T.isPrefixOf` why && end `T.isSuffixOf` T.replace "\\" "/" why)
+
+-- ---------------------------------------------------------------------------
+-- What the command line and the settings say
+-- ---------------------------------------------------------------------------
+
+testLockFlags :: IO [Bool]
+testLockFlags = do
+  putStrLn "flake/lock-flags"
+  sequence
+    [ runTest "each flag is read with its values, and what follows it is left" $
+        assertEqual
+          "flags"
+          [Just (Right (flag, ["rest"])) | (flag, _) <- spelled]
+          [lockFlag UsesFlake (given ++ ["rest"]) | (_, given) <- spelled]
+          `andThen` assertEqual
+            "short of a value"
+            [Just (Left "--override-input requires an input path and a flake reference"), Just (Left "--reference-lock-file requires a value"), Just (Left "--output-lock-file requires a value")]
+            (map (lockFlag UsesFlake) [["--override-input", "a"], ["--reference-lock-file"], ["--output-lock-file"]])
+          `andThen` assertEqual "no flag of these" Nothing (lockFlag UsesFlake ["--impure"]),
+      runTest "a command that writes the lock file takes no flag that keeps it from that" $
+        assertEqual
+          "refused"
+          [(LocksInputs, NoWriteLockFile), (UpdatesInputs, NoUpdateLockFile), (UpdatesInputs, NoWriteLockFile)]
+          [(locker, flag) | locker <- [minBound .. maxBound], (flag, given) <- spelled, isNothing (lockFlag locker given)],
+      runTest "a command writes the lock file, and refuses one that is not locked where that is all it is for" $
+        assertEqual
+          "uses"
+          [LockUse WritesLock Nothing AllowsChanges unlocked RefuseDirtyLocks LeavesUncommitted | unlocked <- [RefusesUnlocked, WarnsOfUnlocked, WarnsOfUnlocked]]
+          [lockUse defaultNixConfig locker [] Nothing | locker <- [LocksInputs, UpdatesInputs, UsesFlake]],
+      runTest "an override is written by the commands that lock, and by no other" $
+        assertEqual
+          "writing"
+          [WritesLock, WritesLock, KeepsInMemory]
+          [luWriting (lockUse defaultNixConfig locker [OverrideInput "a" "b"] Nothing) | locker <- [LocksInputs, UpdatesInputs, UsesFlake]]
+          `andThen` assertEqual "said so" KeepsInMemory (luWriting (lockUse defaultNixConfig UsesFlake [NoWriteLockFile] Nothing)),
+      runTest "the other flags and the settings each say one thing" $
+        let plain = lockUse defaultNixConfig UsesFlake [] Nothing
+            under config = lockUse config UsesFlake [] Nothing
+            quiet = defaultNixConfig {ncWarnDirty = False}
+         in assertEqual "output" plain {luOutput = Just output} (lockUse defaultNixConfig UsesFlake [OutputLockFile "out"] (Just output))
+              `andThen` assertEqual "no changes" plain {luChanges = RefusesChanges} (lockUse defaultNixConfig UsesFlake [NoUpdateLockFile] Nothing)
+              `andThen` assertEqual "commit" plain {luCommit = CommitsLock "why"} (lockUse defaultNixConfig {ncCommitLockFileSummary = "why"} UsesFlake [CommitLockFile] Nothing)
+              `andThen` assertEqual "a summary alone" plain (under defaultNixConfig {ncCommitLockFileSummary = "why"})
+              `andThen` assertEqual "allow-dirty-locks" plain {luDirtyLocks = AllowDirtyLocks} (under defaultNixConfig {ncAllowDirtyLocks = True})
+              `andThen` assertEqual
+                "the flags of that name set it, the last one over the others, and are read nowhere else"
+                ([False, True, True, False], plain)
+                ( [ ncAllowDirtyLocks (withLockSettings flags defaultNixConfig {ncAllowDirtyLocks = configured})
+                  | (configured, flags) <- [(False, []), (True, [CommitLockFile]), (False, map SetDirtyLocks [RefuseDirtyLocks, AllowDirtyLocks]), (True, [SetDirtyLocks RefuseDirtyLocks])]
+                  ],
+                  lockUse defaultNixConfig UsesFlake [SetDirtyLocks AllowDirtyLocks] Nothing
+                )
+              `andThen` assertEqual "warn-dirty" plain {luUnlocked = SilentOfUnlocked} (under quiet)
+              `andThen` assertEqual "warn-dirty of flake lock" RefusesUnlocked (luUnlocked (lockUse quiet LocksInputs [] Nothing)),
+      runTest "an override names an input" $
+        assertEqual
+          "inputs"
+          [ Right ("a" :| ["b"]),
+            Left "--override-input was passed a zero-length input path, which would refer to the flake itself, not an input",
+            Left "invalid flake input attribute path element '.'"
+          ]
+          (map overriddenInput ["a//b", "/", "./a"]),
+      runTest "an update names inputs, or means every one" $
+        assertEqual
+          "inputs"
+          [ ([], Right EveryInput),
+            ([], Right (TheseInputs (Set.fromList ["a" :| [], "a" :| ["b"]]))),
+            (["Input 'a/b' was specified multiple times. You may have done this by accident."], Right (TheseInputs (Set.singleton ("a" :| ["b"])))),
+            (["Invalid flake input './a'. To update a specific flake, use 'nova-nix flake update --flake ./a' instead."], Left "invalid flake input attribute path element '.'"),
+            ( ["Input 'a' was specified multiple times. You may have done this by accident.", "Invalid flake input ''. To update a specific flake, use 'nova-nix flake update --flake ' instead."],
+              Left "input path to be updated cannot be zero-length; it would refer to the flake itself, not an input"
+            )
+          ]
+          (map updatedInputs [[], ["a", "a/b"], ["a/b", "a//b"], ["./a", "b"], ["a", "a", ""]]),
+      runTest "the settings of a lock file need the flakes feature, and an alias is named as its setting" $
+        let set = [ConfigAssignment "allow-dirty-locks" "true", ConfigAssignment "commit-lockfile-summary" "why"]
+            ignored name = "Ignoring setting '" <> name <> "' because experimental feature 'flakes' is not enabled"
+         in assertEqual "off" ([ignored "allow-dirty-locks", ignored "commit-lock-file-summary"], Right defaultNixConfig) (resolveConfigWarnings set)
+              `andThen` assertEqual
+                "on"
+                ([], Right (True, "why"))
+                (fmap (\config -> (ncAllowDirtyLocks config, ncCommitLockFileSummary config)) <$> resolveConfigWarnings (ConfigAssignment "experimental-features" "flakes" : set))
+    ]
+  where
+    output = asciiPath "out"
+    spelled =
+      [ (OverrideInput "a/b" "github:o/r", ["--override-input", "a/b", "github:o/r"]),
+        (ReferenceLockFile "f", ["--reference-lock-file", "f"]),
+        (OutputLockFile "f", ["--output-lock-file", "f"]),
+        (NoUpdateLockFile, ["--no-update-lock-file"]),
+        (NoWriteLockFile, ["--no-write-lock-file"]),
+        (CommitLockFile, ["--commit-lock-file"]),
+        (SetDirtyLocks AllowDirtyLocks, ["--allow-dirty-locks"]),
+        (SetDirtyLocks RefuseDirtyLocks, ["--no-allow-dirty-locks"])
+      ]
