@@ -47,7 +47,7 @@ import Nix.Eval.Policy (hostPathRules)
 import Nix.Eval.SourcePos (PosIdx, RecordedPos (..), lookupPos, printPos)
 import Nix.Eval.Symbol (symbolText)
 import Nix.Eval.TreePath (SourceTree, TreePath, shownTreePath, treePathNames, treePathOf)
-import Nix.Eval.Types (AttrEntry (..), AttrSet, attrSetEntries, clistThunks, readThunkValueOrKind)
+import Nix.Eval.Types (AttrEntry (..), AttrSet, attrSetEntries, clistThunks, readThunkValueOrKind, throwOutside)
 import Nix.ExperimentalFeature (requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Print (positionText)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
@@ -176,13 +176,13 @@ readFlakeFile source set = do
   let attribute name = lookup name attributes
   description <- traverse (literal source "a string" stringBytes) (attribute descriptionAttr)
   (stated, selfAttrs) <- maybe (pure (Map.empty, Map.empty)) (readInputs source) (attribute inputsAttr)
-  outputs <- maybe (throwEvalError ("flake '" <> fsReference source <> "' lacks attribute '" <> outputsAttr <> "'")) pure (attribute outputsAttr)
+  outputs <- maybe (throwOutside ("flake '" <> fsReference source <> "' lacks attribute '" <> outputsAttr <> "'")) pure (attribute outputsAttr)
   named <- literal source "a function" argumentNames outputs >>= traverse registryInput . filter (/= selfInput)
   settings <- maybe (pure Map.empty) (readConfig source) (attribute configAttr)
   forM_ attributes $ \(name, entry) ->
     unless (name `elem` [descriptionAttr, inputsAttr, outputsAttr, configAttr]) $ do
       at <- shownPosition source (entryPos entry)
-      throwEvalError ("flake '" <> fsReference source <> "' has an unsupported attribute '" <> escapedControls name <> "', at " <> at)
+      throwOutside ("flake '" <> fsReference source <> "' has an unsupported attribute '" <> escapedControls name <> "', at " <> at)
   pure (FlakeFile description (Map.union stated (Map.fromList named)) selfAttrs settings)
   where
     registryInput name = do
@@ -217,7 +217,7 @@ readOverrides source = literalMembers source >=> fmap Map.fromList . traverse ov
     override (name, entry)
       | name == selfInput = do
           at <- shownPosition source (entryPos entry)
-          throwEvalError ("'" <> selfInput <> "' input attribute not allowed at " <> at)
+          throwOutside ("'" <> selfInput <> "' input attribute not allowed at " <> at)
       | otherwise = (name,) <$> readInput source entry
 
 -- | An input as it is read, one of its attributes after another.
@@ -248,7 +248,7 @@ readInput source entry = withCallFrame $ do
       "flake" -> (\isFlake -> parts {ipIsFlake = isFlake}) <$> literal source "a Boolean" flag value
       "inputs" -> (\overrides -> parts {ipOverrides = overrides}) <$> readOverrides source value
       "follows" -> do
-        followed <- literal source "a string" stringBytes value >>= either throwEvalError pure . parseInputPath
+        followed <- literal source "a string" stringBytes value >>= either throwOutside pure . parseInputPath
         pure parts {ipFollows = Just followed}
       _ -> (\attrs -> parts {ipAttrs = attrs}) <$> inputAttribute (ipAttrs parts) attribute
     flag = \case
@@ -260,7 +260,7 @@ readInput source entry = withCallFrame $ do
             Just <$> inputStep (`inputFlakeRefFromAttrs` maybe id (Map.insert "url" . AttrString) (ipUrl parts) (ipAttrs parts))
       | Just (name, _) <- Map.lookupMin (ipAttrs parts) = refused ("unexpected flake input attribute '" <> escapedControls name <> "', at ")
       | otherwise = traverse (\url -> inputStep (\ctx -> parseInputFlakeRef ctx (if ipIsFlake parts then RequireTree else AllowFile) url)) (ipUrl parts)
-    refused message = shownPosition source (entryPos entry) >>= throwEvalError . (message <>)
+    refused message = shownPosition source (entryPos entry) >>= throwOutside . (message <>)
 
 -- | The @url@ of an input: a string, or a path in the flake's tree.
 inputUrl :: (MonadEval m) => FlakeSource -> AttrEntry -> m ByteString
@@ -273,7 +273,7 @@ inputUrl source entry = literal source "a string or a path" given entry >>= eith
     url path = maybe (outside path) pure (pathUrl source path)
     outside path = do
       at <- shownPosition source (entryPos entry)
-      throwEvalError ("input attribute path '" <> escapedControls path <> "' at " <> at <> " must be in the same source tree as " <> shownTreePath (fsTree source) (fsDirectory source))
+      throwOutside ("input attribute path '" <> escapedControls path <> "' at " <> at <> " must be in the same source tree as " <> shownTreePath (fsTree source) (fsDirectory source))
 
 -- | One attribute of an input's reference added to those before it: a
 -- string, a Boolean or an integer.  Public keys may be any value, which is
@@ -288,7 +288,7 @@ inputAttribute attrs (name, AttrEntry _ thunk) = do
     other
       | name == "publicKeys" -> do
           features <- epExperimentalFeatures <$> evalPolicy
-          either throwEvalError pure (requireFeature verifiedFetchesFeature features)
+          either throwOutside pure (requireFeature verifiedFetchesFeature features)
           AttrString . renderJson . fst <$> valueToJSON (force thunk)
       | otherwise -> throwEvalError ("flake input attribute '" <> escapedControls name <> "' is " <> either id typeName other <> " while a string, Boolean, or integer is expected")
 
@@ -326,7 +326,7 @@ literal source wanted taken (AttrEntry pos thunk) =
     Just found -> pure found
     Nothing -> do
       at <- shownPosition source pos
-      throwEvalError ("expected " <> wanted <> " but got " <> either id kindName value <> " at " <> at)
+      throwOutside ("expected " <> wanted <> " but got " <> either id kindName value <> " at " <> at)
 
 -- | The attributes of a set that is written out.
 literalMembers :: (MonadEval m) => FlakeSource -> AttrEntry -> m [(Text, AttrEntry)]

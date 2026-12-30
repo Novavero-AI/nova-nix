@@ -978,7 +978,7 @@ resolveEntry access entry = do
     Just resolved -> pure resolved
     Nothing -> do
       when (esFetchedEntries st == RefuseFetchedEntries && (isJust (nixPathFlakeRef entry) || isNixPathDownload entry)) $
-        throwEvalError ("the search path entry '" <> bytesToTextLossy entry <> "' would be fetched with no hash to hold it to")
+        throwOutside ("the search path entry '" <> bytesToTextLossy entry <> "' would be fetched with no hash to hold it to")
       resolved <- case nixPathFlakeRef entry of
         Just ref -> Just <$> resolveFlakeEntry ref
         Nothing -> do
@@ -1217,7 +1217,7 @@ settledInput shown input digest found = do
         settled <- inputFeatureAttr inputRev found
         unless (settled == Just rev) $ do
           named <- inputUrlText (withNarHash found digest)
-          throwEvalError ("'rev' attribute mismatch in input '" <> named <> "', expected " <> bytesToHexText (snd rev))
+          throwOutside ("'rev' attribute mismatch in input '" <> named <> "', expected " <> bytesToHexText (snd rev))
       pure found
   where
     hashed = inputScheme input `elem` [Just SchemeTarball, Just SchemeFile]
@@ -1248,11 +1248,11 @@ schemeTree shown hold input = addErrorTraceBut (fetchingInput shown) $ \apart ->
     final <- inputAttr isFinalInput input
     -- A final input has no count but the one it gives.
     pure fetched {fetchedInput = known, fetchedUncounted = if final then Nothing else fetchedUncounted fetched}
-  Just SchemeMercurial -> throwEvalError "nova-nix does not fetch Mercurial repositories"
-  Just SchemeIndirect -> throwEvalError (lookupNotAllowed shown)
+  Just SchemeMercurial -> throwOutside "nova-nix does not fetch Mercurial repositories"
+  Just SchemeIndirect -> throwOutside (lookupNotAllowed shown)
   _ -> maybe unsupported (\repository -> forgeTree shown (apart . hold) repository input) (forgeRepository input)
   where
-    unsupported = throwEvalError ("cannot fetch unsupported input '" <> attrsJsonText (inputAttrs input) <> "'")
+    unsupported = throwOutside ("cannot fetch unsupported input '" <> attrsJsonText (inputAttrs input) <> "'")
 
 -- | 'addErrorTrace', except for a failure of the action that the function
 -- given runs: that one keeps the lines it has.  A flag tells the two apart,
@@ -1307,13 +1307,13 @@ sourceAt :: Text -> Input -> EvalIO SourceAt
 sourceAt shown input = do
   st <- EvalIO ask
   declared <- inputAttr (strAttr "path") input
-  path <- canonPathValue <$> either (const (throwEvalError ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure (TE.decodeUtf8' declared)
-  unless (isAbsolutePath currentHost path) $ throwEvalError ("cannot fetch input '" <> shown <> "' because it uses a relative path")
+  path <- canonPathValue <$> either (const (throwOutside ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure (TE.decodeUtf8' declared)
+  unless (isAbsolutePath currentHost path) $ throwOutside ("cannot fetch input '" <> shown <> "' because it uses a relative path")
   stored <- case SP.parseStorePath SP.defaultStoreDir path of
     Just sp | SP.spName sp == "source" -> storePathHeld sp
     _ -> pure False
   file <- if stored then evalStoreTextPath path else pure (T.unpack (locatedPath st path))
-  wrapIO (try (statSource file)) >>= either (throwEvalError . openingFileMessage path) pure
+  wrapIO (try (statSource file)) >>= either (throwOutside . openingFileMessage path) pure
   pure (SourceAt path file stored)
 
 -- | The tree at what a @path@ input names.
@@ -1357,7 +1357,7 @@ tarballTree shown input = do
       nameOf downloaded = fst (runChecked (served downloaded >>= treeName . stored))
   (path, downloaded) <- fetchArchive ServedTree parsed nameOf hold >>= either throwFetchFailure pure
   allowPath path
-  known <- either throwEvalError (settled downloaded) (fst (runChecked (served downloaded)))
+  known <- either throwOutside (settled downloaded) (fst (runChecked (served downloaded)))
   pure (fetchedAs known (path, downloadedDigest downloaded))
 
 -- | A @tarball@ input as its download was served: the tarball at the URL the
@@ -1383,7 +1383,7 @@ fileTree :: Text -> Input -> EvalIO FetchedInput
 fileTree shown input = do
   url <- bytesToTextLossy <$> inputAttr (strAttr "url") input
   name <- inputStep (const (treeName input))
-  bytes <- fetchAllowedFile Nothing (void . settled) url name heldToNothing >>= either throwEvalError readFileBytes
+  bytes <- fetchAllowedFile Nothing (void . settled) url name heldToNothing >>= either throwOutside readFileBytes
   known <- settled bytes
   fetchedAs known <$> storeFetched name (regularFile bytes)
   where
@@ -1429,12 +1429,12 @@ forgeCommit :: Maybe Credential -> ForgeRepository -> Input -> EvalIO Commit
 forgeCommit credential repository input =
   inputFeatureAttr inputRev input >>= maybe asked (given . snd)
   where
-    given = maybe (throwEvalError "a forge's revision is a SHA-1") pure . commitFromDigest
+    given = maybe (throwOutside "a forge's revision is a SHA-1") pure . commitFromDigest
     asked = do
       ref <- fromMaybe (TE.encodeUtf8 defaultFetchRef) <$> inputAttr (maybeStrAttr "ref") input
       shown <- inputUrlText input {inputAttrs = Map.insert "ref" (AttrString ref) (inputAttrs input)}
-      refCommit readPage shown repository ref >>= either throwEvalError pure
-    readPage url = fetchAllowedFile credential heldToNothing (bytesToTextLossy url) "source" heldToNothing >>= either throwEvalError readFileBytes
+      refCommit readPage shown repository ref >>= either throwOutside pure
+    readPage url = fetchAllowedFile credential heldToNothing (bytesToTextLossy url) "source" heldToNothing >>= either throwOutside readFileBytes
 
 -- | The entries of every flake registry the session names
 -- ('sessionFlakeRegistries'), in their order, each read once a session, as
@@ -1471,7 +1471,7 @@ flakeRegistries = do
       -- not there.
       maybe (pure []) (wrapIO . OP.decodeFS >=> entriesIn ctx path) found
     registryEntries ctx (RegistryUrl url) =
-      fetchUrlBytes url >>= either throwEvalError (withWarnings . readRegistry ctx url)
+      fetchUrlBytes url >>= either throwOutside (withWarnings . readRegistry ctx url)
     -- Upstream's pathExists, an lstat, then its read of a source file
     -- ('readRegularFile').
     entriesIn ctx path file = do
@@ -1479,7 +1479,7 @@ flakeRegistries = do
       wrapIO (try (statSource file)) >>= \case
         Left failure
           | absentPath failure -> pure []
-          | otherwise -> throwEvalError (sourceErrorMessage StatPath path failure)
+          | otherwise -> throwOutside (sourceErrorMessage StatPath path failure)
         Right () ->
           wrapIO (try (readRegularFile file)) >>= \case
             Left failure -> cannotRead (sourceErrorMessage ReadFile path failure)
@@ -2178,7 +2178,7 @@ instance MonadEval EvalIO where
   registryFlake use ref = do
     registries <- flakeRegistries
     ctx <- flakeInputContext
-    either throwEvalError pure (lookupInRegistries ctx use registries ref)
+    either throwOutside pure (lookupInRegistries ctx use registries ref)
 
   flakeValue = getFlake
 
@@ -4233,7 +4233,7 @@ cachedFetch kind url nameOf hold download store = do
     method = fetchIngestion kind
     reuse entry = do
       hold (entryDownloaded entry)
-      name <- either throwEvalError pure (nameOf (entryDownloaded entry))
+      name <- either throwOutside pure (nameOf (entryDownloaded entry))
       Right . (,entryDownloaded entry) <$> heldPath name method entry
     transfer cache held = do
       delivered <- wrapIO (download (held >>= validatorOf))
@@ -4303,7 +4303,7 @@ storeArchive scratch nameOf hold immutable (DatedTree tree modified) = do
   Hash.NixHash digest <- wrapIO (treeNarHash scratch tree)
   let downloaded = Downloaded {downloadedDigest = digest, downloadedModified = modified, downloadedImmutable = immutable}
   hold downloaded
-  name <- either throwEvalError pure (nameOf downloaded)
+  name <- either throwOutside pure (nameOf downloaded)
   sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion digest)
   let destPath = canonicalStorePathText sp
   writtenFor Fetched sp (NarWrite name <$> wrapIO (treeNarBytes scratch tree)) $
