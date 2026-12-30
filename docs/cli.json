@@ -1900,7 +1900,7 @@
         "name": "experimental-features"
       },
       {
-        "description": "The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one `builtins.fetchTree` looks a flake ID up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
+        "description": "The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
         "flag": null,
         "name": "flake-registry"
       },
@@ -1908,6 +1908,11 @@
         "description": "Tokens to fetch the flakes of GitHub, GitLab and SourceHut with, which a private repository needs and which raise the number of requests GitHub answers, each a `HOST=TOKEN`, `HOST/OWNER=TOKEN` or `HOST/OWNER/REPO=TOKEN`, of which the longest that names a repository is used; a token for GitLab begins with its kind, `PAT:` for a personal access token or `OAuth2:`",
         "flag": null,
         "name": "access-tokens"
+      },
+      {
+        "description": "Whether `builtins.getFlake` looks up a flake ID, such as `nixpkgs`, in the flake registries, its own argument's as well as those of the flake's inputs (default: true); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
+        "flag": null,
+        "name": "use-registries"
       },
       {
         "description": "Whether a build runs in a sandbox: `true`, `relaxed` (a build that is fixed-output or sets `__noChroot` does not) or `false`; on Windows a process whose builds run as build accounts sandboxes a build in a less privileged AppContainer of its own, and builds one it does not sandbox as a build account in none, except that `relaxed` acts as `true` for a client the daemon does not trust, whose fixed-output build then runs in a container on the host's network and whose derivation that sets `__noChroot` is refused (default: `true` on Linux and in a Windows process whose token holds `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`, `false` elsewhere)",
@@ -2399,7 +2404,7 @@
         "nova-nix derivation show",
         "nova-nix profile add"
       ],
-      "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets that builtin, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
+      "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
       "name": "--extra-experimental-features",
       "spellings": [
         "--extra-experimental-features"

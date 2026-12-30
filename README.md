@@ -77,7 +77,8 @@ says what each release changed.
 
 ## Status
 
-nova-nix is experimental. Flakes and `nix-shell` are not implemented. Builds
+nova-nix is experimental. `builtins.getFlake` evaluates a flake; the flake
+commands and `nix-shell` are not implemented. Builds
 are sandboxed by default on Linux, and on Windows where nova-nix's service runs
 them, which an
 [install for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md#on-windows)

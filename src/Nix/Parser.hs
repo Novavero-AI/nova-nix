@@ -76,6 +76,7 @@ module Nix.Parser
 
     -- * Errors
     SourceError (..),
+    sourceErrorIn,
     renderSourceError,
     ParseError (..),
   )
@@ -159,6 +160,15 @@ data SourceError
     -- variable sits, and @builtins.tryEval@ cannot catch it.
     UndefinedVariable !UnboundVariable !ByteString
   deriving (Eq, Show)
+
+-- | A source error as one of the origin given, for a message that names the
+-- source otherwise than its positions do.
+sourceErrorIn :: SourceOrigin -> SourceError -> SourceError
+sourceErrorIn origin sourceError = case sourceError of
+  SyntaxError _ err source -> SyntaxError origin err {peFile = sourceName origin} source
+  UndefinedVariable (UnboundVariable at name) source -> UndefinedVariable (UnboundVariable (moved <$> at) name) source
+  where
+    moved (SrcPos _ line column) = SrcPos origin line column
 
 -- | A source error as it is reported under its @error: @ lead, as
 -- upstream's error printer reports one: its message, then its position

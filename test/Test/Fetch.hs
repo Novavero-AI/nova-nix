@@ -582,8 +582,8 @@ testFlakeRefBuiltins = do
           <$> evalWithFlakes "builtins.flakeRefToString { type = \"path\"; path = \"/a\"; revCount = -1; }",
       runTest "with no feature on, a GitHub reference is refused" $
         assertEvalError "parseFlakeRef" "builtins.parseFlakeRef \"github:NixOS/nixpkgs\"" "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
-      runTest "both are builtins whatever the features, and getFlake is not listed" $
-        assertEval "listed" "builtins.toJSON [ (builtins ? parseFlakeRef) (builtins ? flakeRefToString) (builtins ? getFlake) ]" (mkStr "[true,true,false]")
+      runTest "both are builtins whatever the features, as getFlake is" $
+        assertEval "listed" "builtins.toJSON [ (builtins ? parseFlakeRef) (builtins ? flakeRefToString) (builtins ? getFlake) ]" (mkStr "[true,true,true]")
     ]
 
 -- | What @builtins.fetchTree@ makes of its argument, up to the fetch: when
