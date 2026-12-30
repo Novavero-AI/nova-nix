@@ -2245,6 +2245,8 @@ commandsCases() {
       '{ legacyPackages.x86_64-linux = { a = builtins.hashString "none" ""; b = x; }; }' flake show --legacy
     ofOutputs "flake show --legacy of a string that is no JSON, beside a package" legacy-json \
       '{ legacyPackages.x86_64-linux = { a = builtins.fromJSON "{"; b = x; }; }' flake show --legacy
+    ofOutputs "flake show --legacy of a derivation with an output no store path can be named for, beside a package" legacy-output \
+      '{ legacyPackages.x86_64-linux = { a = derivation { name = "d"; system = "x86_64-linux"; builder = "/bin/sh"; outputs = [ "a b" ]; }; b = x; }; }' flake show --legacy
     showsLegacy "a derivation with no name" legacy-nameless '{ type = "derivation"; }'
     showsLegacy "an import of a file that is not there" legacy-absent 'import ./absent.nix'
     showsLegacy "a file outside the flake" legacy-outside 'builtins.readFile /etc/passwd'
@@ -2273,6 +2275,21 @@ commandsCases() {
   checks "a package of another system, with --all-systems" check-system '{ packages.a-b.default = 1; lib = { }; }' --all-systems
   checks "an overlay whose argument is a set pattern" check-pattern '{ overlays.default = { final, ... }: { }; }'
   checks "a NixOS configuration that is no derivation" check-machine '{ nixosConfigurations.m.config.system.build.toplevel = 1; }'
+  # A template in what the store holds of a directory of the flake.  The
+  # directory's file is each row's own, so that neither finds in the store
+  # what the other put there.
+  stored() {
+    mkdir -p "$flakes/$1/templates/t"
+    printf '%s\n' "$1" >"$flakes/$1/templates/t/file"
+    ofOutputs "flake ${*:2} of a template in the store's copy of a directory" "$1" \
+      '{ templates.t = { path = "${./templates}/t"; description = "d"; }; }' flake "${@:2}"
+  }
+  stored check-stored-impure check --impure --no-build
+  # And one in the output of a derivation that is not built.
+  # shellcheck disable=SC2016
+  local unbuilt='{ templates.t = { path = "${x}/t"; description = "d"; }; }'
+  ofOutputs "flake check --no-build of a template in an output that is not built" check-unbuilt "$unbuilt" flake check --no-build
+  ofOutputs "flake check --impure --no-build of a template in an output that is not built" check-unbuilt "$unbuilt" flake check --impure --no-build
   if upstreamAtLeast 2.34.9; then
     # A flake whose outputs are checked and not built.
     flake checking "{
@@ -2296,15 +2313,6 @@ commandsCases() {
     checks "outputs of the names older flakes give them" check-older '{ overlay = final: prev: { }; nixosModule = { }; }'
     checks "an app with no description" check-meta '{ apps.x86_64-linux.a = { type = "app"; program = "p"; meta = { }; }; }'
     checks "an app with an attribute no app has" check-app '{ apps.x86_64-linux.a = { type = "app"; program = "p"; y = 1; }; }'
-    # A template in what the store holds of a directory of the flake.  The
-    # directory's file is each row's own, so that neither finds in the store
-    # what the other put there.
-    stored() {
-      mkdir -p "$flakes/$1/templates/t"
-      printf '%s\n' "$1" >"$flakes/$1/templates/t/file"
-      ofOutputs "flake ${*:2} of a template in the store's copy of a directory" "$1" \
-        '{ templates.t = { path = "${./templates}/t"; description = "d"; }; }' flake "${@:2}"
-    }
     stored check-stored check
     stored check-stored-unbuilt check --no-build
     if onX86Linux && sudo -n mkdir "$rootHome" 2>/dev/null; then
