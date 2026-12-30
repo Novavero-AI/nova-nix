@@ -390,14 +390,15 @@ jobs:
       # entries of the search path that carry a narHash, beside those the
       # evaluation case set has, fetch is of builtins.fetchTree and of where
       # the other fetchers answer as it does or apart from it, eval is of
-      # builtins.getFlake, and lock is of the lock files that flake lock, flake
-      # update and eval write.  Nixpkgs evaluates a package of a flake whose lock
-      # file locks a nixpkgs, which each side fetches from GitHub for itself.
-      # The cases read nothing of the nixpkgs tree above, so they run whatever
-      # the evaluator cases found.
+      # builtins.getFlake, name is of a flake that the command line names, and
+      # lock is of the lock files that flake lock, flake update and eval write.
+      # Nixpkgs evaluates a package of a flake whose lock file locks a nixpkgs,
+      # which each side fetches from GitHub for itself.  The cases read nothing
+      # of the nixpkgs tree above, so they run whatever the evaluator cases
+      # found.
       - name: Flakes vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: .github/parity/flake-cases.sh lookup fetch eval lock nixpkgs
+        run: .github/parity/flake-cases.sh lookup fetch eval name lock nixpkgs
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required
