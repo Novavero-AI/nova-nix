@@ -1,2 +1,2 @@
 - **`nova-nix self install` installs for one user on Linux.** Run from an unpacked release, it makes `/nix` yours where that takes root, puts the release in `~/.nova-nix` and writes one line in your shells' startup files, after it shows its plan and asks, and it takes over what the installer's script installed. With `--store-only` it sets up `/nix` alone.
-- **A release for Linux or macOS has `etc/profile.d`**, the scripts that line reads. `self upgrade` to a release that has none leaves them in place, so your shells still find nova-nix.
+- **A release for Linux or macOS has `etc/profile.d`**, the scripts that line reads.

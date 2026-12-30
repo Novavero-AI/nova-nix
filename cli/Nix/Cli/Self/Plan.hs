@@ -20,6 +20,7 @@ module Nix.Cli.Self.Plan
 
     -- * Whether a system is served
     systemRefusal,
+    underSudo,
     sudoRefusal,
 
     -- * What a command says of its plan
@@ -138,12 +139,16 @@ systemRefusal system asked = case asked of
     installsHere = "install does not install on this system"
     instead what script = Just ("nova-nix self " <> what <> " yet; run " <> script)
 
+-- | Whether a user other than root started this process with @sudo@, given
+-- @SUDO_UID@, which it sets to the id of who ran it.
+underSudo :: Maybe String -> Bool
+underSudo = maybe False (/= "0")
+
 -- | Why root's own run of a command for every user does not go on, given
--- @SUDO_UID@, which @sudo@ sets to the id of who ran it: the store would be
--- taken for root's.
+-- @SUDO_UID@: the store would be taken for root's.
 sudoRefusal :: Maybe String -> Maybe Text
 sudoRefusal sudoUser
-  | maybe False (/= "0") sudoUser = Just "under sudo, run this without sudo, which it asks for itself; or name whose store it is with --owner UID"
+  | underSudo sudoUser = Just "under sudo, run this without sudo, which it asks for itself; or name whose store it is with --owner UID"
   | otherwise = Nothing
 
 -- | What is where an install goes.

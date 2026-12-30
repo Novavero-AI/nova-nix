@@ -5633,22 +5633,18 @@ jobs:
           }
 
       # An install for one user is a release's files in ~/.nova-nix, so one is
-      # laid out in a home of its own; on Windows, E2E (Windows) upgrades an
-      # install that the installer makes.  A dry run changes nothing.  An
-      # upgrade leaves the release as it is published and nothing of the old
-      # one, but for the startup scripts where the release has none, and a
-      # nova-nix that ran from the old one ends as it would have.
-      # A build user runs the shell that a Linux release brings, so its mode
-      # has to let every user run it.  A nova-nix that the installer did not
-      # put there is left alone, and so is an install of another user's, which
-      # root finds where sudo keeps HOME.
-      - name: nova-nix self upgrade exchanges an install for another release (Linux and macOS)
+      # laid out in a home of its own.  self upgrade has the release it goes to
+      # install itself, which a release up to 0.26.0.0 cannot on Linux and
+      # macOS, so one is refused.  check-self.sh upgrades an install to the
+      # release it is, and E2E (Windows) upgrades one on Windows.  A nova-nix
+      # that the installer did not put there is left alone, and so is an install
+      # of another user's, which root finds where sudo keeps HOME.
+      - name: nova-nix self upgrade refuses what it cannot upgrade (Linux and macOS)
         if: runner.os != 'Windows'
         timeout-minutes: 5
         shell: bash
         env:
           OTHER: 0.20.0.0
-          ARCHIVE: ${{ runner.os == 'macOS' && 'nova-nix-macos-arm64' || 'nova-nix-linux-x64' }}
         run: |
           set -euo pipefail
           export HOME="$RUNNER_TEMP/upgrade-home"
@@ -5656,7 +5652,6 @@ jobs:
           mkdir -p "$install"
           cp -R staged/. "$install"
           exe="$install/bin/nova-nix"
-          curl -fsSL --retry 3 "https://github.com/Novavero-AI/nova-nix/releases/download/v$OTHER/$ARCHIVE.tar.gz" | tar -xz -C "$RUNNER_TEMP"
 
           # Runs a command that has to fail and to say these words.
           refused() {
@@ -5670,31 +5665,8 @@ jobs:
           }
           refused 'is not where the installer puts nova-nix' staged/bin/nova-nix self upgrade "$OTHER"
           refused "belongs to uid $(id -u), not to uid 0" sudo env HOME="$HOME" "$exe" self upgrade "$OTHER"
-          "$exe" self upgrade --dry-run "$OTHER"
+          refused 'has no self install command' "$exe" self upgrade "$OTHER"
           diff -r staged "$install"
-
-          # A nova-nix that runs until it is given its expression.  It reads the
-          # FIFO through cat: macOS wakes no kqueue wait, which GHC reads its
-          # input with, when a FIFO's last writer closes it.
-          mkfifo "$RUNNER_TEMP/expression"
-          cat "$RUNNER_TEMP/expression" | "$exe" eval - > "$RUNNER_TEMP/value" &
-          running=$!
-          exec 3> "$RUNNER_TEMP/expression"
-          "$exe" self upgrade "$OTHER"
-          echo '20 + 1' >&3
-          exec 3>&-
-          wait "$running"
-          value=$(cat "$RUNNER_TEMP/value")
-          [ "$value" = 21 ] || { echo "::error::the nova-nix that ran meanwhile printed $value, not 21"; exit 1; }
-
-          diff -r -x upgrade.lock -x etc "$RUNNER_TEMP/$ARCHIVE" "$install"
-          diff -r staged/etc "$install/etc"
-          got=$("$exe" --version)
-          [ "$got" = "nova-nix $OTHER" ] || { echo "::error::after an upgrade to $OTHER the install is $got"; exit 1; }
-          if [ "$RUNNER_OS" = Linux ]; then
-            mode=$(stat -c %a "$install/libexec/nova-nix/sh")
-            [ "$mode" = 755 ] || { echo "::error::the release's shell has mode $mode"; exit 1; }
-          fi
 
       # check-self.sh installs with apt.
       - name: Drop the apt sources nothing here installs from (Linux)

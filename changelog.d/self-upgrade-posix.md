@@ -1,0 +1,1 @@
+- **`self upgrade` serves installs for every user on Linux and macOS, and has the new release install itself there as on Windows.** An install for every user was upgraded by the script alone, and an exchange of files by the running program left out what the new release's install does. A release up to 0.26.0.0 has no `self install` there, so it is refused.

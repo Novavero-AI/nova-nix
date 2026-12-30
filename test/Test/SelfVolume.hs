@@ -816,7 +816,7 @@ testSelfVolumeIO = do
             `andThen` assertEqual "no sudo" (why sudoRefused) (why noSudo)
             `andThen` assertEqual "sudo" (replicate 3 ("/usr/bin/sudo", ["--set-home", "--", program] <> arguments)) calls
             `andThen` assertEqual "root's" "the part that takes root did not finish, for the reason above" (why rootRefused)
-            `andThen` assertEqual "sudo's" ("sudo did not run it; to do it another way, run as root: " <> T.pack (unwords (program : arguments))) (why sudoRefused),
+            `andThen` assertEqual "sudo's" ("sudo did not run it; to do it another way, run as root: " <> T.pack (unwords ("nova-nix" : arguments))) (why sudoRefused),
       runTestM "an uninstall has root remove the volume, and not the tree in it" . onMac emptyWorld $ \base world system -> do
         me <- User.getEffectiveUserID
         _ <- doing system setUp maxBound
