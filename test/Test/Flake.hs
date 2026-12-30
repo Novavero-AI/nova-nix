@@ -37,7 +37,7 @@ import Nix.Fetch.Url (runChecked)
 import Nix.Flake.Call (FlakePlace (..), FlakeTree (..), callFlake)
 import Nix.Flake.File (ConfigSetting (..), FlakeFile (..), FlakeInput (..), FlakeSetting (..), FlakeSource (..), InputSource (..), parseInputPath, readFlakeFile)
 import Nix.Flake.Lock (InputPath (..), LockFile, inputPathText, lockNodes, nodeKeyText, readLockFile)
-import Nix.Flake.Open (FlakeLocation (..), OpenFlake (..), TreeOrigin (..), fetchFlake)
+import Nix.Flake.Open (FlakeLocation (..), OpenFlake (..), TreeOrigin (..), fetchFlake, flakeSettings)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, parseFlakeRef)
 import Nix.Flake.Registry (RegistryKind (..), globalRegistrySource)
 import Nix.Hash (bytesToHexText, sha256Digest)
@@ -608,6 +608,23 @@ testGetFlake = do
                     [("file", SettingPath path), ("n", SettingValue (ConfigInt 1))] | "/f" `T.isSuffixOf` path -> Pass
                     found -> Fail (T.pack (show found))
                 ),
+        runTestM "a path among a flake's settings is copied to the store for whoever uses them, from the flake's tree alone" $ do
+          writeFlake fixture "using" [("flake.nix", "{ nixConfig = { file = ./f; n = 1; }; outputs = { self }: { }; }"), ("f", "contents")]
+          writeFlake fixture "using-up" [("flake.nix", "{ nixConfig = { file = ./../f; n = 1; }; outputs = { self }: { }; }")]
+          let used name taken = fst <$> evaluating fixture unrestrictedPolicy (const (inputStep (\ctx -> parseFlakeRef ctx RequireTree (TE.encodeUtf8 (url name))) >>= fetchFlake >>= \flake -> flakeSettings flake (taken (ffConfig (ofFile flake)))))
+          settings <- used "using" id
+          climbing <- used "using-up" id
+          declined <- used "using-up" (Map.delete "file")
+          pure $
+            assertRight
+              "used"
+              settings
+              ( \found -> case Map.toList found of
+                  [("file", ConfigString path), ("n", ConfigInt 1)] | "/nix/store/" `BS.isPrefixOf` path && "-source" `BS.isSuffixOf` path -> Pass
+                  unexpected -> Fail (T.pack (show unexpected))
+              )
+              `andThen` (if either ("leads out of the source tree" `T.isInfixOf`) (const False) climbing then Pass else Fail (T.pack (show climbing)))
+              `andThen` assertEqual "without the path" (Right (Map.fromList [("n", ConfigInt 1)])) declined,
         runTestM "a work tree with changes and a lock file that is out of date is of the commit it has changes to" $ do
           let repository = fxRoot fixture </> "dirty"
           _ <- makeGitFixture repository [("flake.nix", "{ outputs = { self }: { value = 1; }; }")]

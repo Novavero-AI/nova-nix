@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Flake.Open` exports `flakeSettings`, which gives the settings of a flake's `nixConfig` as they are used, each path among them copied to the store.
