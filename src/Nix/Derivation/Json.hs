@@ -22,19 +22,15 @@ where
 
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import Data.Text.Encoding.Error (lenientDecode)
-import Data.Word (Word8)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, platformToText)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), readStructuredAttrs, structuredAttrsKey)
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Hash (FileIngestionMethod (..), byteToHex, digestByLength, fileIngestionPrefix)
-import Nix.Json (Json (..))
+import Nix.Hash (FileIngestionMethod (..), digestByLength, fileIngestionPrefix)
+import Nix.Json (Json (..), utf8Text, versionMember)
 import Nix.Refusal (refusalText)
 import Nix.Store.Path (StorePath (spName), storePathBasename)
 import qualified NovaCache.Base64 as B64
@@ -48,8 +44,7 @@ derivationJsonVersion :: Integer
 derivationJsonVersion = 4
 
 -- | The members of a document and of a derivation, as the JSON names them.
-versionMember, derivationsMember, nameMember, outputsMember, inputsMember, srcsMember, drvsMember, dynamicOutputsMember, systemMember, builderMember, argsMember, envMember, structuredAttrsMember :: Text
-versionMember = "version"
+derivationsMember, nameMember, outputsMember, inputsMember, srcsMember, drvsMember, dynamicOutputsMember, systemMember, builderMember, argsMember, envMember, structuredAttrsMember :: Text
 derivationsMember = "derivations"
 nameMember = "name"
 outputsMember = "outputs"
@@ -106,9 +101,9 @@ readDerivation drv =
 -- | A derivation read ('readDerivation') as JSON, its strings dumped.
 dumpDerivation :: Text -> Derivation -> (Map.Map Text Json, Maybe Json) -> Either Text Json
 dumpDerivation name drv (outputs, structured) = do
-  args <- traverse utf8String (drvArgs drv)
-  builder <- utf8String (drvBuilder drv)
-  env <- traverse utf8String (Map.delete structuredAttrsKey (drvEnv drv))
+  args <- traverse utf8Text (drvArgs drv)
+  builder <- utf8Text (drvBuilder drv)
+  env <- traverse utf8Text (Map.delete structuredAttrsKey (drvEnv drv))
   pure . JsonObject . Map.fromList $
     [ (nameMember, JsonString name),
       (versionMember, JsonInt derivationJsonVersion),
@@ -173,80 +168,3 @@ methodName method = case method of
 -- | The attributes a @__json@ entry holds, as the object they are.
 structuredAttrsJson :: ByteString -> Either Text Json
 structuredAttrsJson encoded = (\(StructuredAttrs members) -> JsonObject members) <$> readStructuredAttrs encoded
-
--- ---------------------------------------------------------------------------
--- Strings that are not UTF-8
--- ---------------------------------------------------------------------------
-
--- | The text a string of bytes is, or nlohmann's refusal to dump it.  The
--- bytes are decoded once 'utf8Fault' has found them well-formed, so the
--- decode substitutes nothing.
-utf8String :: ByteString -> Either Text Text
-utf8String bytes = case utf8Fault bytes of
-  Just fault -> Left (faultMessage fault)
-  Nothing -> Right (TE.decodeUtf8With lenientDecode bytes)
-
--- | Where bytes stop being well-formed UTF-8, as nlohmann's string escape
--- finds it.
-data Utf8Fault
-  = -- | A byte, at this index, that no well-formed sequence has there.
-    BadByte !Int !Word8
-  | -- | The bytes end inside a sequence; this is their last byte.
-    Incomplete !Word8
-
--- | The first fault of a string of bytes as UTF-8, by the table of
--- well-formed byte sequences in the Unicode standard (Table 3-7), which
--- bounds the second byte of a sequence by its first.
-utf8Fault :: ByteString -> Maybe Utf8Fault
-utf8Fault bytes = BS.unsnoc bytes >>= \(_, final) -> lead final 0 bytes
-  where
-    lead final !index remaining = case BS.uncons remaining of
-      Nothing -> Nothing
-      Just (byte, rest)
-        | byte < firstNonAscii -> lead final (index + 1) rest
-        | Just (low, high, more) <- sequenceShape byte -> second final (index + 1) low high more rest
-        | otherwise -> Just (BadByte index byte)
-    second final !index low high more remaining = case BS.uncons remaining of
-      Nothing -> Just (Incomplete final)
-      Just (byte, rest)
-        | byte >= low && byte <= high -> trailing final (index + 1) more rest
-        | otherwise -> Just (BadByte index byte)
-    trailing final !index !count remaining
-      | count == 0 = lead final index remaining
-      | otherwise = case BS.uncons remaining of
-          Nothing -> Just (Incomplete final)
-          Just (byte, rest)
-            | byte >= continuationLow && byte <= continuationHigh -> trailing final (index + 1) (count - 1) rest
-            | otherwise -> Just (BadByte index byte)
-
--- | What follows a first byte that starts a multi-byte sequence: the range
--- of the second byte, and how many continuation bytes come after it.  A
--- byte that starts none, a continuation byte among them, has no shape.
-sequenceShape :: Word8 -> Maybe (Word8, Word8, Int)
-sequenceShape byte
-  | byte >= 0xC2 && byte <= 0xDF = Just (continuationLow, continuationHigh, 0)
-  | byte == 0xE0 = Just (0xA0, continuationHigh, 1)
-  | byte >= 0xE1 && byte <= 0xEC = Just (continuationLow, continuationHigh, 1)
-  | byte == 0xED = Just (continuationLow, 0x9F, 1)
-  | byte >= 0xEE && byte <= 0xEF = Just (continuationLow, continuationHigh, 1)
-  | byte == 0xF0 = Just (0x90, continuationHigh, 2)
-  | byte >= 0xF1 && byte <= 0xF3 = Just (continuationLow, continuationHigh, 2)
-  | byte == 0xF4 = Just (continuationLow, 0x8F, 2)
-  | otherwise = Nothing
-
--- | The lowest byte that is not ASCII, and the lowest and highest
--- continuation byte.
-firstNonAscii, continuationLow, continuationHigh :: Word8
-firstNonAscii = 0x80
-continuationLow = 0x80
-continuationHigh = 0xBF
-
--- | nlohmann's refusal of a fault, as its serializer words it: the byte in
--- upper-case hex.
-faultMessage :: Utf8Fault -> Text
-faultMessage fault =
-  "[json.exception.type_error.316] " <> case fault of
-    BadByte index byte -> "invalid UTF-8 byte at index " <> T.pack (show index) <> ": 0x" <> hexByte byte
-    Incomplete byte -> "incomplete UTF-8 string; last byte: 0x" <> hexByte byte
-  where
-    hexByte = T.toUpper . T.pack . byteToHex

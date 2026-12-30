@@ -1,6 +1,10 @@
--- | Tests of flake lock files, read as the graph they hold.
+-- | Tests of flake lock files: read as the graph they hold, written with the
+-- bytes upstream writes, and searched and compared.
 module Test.FlakeLock
   ( testLockFileReading,
+    testLockFileWriting,
+    testLockFileInputs,
+    testLockFileChanges,
   )
 where
 
@@ -22,10 +26,30 @@ import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), attrsJson)
 import Nix.Fetch.Input (Input (..), InputContext (..))
 import Nix.Fetch.Url (Checked, runChecked)
-import Nix.Flake.Lock (InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), emptyLockFile, lockNodes, readLockFile, unfoldLockFile)
+import Nix.Flake.Lock
+  ( DirtyLocks (..),
+    FoundNode (..),
+    InputName,
+    InputPath (..),
+    LockFile,
+    LockedNode (..),
+    NodeInput (..),
+    NodeKey,
+    checkFollows,
+    emptyLockFile,
+    findInput,
+    lockFileDiff,
+    lockInputs,
+    lockNodes,
+    nodeKeyText,
+    readLockFile,
+    renderLockFile,
+    unfoldLockFile,
+    unlockedInput,
+  )
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs)
 import Nix.Json (Json (..), renderJson)
-import Test.Harness (assertEqual, quickCheckPasses, runTest)
+import Test.Harness (andThen, assertEqual, quickCheckPasses, runTest)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -569,3 +593,301 @@ testLockFileReading = do
     unlocked attrs = Just ("Lock file contains unlocked input '" <> attrs <> "'. Use '--allow-dirty-locks' to accept this lock file.")
     lockedAt attrs = "\"locked\":{" <> attrs <> "},\"original\":{\"type\":\"path\",\"path\":\"/a\"}"
     reads1 (outcome, warnings) = (Map.size . lockNodes <$> outcome, warnings)
+
+-- ---------------------------------------------------------------------------
+-- Writing
+-- ---------------------------------------------------------------------------
+
+-- | The bytes a lock file is written with, and the laws that tie them to
+-- reading.
+testLockFileWriting :: IO [Bool]
+testLockFileWriting = do
+  putStrLn "flake/lock-file-writing"
+  writtenReads <- quickCheckPasses (QC.forAll genGraph (\drawn -> (readQuietly =<< renderLockFile (lockOf drawn)) QC.=== Right (lockOf drawn)))
+  readWrites <- quickCheckPasses $ QC.forAll genGraph $ \drawn ->
+    let written = renderLockFile (lockOf drawn)
+     in (renderLockFile =<< readQuietly =<< written) QC.=== written
+  sequence
+    [ runTest "reading what was written gives the same graph" writtenReads,
+      runTest "writing what was read gives the same bytes" readWrites,
+      runTest "a project's lock file is written to the byte" $
+        assertEqual "written" (Right projectBytes) (renderLockFile (lockOf projectGraph)),
+      runTest "relative inputs are written with their parents, and a second input of a name under a number" $
+        assertEqual "written" (Right relativeBytes) (renderLockFile (lockOf relativeGraph)),
+      runTest "a flake with no inputs has a root with no members" $
+        assertEqual
+          "written"
+          (Right "{\n  \"nodes\": {\n    \"root\": {}\n  },\n  \"root\": \"root\",\n  \"version\": 7\n}\n")
+          (renderLockFile emptyLockFile),
+      runTest "a key is the name of the input that first leads to its node, then the first number that makes a free one" $
+        assertEqual
+          "keys"
+          (Map.fromList [("a", ("/1", ["a_2"])), ("a_2", ("/2", [])), ("a_2_2", ("/3", ["a_3"])), ("a_3", ("/4", [])), ("a_4", ("/5", [])), ("root_2", ("/6", ["a_4"]))])
+          ( keysOf . lockOf $
+              graph
+                [("a", LeadsTo "1"), ("a_2", LeadsTo "3"), ("root", LeadsTo "6")]
+                [ ("1", at "/1" `with` [("a", LeadsTo "2")]),
+                  ("2", at "/2"),
+                  ("3", at "/3" `with` [("a", LeadsTo "4")]),
+                  ("4", at "/4"),
+                  ("5", at "/5"),
+                  ("6", at "/6" `with` [("a", LeadsTo "5")])
+                ]
+          )
+          `andThen` assertEqual
+            "keys, one of which another input's name takes"
+            (Map.fromList [("a", ("/1", ["a_2", "b"])), ("a_2", ("/2", [])), ("a_3", ("/4", [])), ("b", ("/3", ["a_3"]))])
+            ( keysOf . lockOf $
+                graph
+                  [("a", LeadsTo "1")]
+                  [ ("1", at "/1" `with` [("a_2", LeadsTo "2"), ("b", LeadsTo "3")]),
+                    ("2", at "/2"),
+                    ("3", at "/3" `with` [("a", LeadsTo "4")]),
+                    ("4", at "/4")
+                  ]
+            ),
+      runTest "a node several inputs lead to is written once, and one that leads back to another is too" $
+        assertEqual
+          "keys"
+          (Map.fromList [("a", ("/1", ["c"])), ("c", ("/2", ["a", "c"]))])
+          ( keysOf . lockOf $
+              graph
+                [("a", LeadsTo "1"), ("b", LeadsTo "1"), ("d", LeadsTo "2")]
+                [("1", at "/1" `with` [("c", LeadsTo "2")]), ("2", at "/2" `with` [("x", LeadsTo "1"), ("y", LeadsTo "2")])]
+          ),
+      runTest "nodes that are alike stay apart, and make another lock file than one that is shared" $
+        let apart = lockOf (graph [("a", LeadsTo "1"), ("b", LeadsTo "2")] [("1", at "/1"), ("2", at "/1")])
+            shared = lockOf (graph [("a", LeadsTo "1"), ("b", LeadsTo "1")] [("1", at "/1")])
+         in assertEqual "keys" ["a", "b"] (Map.keys (keysOf apart))
+              `andThen` assertEqual "keys" ["a"] (Map.keys (keysOf shared))
+              `andThen` assertEqual "equal" False (apart == shared),
+      runTest "a reference that is not UTF-8 is refused" $
+        assertEqual
+          "refusal"
+          (Left "[json.exception.type_error.316] invalid UTF-8 byte at index 1: 0xFF")
+          (renderLockFile (lockOf (graph [("a", LeadsTo "1")] [("1", at "/\255")])))
+    ]
+  where
+    at path = treeOf (refOf (strings [("type", "path"), ("path", path), ("narHash", hashA)]))
+    -- Each node's key, with its path and the keys its inputs lead to.
+    keysOf lock = Map.fromList [(nodeKeyText key, (pathOf node, [nodeKeyText target | LeadsTo target <- Map.elems (nodeInputs node)])) | (key, node) <- Map.toList (lockNodes lock)]
+    pathOf node = case Map.lookup "path" (inputAttrs (flakeInput (nodeLocked node))) of
+      Just (AttrString path) -> path
+      _ -> ""
+
+-- ---------------------------------------------------------------------------
+-- Finding a node
+-- ---------------------------------------------------------------------------
+
+-- | The node a path of inputs leads to.
+testLockFileInputs :: IO [Bool]
+testLockFileInputs = do
+  putStrLn "flake/lock-file-inputs"
+  leads <- quickCheckPasses (QC.checkCoverage (QC.forAll genGraph (\drawn -> QC.forAll (genPathIn drawn) (leadsWhereItsNamesDo (lockOf drawn)))))
+  follows_ <- quickCheckPasses (QC.checkCoverage (QC.forAll genGraph (checksItsPaths . lockOf)))
+  sequence
+    [ runTest "a path leads where its names do, taken one at a time, and is refused where that follows a path twice" leads,
+      runTest "a lock file checks where every path that is followed in it leads somewhere" follows_,
+      runTest "a path leads from input to input, and no path to the root" $
+        assertEqual
+          "found"
+          [Right (Just "root"), Right (Just "flake-utils"), Right (Just "systems")]
+          (map (found project) [[], ["flake-utils"], ["flake-utils", "systems"]]),
+      runTest "an input that follows a path leads where the path does" $
+        assertEqual
+          "found"
+          [Right (Just "nixpkgs"), Right (Just "root"), Right (Just "beside")]
+          [found project ["rust-overlay", "nixpkgs"], found nested ["beside", "nothing"], found nested ["beside", "nothing", "beside"]],
+      runTest "a path through an input that follows goes on from where it leads" $
+        assertEqual
+          "found"
+          [Right (Just "b"), Right (Just "c"), Right (Just "c")]
+          (map (found chained) [["a"], ["a", "c"], ["d"]]),
+      runTest "a path that leads nowhere is told from one that is there" $
+        assertEqual
+          "found"
+          [Right Nothing, Right Nothing, Right Nothing, Right Nothing]
+          (map (found chained) [["x"], ["b", "x"], ["b", "x", "c"], ["lost"]]),
+      runTest "a cycle is refused, naming the paths of it alone" $
+        assertEqual
+          "found"
+          [Left "follow cycle detected: [p -> q/r -> p]", Left "follow cycle detected: [p -> q/r -> p]", Left "follow cycle detected: [self -> self]"]
+          (map (found cyclic) [["p"], ["into"], ["self"]]),
+      runTest "a path followed a second time is refused, where the lookup would end too" $
+        assertEqual
+          "found"
+          [Left "follow cycle detected: [b -> b]", Right (Just "b")]
+          (map (found again) [["a", "back"], ["b", "back"]]),
+      runTest "a lock file whose inputs follow a path to nowhere, or a cycle, does not check" $
+        assertEqual
+          "checked"
+          [Right (), Right (), Left "input 'lost' follows a non-existent input 'b/x'", Left "follow cycle detected: [b -> a -> b]"]
+          (map checkFollows [project, nested, chained, lockOf (graph [("a", follows ["b"]), ("b", follows ["a"])] [])])
+    ]
+  where
+    project = lockOf projectGraph
+    nested = lockOf relativeGraph
+    found lock = fmap (fmap keyOf) . findInput lock . InputPath
+    keyOf node = case node of
+      FoundRoot -> "root"
+      FoundNode key _ -> nodeKeyText key
+    follows = Follows . InputPath
+    chained =
+      lockOf $
+        graph
+          [("a", follows ["b"]), ("b", LeadsTo "1"), ("d", follows ["a", "c"]), ("lost", follows ["b", "x"])]
+          [("1", treeOf plainRef `with` [("c", LeadsTo "2")])]
+    cyclic =
+      lockOf $
+        graph
+          [("into", follows ["p"]), ("p", follows ["q", "r"]), ("q", LeadsTo "1"), ("self", follows ["self"])]
+          [("1", treeOf plainRef `with` [("r", follows ["p"])])]
+    again = lockOf (graph [("a", follows ["b"]), ("b", LeadsTo "1")] [("1", treeOf plainRef `with` [("back", follows ["b"])])])
+
+-- | A path from input to input of a graph.  Where one of them follows a path,
+-- the next is one of the root's, which may not be there.
+genPathIn :: Graph Int -> QC.Gen InputPath
+genPathIn (Graph root nodes) = InputPath <$> (QC.chooseInt (0, 4) >>= along root)
+  where
+    along :: Map InputName (NodeInput Int) -> Int -> QC.Gen [InputName]
+    along inputs left
+      | left == 0 || Map.null inputs = pure []
+      | otherwise = do
+          (name, input) <- QC.elements (Map.toList inputs)
+          (name :) <$> along (below input) (left - 1)
+    below input = case input of
+      LeadsTo node -> maybe Map.empty nodeInputs (Map.lookup node nodes)
+      Follows _ -> root
+
+-- | Where a path leads, taken a name at a time.
+data Walked
+  = -- | To a node, by its key, or to the root.
+    WalkedTo !(Maybe NodeKey)
+  | WalkedNowhere
+  | -- | It follows a path a second time.
+    WalkedTwice
+  deriving (Eq, Show)
+
+-- | Take the names of a path from the root, those of a path that is followed in
+-- the place of the names that led to it.
+walked :: LockFile -> InputPath -> Walked
+walked lock start@(InputPath path) = go (Set.singleton start) Nothing path
+  where
+    go met at names = case names of
+      [] -> WalkedTo at
+      name : rest -> case Map.lookup name (maybe (lockInputs lock) (maybe Map.empty nodeInputs . (`Map.lookup` lockNodes lock)) at) of
+        Nothing -> WalkedNowhere
+        Just (LeadsTo key) -> go met (Just key) rest
+        Just (Follows target@(InputPath more))
+          | Set.member target met -> WalkedTwice
+          | otherwise -> go (Set.insert target met) Nothing (more ++ rest)
+
+-- | Whether a path leads where 'walked' comes to.
+leadsWhereItsNamesDo :: LockFile -> InputPath -> QC.Property
+leadsWhereItsNamesDo lock path =
+  QC.cover 10 (expected `notElem` [WalkedTo Nothing, WalkedNowhere, WalkedTwice]) "a node"
+    . QC.cover 1 (expected == WalkedTwice) "a path followed twice"
+    $ found QC.=== expected
+  where
+    expected = walked lock path
+    found = case findInput lock path of
+      Left _ -> WalkedTwice
+      Right Nothing -> WalkedNowhere
+      Right (Just FoundRoot) -> WalkedTo Nothing
+      Right (Just (FoundNode key _)) -> WalkedTo (Just key)
+
+-- | Whether a lock file is refused exactly where a path that an input follows
+-- leads nowhere.
+checksItsPaths :: LockFile -> QC.Property
+checksItsPaths lock =
+  QC.cover 5 (sound && not (null targets)) "paths that all lead somewhere" $
+    either (const False) (const True) (checkFollows lock) QC.=== sound
+  where
+    targets = [target | inputs <- lockInputs lock : map nodeInputs (Map.elems (lockNodes lock)), Follows target <- Map.elems inputs]
+    sound = all ((`notElem` [WalkedNowhere, WalkedTwice]) . walked lock) targets
+
+-- ---------------------------------------------------------------------------
+-- What changed
+-- ---------------------------------------------------------------------------
+
+-- | Whether a lock file may be written, and what changed from one to
+-- another.
+testLockFileChanges :: IO [Bool]
+testLockFileChanges = do
+  putStrLn "flake/lock-file-changes"
+  same <- quickCheckPasses (QC.forAll genGraph (\drawn -> checked (lockFileDiff flakesOn (lockOf drawn) (lockOf drawn)) QC.=== Right ""))
+  locked <- quickCheckPasses (QC.forAll genGraph (\drawn -> checked (unlockedInput flakesOn RefuseDirtyLocks (lockOf drawn)) QC.=== Right Nothing))
+  sequence
+    [ runTest "a lock file has not changed from itself" same,
+      runTest "inputs added, removed and updated are shown in the order of their paths" $
+        assertEqual
+          "shown"
+          ( Right . T.concat $
+              [ "\8226 \ESC[31;1mRemoved input 'a'\ESC[0m\n",
+                "\8226 \ESC[31;1mRemoved input 'a/b'\ESC[0m\n",
+                "\8226 \ESC[1mUpdated input 'c':\ESC[0m\n    'github:o/r/" <> TE.decodeUtf8 revA <> "?narHash=" <> shownHash <> "' (2023-11-14)\n  \8594 'github:o/r/" <> TE.decodeUtf8 revB <> "?narHash=" <> shownHash <> "' (2023-11-14)\n",
+                "\8226 \ESC[1mUpdated input 'c/d':\ESC[0m\n    follows 'a/b'\n  \8594 'path:./d'\n",
+                "\8226 \ESC[32;1mAdded input 'c-e':\ESC[0m\n    follows 'c/d'\n"
+              ]
+          )
+          (checked (lockFileDiff flakesOn before after)),
+      runTest "a new lock file adds every input, one that is not locked by its URL alone" $
+        assertEqual
+          "shown"
+          (Right "\8226 \ESC[32;1mAdded input 'work':\ESC[0m\n    'git+file:///work' (2018-06-26)\n")
+          (checked (lockFileDiff flakesOn emptyLockFile (lockOf (graph [("work", LeadsTo "1")] [("1", treeOf changedWorkTree)])))),
+      runTest "a control character in a name or a path is escaped" $
+        assertEqual
+          "shown"
+          (Right "\8226 \ESC[32;1mAdded input 'a\\u000a\\u001b[8m':\ESC[0m\n    follows 'b\\u0007/c'\n")
+          (checked (lockFileDiff flakesOn emptyLockFile (lockOf (graph [("a\n\ESC[8m", follows ["b\a", "c"])] [])))),
+      runTest "a time past the signed range wraps to one before 1970" $
+        assertEqual
+          "shown"
+          (Right "\8226 \ESC[32;1mAdded input 'a':\ESC[0m\n    'path:./r?lastModified=18446744073709551615' (1969-12-31)\n")
+          (checked (lockFileDiff flakesOn emptyLockFile (lockOf (graph [("a", LeadsTo "1")] [("1", treeOf (refOf (("lastModified", AttrInt maxBound) : strings [("type", "path"), ("path", "./r")])))])))),
+      runTest "a node's inputs are shown under the first path that leads to it" $
+        let shared = lockOf (graph [("a", LeadsTo "1"), ("b", LeadsTo "1")] [("1", treeOf (relativeTo "./r") `with` [("x", follows ["b"])])])
+         in assertEqual
+              "shown"
+              (Right (T.concat ["\8226 \ESC[32;1mAdded input '" <> path <> "':\ESC[0m\n    " <> input <> "\n" | (path, input) <- [("a", "'path:./r'"), ("a/x", "follows 'b'"), ("b", "'path:./r'")]]))
+              (checked (lockFileDiff flakesOn emptyLockFile shared)),
+      runTest "a node that is a flake no more, or of another original reference or parent, makes another lock file with no change to show" $
+        let holdingNode node = lockOf (graph [("a", LeadsTo "1")] [("1", node)])
+            flake = treeOf plainRef
+         in assertEqual
+              "compared"
+              [(False, Right ""), (False, Right ""), (False, Right "")]
+              [ (holdingNode flake == holdingNode other, checked (lockFileDiff flakesOn (holdingNode flake) (holdingNode other)))
+              | other <- [flake {nodeIsFlake = False}, flake {nodeOriginal = relativeTo "./a"}, flake {nodeParent = Just (InputPath ["a"])}]
+              ],
+      runTest "a lock file of inputs that are locked or relative has none that is not" locked,
+      runTest "an input that is not locked keeps a lock file from being written, unless a hash checks it and that is allowed" $
+        assertEqual
+          "unlocked"
+          [(Right (Just loose), Right (Just loose)), (Right (Just changedWorkTree), Right Nothing), (Right Nothing, Right Nothing)]
+          [ (checked (unlockedInput flakesOn RefuseDirtyLocks lock), checked (unlockedInput flakesOn AllowDirtyLocks lock))
+          | ref <- [loose, changedWorkTree, relativeTo ".."],
+            let lock = lockOf (graph [("a", LeadsTo "1")] [("1", treeOf plainRef `with` [("b", LeadsTo "2")]), ("2", treeOf ref)])
+          ]
+    ]
+  where
+    follows = Follows . InputPath
+    relativeTo path = refOf (strings [("type", "path"), ("path", path)])
+    loose = refOf (strings [("type", "git"), ("url", "https://h/r")])
+    -- What a Git work tree with changes is locked at.
+    changedWorkTree =
+      refOf $
+        ("lastModified", AttrInt 1530000000)
+          : strings [("type", "git"), ("url", "file:///work"), ("narHash", hashA), ("dirtyRev", revA <> "-dirty"), ("dirtyShortRev", "aaaaaaa-dirty")]
+    shownHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D"
+    before =
+      lockOf $
+        graph
+          [("a", LeadsTo "1"), ("c", LeadsTo "3")]
+          [("1", treeOf plainRef `with` [("b", LeadsTo "2")]), ("3", treeOf (github "o" "r" revA) `with` [("d", follows ["a", "b"]), ("same", LeadsTo "2")])]
+    after =
+      lockOf $
+        graph
+          [("c", LeadsTo "3"), ("c-e", follows ["c", "d"])]
+          [("3", treeOf (github "o" "r" revB) `with` [("d", LeadsTo "4"), ("same", LeadsTo "2")]), ("4", treeOf (relativeTo "./d"))]

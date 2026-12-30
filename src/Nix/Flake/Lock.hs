@@ -26,28 +26,45 @@ module Nix.Flake.Lock
     emptyLockFile,
     unfoldLockFile,
 
-    -- * Reading
+    -- * Reading and writing
     readLockFile,
+    renderLockFile,
+    lockFileJson,
+
+    -- * Finding a node
+    FoundNode (..),
+    findInput,
+    checkFollows,
+
+    -- * What a lock file locks
+    DirtyLocks (..),
+    unlockedInput,
+    lockFileDiff,
   )
 where
 
-import Control.Monad (unless, when)
-import Control.Monad.State.Strict (gets, lift, modify', runStateT, state)
+import Control.Monad (foldM, unless, when)
+import Control.Monad.State.Strict (State, evalState, evalStateT, get, gets, lift, modify', put, runStateT, state)
 import Data.ByteString (ByteString)
-import Data.Int (Int32)
+import Data.Foldable (for_)
+import Data.Int (Int32, Int64)
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Time (showGregorian, utctDay)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Nix.ErrorText (escapedControls)
-import Nix.Fetch.Attrs (attrsFromJson, attrsJsonText)
+import Nix.Fetch.Attrs (AttrValue (..), attrsFromJson, attrsJsonText, maybeIntAttr)
 import Nix.Fetch.Input (Input (..), InputContext (..), finalAttr, inputLocked, inputNarHash, inputRelativePath, notFinalInput)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, refuse, warn)
-import Nix.Flake.Ref (FlakeRef (..), flakeRefFromAttrs, flakeRefToString)
-import Nix.Json (Json (..), documentVersion, jsonAsArray, jsonAsBool, jsonAsText, jsonItems, jsonMembers, parseJsonBytes, refusalText)
+import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString)
+import Nix.Json (Json (..), documentVersion, jsonAsArray, jsonAsBool, jsonAsText, jsonItems, jsonMembers, parseJsonBytes, refusalText, renderIndentedJson, utf8Text, versionMember)
+import Nix.Logger (ansiBold, ansiGreen, ansiNormal, ansiRed)
 
 -- ---------------------------------------------------------------------------
 -- Lock files
@@ -298,6 +315,211 @@ checkLocked ctx ref = do
 -- is a path in the tree of its parent.
 lockedOrRelative :: InputContext -> Input -> Checked Bool
 lockedOrRelative ctx input = (|| isJust (inputRelativePath ctx input)) <$> inputLocked ctx input
+
+-- ---------------------------------------------------------------------------
+-- Writing
+-- ---------------------------------------------------------------------------
+
+-- | A lock file's bytes, with their final line break ('lockFileJson').
+renderLockFile :: LockFile -> Either Text ByteString
+renderLockFile = fmap renderIndentedJson . lockFileJson
+
+-- | A lock file as JSON, in the newest version of the format.  A reference
+-- that holds a string that is not UTF-8 is refused, as JSON has no way to
+-- write it; none read from a file does.
+lockFileJson :: LockFile -> Either Text Json
+lockFileJson lock = do
+  nodes <- traverse nodeMembers (lockNodes lock)
+  let root = JsonObject (inputMembers (lockInputs lock))
+      keyed = Map.insert rootKey root (Map.mapKeysMonotonic nodeKeyText (Map.map JsonObject nodes))
+  pure . JsonObject $
+    Map.fromList
+      [ (nodesMember, JsonObject keyed),
+        (rootMember, JsonString rootKey),
+        (versionMember, JsonInt (toInteger newestVersion))
+      ]
+
+-- | A node's members: its two references, and only where they apply its
+-- inputs, its parent and that it is no flake.
+nodeMembers :: LockedNode NodeKey -> Either Text (Map Text Json)
+nodeMembers node = do
+  locked <- referenceJson (nodeLocked node)
+  original <- referenceJson (nodeOriginal node)
+  pure . Map.union (inputMembers (nodeInputs node)) . Map.fromList $
+    [(lockedMember, locked), (originalMember, original)]
+      ++ [(flakeMember, JsonBool False) | not (nodeIsFlake node)]
+      ++ [(parentMember, pathJson parent) | Just parent <- [nodeParent node]]
+
+-- | The member that holds a node's inputs, where it has any.
+inputMembers :: Map InputName (NodeInput NodeKey) -> Map Text Json
+inputMembers inputs
+  | Map.null inputs = Map.empty
+  | otherwise = Map.singleton inputsMember (JsonObject (Map.map inputJson inputs))
+  where
+    inputJson input = case input of
+      LeadsTo key -> JsonString (nodeKeyText key)
+      Follows path -> pathJson path
+
+-- | A path of input names as JSON.
+pathJson :: InputPath -> Json
+pathJson (InputPath names) = JsonArray (map JsonString names)
+
+-- | A reference's attributes as JSON.
+referenceJson :: FlakeRef -> Either Text Json
+referenceJson = fmap JsonObject . traverse attrJson . flakeRefAttrs
+  where
+    attrJson value = case value of
+      AttrString s -> JsonString <$> utf8Text s
+      AttrInt n -> Right (JsonInt (toInteger n))
+      AttrBool b -> Right (JsonBool b)
+
+-- ---------------------------------------------------------------------------
+-- Finding a node
+-- ---------------------------------------------------------------------------
+
+-- | The node a path leads to.
+data FoundNode
+  = -- | The root: the flake the file locks.
+    FoundRoot
+  | -- | Another, with its key.
+    FoundNode !NodeKey !(LockedNode NodeKey)
+  deriving (Eq, Show)
+
+-- | The node an input path leads to from the root, through the paths its
+-- inputs follow, or 'Nothing' when a name on the way is no input of the node
+-- it is looked up in.  Following a path a second time is refused as a cycle,
+-- also in the rare graph where the lookup would end, as upstream refuses it.
+findInput :: LockFile -> InputPath -> Either Text (Maybe FoundNode)
+findInput lock path = case evalStateT (find path) Map.empty of
+  Right node -> Right (Just node)
+  Left Nowhere -> Right Nothing
+  Left (Cycle paths) -> Left ("follow cycle detected: [" <> T.intercalate " -> " (map inputPathText paths) <> "]")
+  where
+    -- The paths followed so far, each with how many came before it.
+    find target@(InputPath names) = do
+      followed <- get
+      for_ (Map.lookup target followed) $ \start ->
+        lift (Left (Cycle (map fst (sortOn snd (Map.toList (Map.filter (>= start) followed))) ++ [target])))
+      put (Map.insert target (Map.size followed) followed)
+      foldM step FoundRoot names
+    step node name = orNowhere (Map.lookup name (inputsOf node)) >>= leads
+    leads input = case input of
+      LeadsTo key -> orNowhere (FoundNode key <$> Map.lookup key (lockNodes lock))
+      Follows target -> find target
+    inputsOf node = case node of
+      FoundRoot -> lockInputs lock
+      FoundNode _ locked -> nodeInputs locked
+    orNowhere = maybe (lift (Left Nowhere)) pure
+
+-- | Why a path leads to no node.
+data Lost
+  = -- | A name on the way is no input of the node it is looked up in.
+    Nowhere
+  | -- | The paths of a cycle, from one to the same again.
+    Cycle ![InputPath]
+
+-- | Refuse a lock file with an input that follows a path leading nowhere.
+-- One that is read is not checked, as upstream checks only what it locks.
+checkFollows :: LockFile -> Either Text ()
+checkFollows lock = for_ (inputsByPath lock) $ \(path, input) -> case input of
+  LeadsTo _ -> Right ()
+  Follows target -> do
+    found <- findInput lock target
+    when (isNothing found) $
+      Left ("input '" <> inputPathText path <> "' follows a non-existent input '" <> inputPathText target <> "'")
+
+-- | Every input by its path, in the order of the paths, and the locked
+-- reference of the node it leads to.  The inputs of a node are listed once,
+-- under the first path that leads to it.  A path is made only where it is
+-- looked at, since those of a file whose nodes lie deep are long.
+inputsByPath :: LockFile -> [(InputPath, NodeInput FlakeRef)]
+inputsByPath lock = evalState (below [] (lockInputs lock)) Set.empty []
+  where
+    -- What comes before a list, given the names that lead to a node, the
+    -- last first.
+    below :: [InputName] -> Map InputName (NodeInput NodeKey) -> State (Set NodeKey) ([(InputPath, NodeInput FlakeRef)] -> [(InputPath, NodeInput FlakeRef)])
+    below names inputs = foldr (.) id <$> traverse (\(name, input) -> listed (name : names) input) (Map.toList inputs)
+    listed names input = case input of
+      Follows target -> pure ((path, Follows target) :)
+      LeadsTo key -> case Map.lookup key (lockNodes lock) of
+        Nothing -> pure id
+        Just node -> do
+          met <- state (\keys -> (Set.member key keys, Set.insert key keys))
+          rest <- if met then pure id else below names (nodeInputs node)
+          pure (((path, LeadsTo (nodeLocked node)) :) . rest)
+      where
+        path = InputPath (reverse names)
+
+-- ---------------------------------------------------------------------------
+-- What a lock file locks
+-- ---------------------------------------------------------------------------
+
+-- | Whether an input that is not locked, but that a NAR hash checks, may
+-- stand in a lock file that is written, as upstream's @allow-dirty-locks@
+-- setting has it.
+data DirtyLocks = RefuseDirtyLocks | AllowDirtyLocks
+  deriving (Eq, Show)
+
+-- | The locked reference of a node that keeps a lock file from being
+-- written: one that is not locked, nor relative to its parent.
+unlockedInput :: InputContext -> DirtyLocks -> LockFile -> Checked (Maybe FlakeRef)
+unlockedInput ctx dirty = foldr (firstUnlocked . nodeLocked) (pure Nothing) . lockNodes
+  where
+    firstUnlocked ref rest = do
+      settled <- lockedOrRelative ctx (flakeInput ref)
+      accepted <- if settled then pure True else dirtyAccepted (flakeInput ref)
+      if accepted then rest else pure (Just ref)
+    dirtyAccepted input = case dirty of
+      RefuseDirtyLocks -> pure False
+      AllowDirtyLocks -> isJust <$> inputNarHash (icFeatures ctx) (inputAttrs input)
+
+-- | What became of an input between two lock files.
+data Change
+  = Added !(NodeInput FlakeRef)
+  | Removed
+  | Updated !(NodeInput FlakeRef) !(NodeInput FlakeRef)
+
+-- | What became of the inputs that are not the same in two lists of them,
+-- each in the order of their paths.
+changes :: [(InputPath, NodeInput FlakeRef)] -> [(InputPath, NodeInput FlakeRef)] -> [(InputPath, Change)]
+changes before after = case (before, after) of
+  ([], _) -> [(path, Added input) | (path, input) <- after]
+  (_, []) -> [(path, Removed) | (path, _) <- before]
+  ((path, old) : olds, (found, new) : news) -> case compare path found of
+    LT -> (path, Removed) : changes olds after
+    GT -> (found, Added new) : changes before news
+    EQ
+      | old == new -> changes olds news
+      | otherwise -> (path, Updated old new) : changes olds news
+
+-- | What changed from one lock file to another, as upstream shows it when it
+-- writes the second: each input added, removed, or led to another reference
+-- or path, in the order of their paths, with a terminal's colours.  Nothing
+-- is shown for a node of which only the original reference changed, or the
+-- parent, or whether it is a flake, so two files that are not equal may show
+-- no change.
+lockFileDiff :: InputContext -> LockFile -> LockFile -> Checked Text
+lockFileDiff ctx old new = T.concat <$> traverse shownChange (changes (inputsByPath old) (inputsByPath new))
+  where
+    shownChange (path, change) = case change of
+      Added input -> do
+        shown <- shownInput input
+        pure (headed ansiGreen "Added" path ":" <> "    " <> shown <> "\n")
+      Removed -> pure (headed ansiRed "Removed" path "")
+      Updated before after -> do
+        shownBefore <- shownInput before
+        shownAfter <- shownInput after
+        pure (headed ansiBold "Updated" path ":" <> "    " <> shownBefore <> "\n  \8594 " <> shownAfter <> "\n")
+    headed colour verb path end =
+      "\8226 " <> colour <> verb <> " input '" <> inputPathText path <> "'" <> end <> ansiNormal <> "\n"
+    shownInput input = case input of
+      Follows target -> pure ("follows '" <> inputPathText target <> "'")
+      LeadsTo ref -> do
+        url <- bytesToTextLossy <$> flakeRefToString ctx ref
+        lastModified <- maybeIntAttr "lastModified" (inputAttrs (flakeInput ref))
+        pure ("'" <> url <> "'" <> maybe "" (\time -> " (" <> dayOf time <> ")") lastModified)
+    -- Upstream takes the time for a signed number.
+    dayOf seconds = T.pack (showGregorian (utctDay (posixSecondsToUTCTime (fromIntegral (fromIntegral seconds :: Int64)))))
 
 -- ---------------------------------------------------------------------------
 -- Helpers
