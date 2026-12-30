@@ -133,6 +133,7 @@ import Nix.Daemon.Protocol
     VersionNumber (..),
     featureDeleteDeadSpecificReferrers,
     featureDisableSetOptions,
+    featureExchangeSince,
     featureRealisationWithPath,
     getFeatures,
     getGCResult,
@@ -260,10 +261,6 @@ agreedVersion = gets sessVersion
 -- | What the daemon told the client at the handshake.
 daemonInfo :: (Monad m) => ClientT m (Maybe HandshakeInfo)
 daemonInfo = gets sessInfo
-
--- | The version a daemon's features are exchanged from.
-featureExchangeSince :: VersionNumber
-featureExchangeSince = VersionNumber 1 38
 
 -- | Agree a version with the daemon, as upstream's client does: send the
 -- opening word and the version offered together, read the daemon's word

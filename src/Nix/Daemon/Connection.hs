@@ -79,6 +79,7 @@ import Nix.Daemon.Protocol
     Verbosity (..),
     Version (..),
     VersionNumber (..),
+    featureExchangeSince,
     getClientMagic,
     getClientObsoleteFields,
     getFeatures,
@@ -199,10 +200,6 @@ serveConnection config trust store transport = evalStateT connection (Session BS
       handshake config trust transport >>= \case
         Left reason -> pure (HandshakeFailed reason)
         Right version -> serveOperations (Env config trust store transport version)
-
--- | The version a client's features are exchanged from.
-featureExchangeSince :: VersionNumber
-featureExchangeSince = VersionNumber 1 38
 
 -- | Agree a version with a client, as upstream's daemon does: read its
 -- opening word, offer this daemon's version number, read the client's,
