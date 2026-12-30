@@ -626,9 +626,10 @@ runCommand = withUtf8Console $ \console -> do
   dataDir <- resolveDataDir
   opts <- either (failWith . T.pack) pure (parseArgs args)
   (configured, assignedBySources) <- commandSettings opts
-  config <- withCommandLineFeatures opts configured
+  featured <- withCommandLineFeatures opts configured
   openings <- commandOpenings
-  let assigned = assignedBySources <> Config.assignedSettings (cliAssignments opts)
+  let config = cliSettings opts featured
+      assigned = assignedBySources <> Config.assignedSettings (cliAssignments opts)
       chosenStore = resolveCommandStore config assigned opts
   -- SIGINT reaches the main thread as UserInterrupt, as SIGTERM and SIGHUP
   -- do on POSIX ('interruptOnTermination'), which uncaught ends
@@ -651,13 +652,13 @@ runCommand = withUtf8Console $ \console -> do
     CmdPrintDevEnv target format layout -> readTarget target >>= \given -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir given format layout
     CmdTrust target format layout -> readTarget target >>= \given -> chosenStore >>= \store -> trustCommand config opts store openings dataDir given format layout
     CmdDerivationShow target shown layout -> readTarget target >>= \given -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir given shown layout
-    CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
+    CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config store pushArgs
     CmdStoreAdd (Left refusal) -> failError (refusalText (ncExperimentalFeatures config) refusal)
     CmdStoreAdd (Right addArgs) -> chosenStore >>= \store -> storeAddCommand config opts store addArgs
     CmdStoreAddFixed ingestion algo paths -> chosenStore >>= \store -> storeAddFixedCommand config opts store ingestion algo paths
-    CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config opts store paths
-    CmdStoreGc mode -> chosenStore >>= \store -> storeGcCommand config opts store mode
-    CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config opts
+    CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config store paths
+    CmdStoreGc mode -> chosenStore >>= \store -> storeGcCommand config store mode
+    CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config
     CmdProfileAdd target selection priority -> readTarget target >>= \given -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir given selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
@@ -666,7 +667,10 @@ runCommand = withUtf8Console $ \console -> do
     CmdProfileWipeHistory selection olderThan changes -> chosenStore >>= \store -> profileWipeHistoryCommand config opts store selection olderThan changes
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
-    CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
+    -- The daemon serves what is configured: of its own command line it takes
+    -- the experimental features, beside --store, and none of the settings
+    -- that other flags stand for.
+    CmdDaemon trust socketPath -> daemonCommand featured opts trust socketPath
     CmdDaemonInstall accounts fixedOutput owner changes -> daemonInstallCommand accounts fixedOutput owner changes opts
     CmdDaemonUninstall owner changes -> daemonUninstallCommand owner changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
@@ -1565,9 +1569,9 @@ trustCommand config opts store openings dataDir target format layout = do
       refuseUpstreamManaged "trust" store
       logger <- cliLogger
       scanned <- case store of
-        LocalCommandStore dir -> bracket (openStore logger dir) closeStore ((`fetchAndScan` inputs) . localFixedOutputs config opts openings)
+        LocalCommandStore dir -> bracket (openStore logger dir) closeStore ((`fetchAndScan` inputs) . localFixedOutputs config openings)
         DaemonCommandStore address dir assigned storeSetting ->
-          withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAterm drvClosure) (`fetchAndScan` inputs)
+          withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config logger) (dialDaemon address) (recordedAterm drvClosure) (`fetchAndScan` inputs)
       either failStopped pure scanned
   let report = trustReport facts graph drvSPs
   case format of
@@ -1693,8 +1697,8 @@ shownDerivations storeDir st shown drvSPs = evalOrExit st $ case shown of
 -- with the keys of the configuration's @secret-key-files@.  Each of those runs
 -- opens the caches in the command's scope, so a cache is opened once for
 -- all of them.
-localFixedOutputs :: NixConfig -> CliOpts -> OpeningScope -> Store -> FixedOutputStore IO
-localFixedOutputs config opts openings opened =
+localFixedOutputs :: NixConfig -> OpeningScope -> Store -> FixedOutputStore IO
+localFixedOutputs config openings opened =
   FixedOutputStore
     { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
       fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
@@ -1702,19 +1706,18 @@ localFixedOutputs config opts openings opened =
       fosScan = scanFetched . storePathToFilePath (stDir store)
     }
   where
-    settings = cliSettings opts config
     store = opened {stAutoOptimise = bcAutoOptimise buildConfig}
     buildConfig =
       (defaultBuildConfig (stDir opened))
-        { bcCaches = configToCaches settings,
-          bcFallback = settingsFallback settings,
-          bcSubstitutes = settingsSubstitutes settings,
-          bcSubstitutionJobs = ncMaxSubstitutionJobs settings,
-          bcTransferPolicy = settingsTransferPolicy settings,
-          bcSecretKeyFiles = ncSecretKeyFiles settings,
+        { bcCaches = configToCaches config,
+          bcFallback = settingsFallback config,
+          bcSubstitutes = settingsSubstitutes config,
+          bcSubstitutionJobs = ncMaxSubstitutionJobs config,
+          bcTransferPolicy = settingsTransferPolicy config,
+          bcSecretKeyFiles = ncSecretKeyFiles config,
           bcExperimentalFeatures = ncExperimentalFeatures config,
           bcCacheOpenings = openings,
-          bcAutoOptimise = settingsAutoOptimise settings
+          bcAutoOptimise = settingsAutoOptimise config
         }
     built = \case
       BuildSuccess _ -> Right ()
@@ -2174,8 +2177,8 @@ outputObject path = do
 -- from its database; one reached through a daemon is asked for each
 -- path's record, and its files are read from the store's directory
 -- ('withDaemonPushSource').
-pushCommand :: NixConfig -> CliOpts -> CommandStore -> PushArgs -> IO ()
-pushCommand config opts store pushArgs = do
+pushCommand :: NixConfig -> CommandStore -> PushArgs -> IO ()
+pushCommand config store pushArgs = do
   url <- maybe (failWith "push: --cache URL is required") pure (paCacheUrl pushArgs)
   target <- either (failWith . ("push: " <>)) pure (pushTarget url (paKeyFile pushArgs) (paSecretKeyFile pushArgs))
   case (paAll pushArgs, paPaths pushArgs) of
@@ -2208,7 +2211,7 @@ pushCommand config opts store pushArgs = do
   case store of
     LocalCommandStore dir -> bracket (openStore logger dir) closeStore (pushFromSource push pushArgs . localPushSource)
     DaemonCommandStore address dir assigned storeSetting ->
-      withDaemonPushSource (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (pushFromSource push pushArgs)
+      withDaemonPushSource (daemonStoreConfig address dir assigned storeSetting config logger) (dialDaemon address) (pushFromSource push pushArgs)
 
 -- | Resolve the paths a push is for in a source and push them, reporting
 -- the outcome.
@@ -2263,8 +2266,8 @@ pushFromSource push pushArgs source =
 -- nothing where it refuses or the request fails, the paths it deleted
 -- before a refusal included, as upstream's client counts only its
 -- daemon's answer.
-storeDeleteCommand :: NixConfig -> CliOpts -> CommandStore -> [String] -> IO ()
-storeDeleteCommand config opts store rawPaths = do
+storeDeleteCommand :: NixConfig -> CommandStore -> [String] -> IO ()
+storeDeleteCommand config store rawPaths = do
   let arguments = map (resolveDeleteTarget (commandStoreDir store) . T.pack) rawPaths
   logger <- cliLogger
   case store of
@@ -2278,7 +2281,7 @@ storeDeleteCommand config opts store rawPaths = do
       -- cannot come between its answer and the summary.
       outcome <- mask $ \restore -> do
         answered <-
-          restore (withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (`colDeleteNamed` Set.fromList paths))
+          restore (withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config logger) (dialDaemon address) (`colDeleteNamed` Set.fromList paths))
             `onException` summarise noneDeleted
         answered <$ summarise (either (const noneDeleted) daemonFreedLine answered)
       either (failWith . prefixed) (const (pure ())) outcome
@@ -2307,8 +2310,8 @@ storeDeleteCommand config opts store rawPaths = do
 -- lines of a collection name it under, and deletes nothing.  Upstream
 -- prints no total, so the line that has it ('wouldDeleteLine') goes to
 -- stderr and stdout holds the paths alone.
-storeGcCommand :: NixConfig -> CliOpts -> CommandStore -> StoreGcMode -> IO ()
-storeGcCommand config opts store mode = case store of
+storeGcCommand :: NixConfig -> CommandStore -> StoreGcMode -> IO ()
+storeGcCommand config store mode = case store of
   LocalCommandStore dir -> case mode of
     GcPrintRoots -> printRootsOf dir
     GcDelete -> collectIn dir
@@ -2317,7 +2320,7 @@ storeGcCommand config opts store mode = case store of
       bracket (openStore logger dir) closeStore (`findGarbage` Set.empty) >>= either failed (printDead logger)
   DaemonCommandStore address dir assigned storeSetting -> do
     logger <- cliLogger
-    withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) $ \collector ->
+    withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config logger) (dialDaemon address) $ \collector ->
       case mode of
         GcPrintRoots -> colFindRoots collector >>= either failed (toStdout . traverse_ BC.putStrLn . daemonRootLines)
         GcDelete -> colCollectDead collector >>= either failed (toStdout . TIO.putStrLn . daemonFreedLine)
@@ -2352,13 +2355,13 @@ daemonFreedLine results = freedSummaryLine (Set.size (gcResultPaths results)) (t
 -- upstream's line says what that freed, on stderr with the other lines
 -- the library says.  Through a daemon the daemon optimises its store and
 -- says it.
-storeOptimiseCommand :: NixConfig -> CliOpts -> CommandStore -> IO ()
-storeOptimiseCommand config opts store = do
+storeOptimiseCommand :: NixConfig -> CommandStore -> IO ()
+storeOptimiseCommand config store = do
   logger <- cliLogger
   case store of
     LocalCommandStore dir -> bracket (openStore logger dir) closeStore optimiseStore >>= either (failWith . ("store optimise: " <>)) (const (pure ()))
     DaemonCommandStore address dir assigned storeSetting ->
-      withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) colOptimise
+      withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config logger) (dialDaemon address) colOptimise
         >>= either (failWith . ("store optimise: " <>)) pure
 
 -- | Add the file system object at a path to the store, as @nix store add@
@@ -2377,7 +2380,7 @@ storeOptimiseCommand config opts store = do
 storeAddCommand :: NixConfig -> CliOpts -> CommandStore -> StoreAddArgs -> IO ()
 storeAddCommand config opts store args = do
   when (changes == MakeChanges) (refuseUpstreamManaged "store add" store)
-  added <- withCommandStore store config opts (pure . addConfigFor config opts) $ \ops -> do
+  added <- withCommandStore store config opts (pure . addConfigFor config) $ \ops -> do
     soOpen ops
     source <- absoluteSource (addArgPath args)
     object <- readSourceAdd processCaseHack readFor (T.pack (fromMaybe (takeFileName (addArgPath args)) (addArgName args))) (addArgMethod args) (addArgHashAlgo args) source >>= either (failError . refusalText (ncExperimentalFeatures config)) pure
@@ -2410,7 +2413,7 @@ storeAddCommand config opts store args = do
 storeAddFixedCommand :: NixConfig -> CliOpts -> CommandStore -> FileIngestionMethod -> String -> [String] -> IO ()
 storeAddFixedCommand config opts store ingestion rawAlgo rawPaths = do
   refuseUpstreamManaged "store add-fixed" store
-  withCommandStore store config opts (pure . addConfigFor config opts) $ \ops -> do
+  withCommandStore store config opts (pure . addConfigFor config) $ \ops -> do
     soOpen ops
     algo <- either (failError . refusalText features) (const (pure (T.pack rawAlgo))) (parseHashAlgo (T.pack rawAlgo))
     for_ rawPaths $ \raw -> do
@@ -2427,8 +2430,8 @@ storeAddFixedCommand config opts store ingestion rawAlgo rawPaths = do
 -- ('settingsAutoOptimise'), as upstream's local store optimises a path it
 -- adds.  Through a daemon, the daemon's store optimises what it adds as
 -- its settings say.
-addConfigFor :: NixConfig -> CliOpts -> StoreDir -> BuildConfig
-addConfigFor config opts dir = (defaultBuildConfig dir) {bcAutoOptimise = settingsAutoOptimise (cliSettings opts config)}
+addConfigFor :: NixConfig -> StoreDir -> BuildConfig
+addConfigFor config dir = (defaultBuildConfig dir) {bcAutoOptimise = settingsAutoOptimise config}
 
 -- | A path argument made absolute against the working directory and
 -- collapsed without reading a link, as upstream makes absolute a path it
