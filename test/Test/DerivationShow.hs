@@ -777,12 +777,12 @@ testDerivationShowArgs = do
       runTest "the later of --pretty and --no-pretty sets the layout" $
         assertEqual "pretty last" (Right Cli.Indented) (layoutOf ["derivation", "show", "--no-pretty", "--pretty", "--expr", "1"])
           `andThen` assertEqual "no-pretty last" (Right Cli.Compact) (layoutOf ["derivation", "show", "--pretty", "--no-pretty", "--expr", "1"]),
-      runTest "--impure is derivation show's alone, and the later of it and --pure-eval stands" $
+      runTest "every command that evaluates a target takes --impure, and the later of it and --pure-eval stands" $
         assertEqual "neither" (Right Cli.PurityNotFlagged) (purityOf ["derivation", "show", "--expr", "1"])
           `andThen` assertEqual "impure last" (Right Cli.FlaggedImpure) (purityOf ["derivation", "show", "--pure-eval", "--impure", "--expr", "1"])
           `andThen` assertEqual "pure last" (Right Cli.FlaggedPure) (purityOf ["derivation", "show", "--impure", "--pure-eval", "--expr", "1"])
-          `andThen` assertEqual "eval" (Left "unknown eval flag: --impure") (parsed ["eval", "--impure", "--expr", "1"])
-          `andThen` assertEqual "build" (Left "unknown build flag: --impure") (parsed ["build", "--impure", "--expr", "1"]),
+          `andThen` assertEqual "eval" (replicate 2 (Right Cli.FlaggedImpure)) (map purityOf [["eval", "--impure", "--expr", "1"], ["eval", "--expr", "1", "--impure"]])
+          `andThen` assertEqual "build" (Right Cli.FlaggedImpure) (purityOf ["build", "--impure", "--expr", "1"]),
       runTest "derivation show of an expression evaluates purely by default, and of a file or a search path entry, as --file does, impurely" $
         assertEqual "expr" (Right True) (purelyByDefault ["derivation", "show", "--expr", "1"])
           `andThen` assertEqual "file" (Right False) (purelyByDefault ["derivation", "show", "f.nix"])

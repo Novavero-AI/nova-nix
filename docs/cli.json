@@ -2270,9 +2270,17 @@
     {
       "argument": null,
       "commands": [
-        "nova-nix derivation show"
+        "nova-nix eval",
+        "nova-nix instantiate",
+        "nova-nix build",
+        "nova-nix bundle",
+        "nova-nix develop",
+        "nova-nix print-dev-env",
+        "nova-nix trust",
+        "nova-nix derivation show",
+        "nova-nix profile add"
       ],
-      "description": "Turn pure evaluation off, which `derivation show` has on for `--expr` whatever `pure-eval` says, as `nix derivation show` does; a later `--pure-eval` turns it on again, and a `PATH` or `<NAME>` target is evaluated impurely without the flag, as `nix derivation show --file` is",
+      "description": "Turn pure evaluation off, which `pure-eval` may have on, and which `derivation show` has on for `--expr` whatever that says, as `nix derivation show` does; a later `--pure-eval` turns it on again",
       "name": "--impure",
       "spellings": [
         "--impure"

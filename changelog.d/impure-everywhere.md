@@ -1,0 +1,1 @@
+- **Every command that evaluates a target takes `--impure`,** not only `derivation show`. It turns pure evaluation off where the `pure-eval` setting has it on, as upstream's flag does.

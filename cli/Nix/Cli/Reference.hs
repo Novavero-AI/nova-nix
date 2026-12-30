@@ -1201,7 +1201,7 @@ flag name = case name of
   PureEvalFlag ->
     long "pure-eval" Nothing "Confine reads as `--restrict-eval` does, with no search path but the bundled `<nix/*>`, no `currentTime`, `currentSystem` or `storePath`, and pinned fetches only (`allowed-uris` applies only under `--restrict-eval`)" evaluating
   ImpureFlag ->
-    long "impure" Nothing "Turn pure evaluation off, which `derivation show` has on for `--expr` whatever `pure-eval` says, as `nix derivation show` does; a later `--pure-eval` turns it on again, and a `PATH` or `<NAME>` target is evaluated impurely without the flag, as `nix derivation show --file` is" derivationShowOnly
+    long "impure" Nothing "Turn pure evaluation off, which `pure-eval` may have on, and which `derivation show` has on for `--expr` whatever that says, as `nix derivation show` does; a later `--pure-eval` turns it on again" evaluating
   TraceVerboseFlag ->
     long "trace-verbose" Nothing "Make `builtins.traceVerbose` behave as `builtins.trace`; without it, the first argument is never forced" evaluating
   NoAllowImportFromDerivationFlag ->
