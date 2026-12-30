@@ -25,7 +25,6 @@
 module Nix.Eval.Operator
   ( ValueOp (..),
     evalBinary,
-    evalUpdate,
     evalUpdateChain,
     updateOperand,
     updateLeftLine,
@@ -519,13 +518,6 @@ evalConcat (VList clA) (VList clB) = do
 evalConcat left right =
   addErrorTrace "while evaluating one of the elements to concatenate" $
     expectedFailure "a list" (case left of VList _ -> right; _ -> left)
-
--- | Attribute set merge (//).  Right-biased: keys in the right
--- operand shadow keys in the left.  The chain of the two
--- ('evalUpdateChain'), each operand under the line naming it.
-evalUpdate :: (MonadEval m) => m NixValue -> m NixValue -> m NixValue
-evalUpdate evalLeft evalRight =
-  evalUpdateChain (updateOperand updateLeftLine evalLeft :| [updateOperand updateRightLine evalRight])
 
 -- | The lines upstream puts a failure in an update's left and right
 -- operand under (@ExprOpUpdate::evalForUpdate@, eval.cc at 2.36.0).

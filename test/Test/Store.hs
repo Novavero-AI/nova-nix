@@ -94,7 +94,7 @@ import Nix.Store (DeadPath (..), DeleteOutcome (..), GcResults (..), GcRoot (..)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack, volumeCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, createStoreDirectories, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, createStoreDirectories, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
@@ -1614,22 +1614,6 @@ testStoreDB = do
                 "path '/nix/store/33333333333333333333333333333333-ghost-b' is not valid"
                 (ioeGetErrorString err)
             Right () -> Fail "expected registration to throw on an unregistered reference",
-        -- queryDeriver nothing
-        runTestM "db queryDeriver nothing" $ do
-          db <- openStoreDB storeDir
-          let sp = StorePath "cccccccccccccccccccccccccccccccc" "noderiver"
-          registerPath db (PathRegistration sp "sha256:nd" 80 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
-          result <- queryDeriver db sp
-          closeStoreDB db
-          pure (assertEqual "no deriver" Nothing result),
-        -- queryDeriver just
-        runTestM "db queryDeriver just" $ do
-          db <- openStoreDB storeDir
-          let sp = StorePath "ffffffffffffffffffffffffffffffff" "hasdrv"
-          registerPath db (PathRegistration sp "sha256:hd" 90 (Just "/nix/store/xxx.drv") [] NotUltimate Set.empty Nothing RegisteredNow)
-          result <- queryDeriver db sp
-          closeStoreDB db
-          pure (assertEqual "has deriver" (Just "/nix/store/xxx.drv") result),
         -- queryPathInfo
         runTestM "db queryPathInfo" $ do
           db <- openStoreDB storeDir
@@ -1927,18 +1911,6 @@ testPathInfo = withTestShell $ \shell -> do
           pure $ case outcome of
             Right () | derivers == [pathText drvPath] -> Pass
             other -> Fail ("expected the registration to go through and keep the outputs, got: " <> T.pack (show (other :: Either IOException (), derivers))),
-      runTestM "a hash part finds the valid path it begins, and only that one" $ do
-        let found = at "r" "found"
-            later = at "s" "later"
-        inFreshStore $ \db -> do
-          registerPaths db [registration found [], registration later []]
-          hit <- queryPathFromHashPart db (T.replicate 32 "r")
-          between <- queryPathFromHashPart db (T.replicate 31 "r" <> "s")
-          short <- queryPathFromHashPart db (T.replicate 31 "r")
-          pure $
-            assertEqual "the path it begins" (Right (Just (pathText found))) hit
-              `andThen` assertEqual "a hash no path begins with" (Right Nothing) between
-              `andThen` assertEqual "a hash part of another length" (Left "invalid hash part") short,
       runTestM "a written derivation records the text address its path is made from" $ do
         forceRemoveIfExists root
         let drv = mkTestBuildDrv shell (at "x" "written-out") "true"

@@ -8,8 +8,6 @@
 module Nix.Eval.Context
   ( -- * Construction
     plainContext,
-    drvOutputContext,
-    allOutputsContext,
 
     -- * Queries
     contextIsEmpty,
@@ -22,10 +20,6 @@ module Nix.Eval.Context
     extractInputSrcs,
     extractInputDrvs,
     extractAllOutputRefs,
-
-    -- * String operations with context
-    appendStrings,
-    concatStrings,
   )
 where
 
@@ -49,14 +43,6 @@ import Nix.Store.Path (StorePath (spHash, spName), defaultStoreDir, storePathToT
 -- | Context for a plain store path reference (inputSrcs).
 plainContext :: StorePath -> StringContext
 plainContext sp = StringContext (Set.singleton (SCPlain sp))
-
--- | Context for a derivation output reference (inputDrvs).
-drvOutputContext :: StorePath -> Text -> StringContext
-drvOutputContext sp outputName = StringContext (Set.singleton (SCDrvOutput sp outputName))
-
--- | Context for all outputs of a derivation (drvPath itself).
-allOutputsContext :: StorePath -> StringContext
-allOutputsContext sp = StringContext (Set.singleton (SCAllOutputs sp))
 
 -- ---------------------------------------------------------------------------
 -- Queries
@@ -145,17 +131,3 @@ extractInputDrvs (StringContext s) =
 extractAllOutputRefs :: StringContext -> [StorePath]
 extractAllOutputRefs (StringContext s) =
   [sp | SCAllOutputs sp <- Set.toList s]
-
--- ---------------------------------------------------------------------------
--- String operations with context
--- ---------------------------------------------------------------------------
-
--- | Append two strings, merging their contexts.
-appendStrings :: Text -> StringContext -> Text -> StringContext -> (Text, StringContext)
-appendStrings t1 ctx1 t2 ctx2 = (t1 <> t2, ctx1 <> ctx2)
-
--- | Concatenate multiple strings with contexts, merging all contexts.
-concatStrings :: [(Text, StringContext)] -> (Text, StringContext)
-concatStrings = foldl' merge ("", mempty)
-  where
-    merge (!accText, !accCtx) (t, ctx) = (accText <> t, accCtx <> ctx)

@@ -34,7 +34,6 @@ module Nix.Eval.Types
     attrSetToMap,
     emptyAttrSet,
     attrSetFromMap,
-    attrSetFromEntries,
     attrSetFromSymbols,
     attrSetFromSymbolEntries,
     attrSetFromSymbolEntriesSizedFor,
@@ -696,7 +695,7 @@ emptyAttrSet = AttrSet cattrsetEmpty
 -- | Build a CAttrSet at a site from a Haskell 'Map' of attributes defined
 -- nowhere in source, as those of a set a builtin makes from scratch are;
 -- a builtin that copies attributes keeps their positions with
--- 'attrSetFromEntries'.  The keys are interned in name order, so a name
+-- 'attrSetFromSymbolEntries'.  The keys are interned in name order, so a name
 -- no symbol holds yet takes its place in every set by name; a builtin
 -- that meets new names in an order of its own interns each where
 -- upstream's does and builds with 'attrSetFromSymbols'.  An empty map
@@ -704,16 +703,12 @@ emptyAttrSet = AttrSet cattrsetEmpty
 attrSetFromMap :: (MonadCData m) => SetSite -> Map Text Thunk -> m AttrSet
 attrSetFromMap site m = AttrSet <$> newFrozenAttrSet site symbolIntern (const noPos) id m
 
--- | 'attrSetFromMap' for attributes that keep the positions they were
--- defined at, as an attribute set literal's and a copied attribute's do.
-attrSetFromEntries :: (MonadCData m) => SetSite -> Map Text AttrEntry -> m AttrSet
-attrSetFromEntries site m = AttrSet <$> newFrozenAttrSet site symbolIntern entryPos entryThunk m
-
 -- | 'attrSetFromMap' over names already interned.
 attrSetFromSymbols :: (MonadCData m) => SetSite -> Map Symbol Thunk -> m AttrSet
 attrSetFromSymbols site m = AttrSet <$> newFrozenAttrSet site pure (const noPos) id m
 
--- | 'attrSetFromEntries' over names already interned.
+-- | 'attrSetFromSymbols' for attributes that keep the positions they were
+-- defined at, as an attribute set literal's and a copied attribute's do.
 attrSetFromSymbolEntries :: (MonadCData m) => SetSite -> Map Symbol AttrEntry -> m AttrSet
 attrSetFromSymbolEntries site m = AttrSet <$> newFrozenAttrSet site pure entryPos entryThunk m
 

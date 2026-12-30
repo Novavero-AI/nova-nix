@@ -18,7 +18,6 @@ module Nix.DependencyGraph
 
     -- * Queries
     transitiveDeps,
-    directDeps,
   )
 where
 
@@ -221,8 +220,3 @@ transitiveDeps (DepGraph graph) root =
       (dep : more)
         | Set.member dep visited -> enqueueFresh visited queue more
         | otherwise -> enqueueFresh (Set.insert dep visited) (queue |> dep) more
-
--- | Direct dependencies of a store path.
-directDeps :: DepGraph -> StorePath -> [StorePath]
-directDeps (DepGraph graph) sp =
-  maybe [] (Map.keys . dnDeps) (Map.lookup sp graph)

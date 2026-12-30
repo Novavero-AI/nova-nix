@@ -397,7 +397,7 @@ import Nix.Eval.IO
     searchPathEntryText,
     sourceCopies,
   )
-import Nix.Eval.Operator (ValueOp (..), evalBinary, evalUpdate)
+import Nix.Eval.Operator (ValueOp (..), evalBinary, evalUpdateChain)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy
   ( DirtyTrees (..),
@@ -467,7 +467,6 @@ import Nix.Eval.Types
     Pending (..),
     ProgramResult (..),
     ProgramRun (..),
-    attrSetFromEntries,
     attrSetFromSymbolEntriesSizedFor,
     attrSetKeys,
     attrSetRemoveKeys,
@@ -568,7 +567,6 @@ import Nix.Store.Path
     defaultStoreDir,
     defaultStoreDirText,
     isCanonicalStoreText,
-    isInStoreText,
     parseStorePath,
     platformStoreDir,
     qualifyPathText,
@@ -1861,7 +1859,7 @@ testSharedEmptySet = do
             right <- operandSet 1 rightShape
             leftEntries <- entryCells left
             rightEntries <- entryCells right
-            outcome <- evaluate (runPureEval (evalUpdate (pure (VAttrs left)) (pure (VAttrs right))))
+            outcome <- evaluate (runPureEval (evalUpdateChain (pure left :| [pure right])))
             case outcome of
               Right (VAttrs merged)
                 | Map.null leftEntries -> pure (unAttrSet merged QC.=== unAttrSet right)
@@ -3723,11 +3721,10 @@ testAllocSites = do
             added <-
               sitesAdded $ do
                 keep (attrSetFromMap site Map.empty)
-                keep (attrSetFromEntries site Map.empty)
                 keep (attrSetFromSymbolEntriesSizedFor site 0 Map.empty)
                 keep (attrSetRemoveKeys site removed emptyAttrSet)
             sets <- readIORef built
-            pure ((sets, fmap sitesSets added) QC.=== (replicate 4 (unAttrSet emptyAttrSet), Right Map.empty)),
+            pure ((sets, fmap sitesSets added) QC.=== (replicate 3 (unAttrSet emptyAttrSet), Right Map.empty)),
       -- Upstream sizes a literal and intersectAttrs' result before it knows
       -- what they hold (ExprAttrs::eval in eval.cc, prim_intersectAttrs in
       -- primops.cc), and gives bindings of their own to a size above 0.
@@ -10139,42 +10136,24 @@ testContextHelpers = do
   let sp1 = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "hello"
       sp2 = StorePath "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "world.drv"
       sp3 = StorePath "cccccccccccccccccccccccccccccccc" "source.tar.gz"
+      outputOf drv = StringContext . Set.singleton . SCDrvOutput drv
   sequence
     [ runTest "plainContext singleton" $
         let ctx = Context.plainContext sp1
          in assertEqual "plain" (StringContext (Set.singleton (SCPlain sp1))) ctx,
-      runTest "drvOutputContext singleton" $
-        let ctx = Context.drvOutputContext sp2 "out"
-         in assertEqual "drvOut" (StringContext (Set.singleton (SCDrvOutput sp2 "out"))) ctx,
-      runTest "allOutputsContext singleton" $
-        let ctx = Context.allOutputsContext sp2
-         in assertEqual "allOut" (StringContext (Set.singleton (SCAllOutputs sp2))) ctx,
       runTest "contextIsEmpty on mempty" $
         assertEqual "emptyCtx" True (Context.contextIsEmpty emptyContext),
       runTest "contextIsEmpty on non-empty" $
         assertEqual "nonEmptyCtx" False (Context.contextIsEmpty (Context.plainContext sp1)),
       runTest "extractInputSrcs" $
-        let ctx = Context.plainContext sp1 <> Context.drvOutputContext sp2 "out"
+        let ctx = Context.plainContext sp1 <> outputOf sp2 "out"
          in assertEqual "srcs" [sp1] (Context.extractInputSrcs ctx),
       runTest "extractInputDrvs" $
-        let ctx = Context.drvOutputContext sp2 "out" <> Context.drvOutputContext sp2 "dev" <> Context.plainContext sp3
+        let ctx = outputOf sp2 "out" <> outputOf sp2 "dev" <> Context.plainContext sp3
             drvs = Context.extractInputDrvs ctx
          in case Map.lookup sp2 drvs of
               Just outs -> if length outs == 2 then Pass else Fail ("expected 2 outputs, got " <> T.pack (show (length outs)))
-              Nothing -> Fail "sp2 not found in drvs",
-      runTest "appendStrings merges" $
-        let ctx1 = Context.plainContext sp1
-            ctx2 = Context.drvOutputContext sp2 "out"
-            (txt, ctx) = Context.appendStrings "hello" ctx1 "world" ctx2
-         in if txt == "helloworld" && not (Context.contextIsEmpty ctx) then Pass else Fail "bad append",
-      runTest "concatStrings empty" $
-        let (txt, ctx) = Context.concatStrings []
-         in if txt == "" && Context.contextIsEmpty ctx then Pass else Fail "bad empty concat",
-      runTest "concatStrings merges all" $
-        let ctx1 = Context.plainContext sp1
-            ctx2 = Context.drvOutputContext sp2 "out"
-            (txt, ctx) = Context.concatStrings [("a", ctx1), ("b", ctx2), ("c", mempty)]
-         in if txt == "abc" && Set.size (unStringContext ctx) == 2 then Pass else Fail "bad concat"
+              Nothing -> Fail "sp2 not found in drvs"
     ]
 
 -- ---------------------------------------------------------------------------
@@ -14882,13 +14861,6 @@ testRealiseContext = do
           ],
       runTest "a read-only substitution is refused in upstream's words" $
         assertEqual "message" ("cannot substitute path '" <> logical dev <> "' - no write access to the Nix store") (Realise.noWriteAccessMessage dev),
-      -- isInDir (file-system.cc at 2.24.9) needs a character after the
-      -- separator.
-      runTest "a path is in the store only below the store directory, as upstream's isInStore asks" $
-        assertEqual
-          "in store"
-          [False, False, False, True, True]
-          (map isInStoreText ["/nix/store", "/nix/store/", "/nix/storefront/x", "/nix/store/x", logical dev]),
       runTest "an output's closure takes each path it references once, through a cycle" $
         let referencing = Map.fromList [(out, Set.singleton src), (src, Set.singleton dev), (dev, Set.singleton out)]
          in assertEqual

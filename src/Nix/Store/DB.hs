@@ -73,12 +73,10 @@ module Nix.Store.DB
     isValidPath,
     queryReferences,
     queryAllReferences,
-    queryDeriver,
     queryPathInfo,
     queryAllValidPaths,
     queryReferrers,
     queryValidDerivers,
-    queryPathFromHashPart,
 
     -- * Unregistration
     UnregisterResult (..),
@@ -126,7 +124,7 @@ import Nix.Derivation (DerivationOutput (..), drvExtension, drvOutputs, fromATer
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
 import Nix.Store.Access (checkStateDirectory, createStateDirectory)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathHashLen, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathToFilePath, storePathToText)
 import Nix.Store.SharedRead (readStoreFile)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
 
@@ -763,15 +761,6 @@ queryAllReferences db =
     \ORDER BY vp1.path, vp2.path"
     ()
 
--- | Query the deriver of a registered store path.
-queryDeriver :: StoreDB -> StorePath -> IO (Maybe Text)
-queryDeriver db sp = do
-  let pathText = T.pack (storePathToFilePath (sdbDir db) sp)
-  rows <- query (sdbConn db) "SELECT deriver FROM ValidPaths WHERE path = ?" (Only pathText) :: IO [Only (Maybe Text)]
-  case rows of
-    (Only deriver : _) -> pure deriver
-    [] -> pure Nothing
-
 -- ---------------------------------------------------------------------------
 -- Unregistration
 -- ---------------------------------------------------------------------------
@@ -946,23 +935,3 @@ queryValidDerivers db sp = do
       (Only pathText) ::
       IO [Only Text]
   pure [p | Only p <- rows]
-
--- | The valid path whose hash part is the one given, as full path text,
--- or why the hash part is refused: upstream's @queryPathFromHashPart@,
--- which takes the first valid path at or after the store directory and
--- the hash part and answers it when it begins with them.  A hash part
--- that is not a store path hash's length is refused in upstream's words.
-queryPathFromHashPart :: StoreDB -> Text -> IO (Either Text (Maybe Text))
-queryPathFromHashPart db hashPart
-  | T.length hashPart /= storePathHashLen = pure (Left "invalid hash part")
-  | otherwise = do
-      rows <- query (sdbConn db) "SELECT path FROM ValidPaths WHERE path >= ? ORDER BY path LIMIT 1" (Only prefix) :: IO [Only Text]
-      pure
-        ( Right
-            ( case rows of
-                (Only found : _) | prefix `T.isPrefixOf` found -> Just found
-                _ -> Nothing
-            )
-        )
-  where
-    prefix = T.pack (unStoreDir (sdbDir db) </> T.unpack hashPart)
