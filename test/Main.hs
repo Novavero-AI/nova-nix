@@ -449,6 +449,7 @@ import Test.FlakeOutputs (testFlakeCheck, testFlakeShow)
 import Test.FlakeSettings (testFlakeQuestions, testFlakeSettings)
 import Test.FlakeTarget (testFlakeAttributes, testFlakeDirectories, testFlakeLook, testSuggestions)
 import Test.FlakeTemplate (testFlakeTemplates, testTemplateSafety)
+import Test.FlakeTrees (testFlakeTrees)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Init (testInitIO, testInitPure)
@@ -986,6 +987,7 @@ runSuite = do
           testFlakeArchive,
           testFlakeTemplates,
           testTemplateSafety,
+          testFlakeTrees,
           testLockPlace,
           testLockWriting,
           testLockWritingIO,

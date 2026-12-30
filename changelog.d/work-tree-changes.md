@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Eval` exports `workTreeChanges`, which tells the files that changed in a Git work tree since its commit, and `Nix.Fetch.WorkTree` `changedPaths`.
