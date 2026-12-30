@@ -1163,7 +1163,7 @@ flag name = case name of
   ExprFlag ->
     long "expr" (Just "EXPR") "Evaluate `EXPR` in place of a file; a relative path in it resolves against the working directory" evaluating
   AttrFlag ->
-    short 'A' "attr" (Just "ATTRPATH") "Select a dotted attribute path (`a.b.c`)" selecting
+    short 'A' "attr" (Just "ATTRPATH") "Select a dotted attribute path (`a.b.c`), in which a number is the place of an element in a list, from 0" selecting
   OutLinkFlag ->
     short 'o' "out-link" (Just "PATH") "Link the output from `PATH` in place of `./result`" buildOnly
   NoOutLinkFlag ->

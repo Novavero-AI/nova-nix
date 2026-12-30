@@ -5,7 +5,8 @@
 -- An attribute path is a dotted sequence of names selected left to right
 -- from an evaluated value: @stdenv.mkDerivation@ takes @mkDerivation@ out
 -- of @stdenv@.  A component may be double-quoted to carry a literal dot,
--- as in @foo.\"bar.baz\"@.
+-- as in @foo.\"bar.baz\"@.  One that is a number, quoted or not, is the place
+-- of an element in a list ('listIndex'): @tests.0@ takes the first of @tests@.
 --
 -- Upstream tokenizes the same way (@parseAttrPath@,
 -- src\/libexpr\/attr-path.cc), including three behaviours that read as
@@ -16,26 +17,23 @@
 -- empty component (a leading or doubled dot) survives tokenizing to be
 -- rejected during selection, after the type of the value it would index.
 --
--- Two upstream behaviours are deliberately absent.  A numeric component
--- indexes a list upstream (@-A foo.3.bar@); here it is an ordinary name,
--- because nothing this selects over is a list and upstream's
--- integer-or-name test defers to a C++ numeric parse whose accepted
--- spellings (a leading @+@, leading zeros) have not been checked against a
--- running Nix.  And a near-miss attribute name gets no @Did you mean@
--- line, which upstream renders from a Levenshtein search this evaluator
--- has no suggestion channel to carry.
---
--- The four messages otherwise match upstream byte for byte, diffed against
--- @nix-instantiate@ 2.33.2.
+-- One upstream behaviour is deliberately absent: a near-miss attribute name
+-- gets no @Did you mean@ line, which upstream renders from a Levenshtein
+-- search this evaluator has no suggestion channel to carry.  The messages
+-- otherwise match upstream's byte for byte.
 module Nix.Eval.AttrPath
   ( parseAttrPath,
     selectAttrPath,
   )
 where
 
+import Data.Char (digitToInt, isDigit)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Eval (MonadEval, NixValue (..), attrSetLookup, force, typeName)
+import Data.Word (Word32)
+import Nix.Eval (MonadEval, NixValue (..), Thunk (..), attrSetLookup, force, typeName)
+import Nix.Eval.CList (clistIndex)
 
 -- ---------------------------------------------------------------------------
 -- Tokenizing
@@ -98,7 +96,13 @@ selectAttrPath call path root = case parseAttrPath path of
   Right names -> walk names root
   where
     walk [] val = pure (Right val)
-    walk (name : rest) val = call val >>= select name rest
+    walk (name : rest) val = call val >>= maybe (select name rest) (element rest) (listIndex name)
+    element rest index val = case val of
+      VList elements ->
+        clistIndex elements (fromIntegral index) >>= \case
+          Nothing -> pure (Left (outOfRangeMessage index path))
+          Just cell -> force (Thunk cell) >>= walk rest
+      _ -> pure (Left (notAListMessage path (typeName val)))
     select name rest val = case val of
       VAttrs attrs
         | T.null name -> pure (Left (emptyNameMessage path))
@@ -109,6 +113,17 @@ selectAttrPath call path root = case parseAttrPath path of
       -- Ordered as upstream orders it: the type of what is being indexed
       -- is reported before an empty component is complained about.
       _ -> pure (Left (notASetMessage path (typeName val)))
+
+-- | The place in a list that a component names, if it is one: a number of
+-- 32 bits in decimal digits, after a @+@ or none.  Any other is a name, a
+-- larger number and @-1@ among them.
+listIndex :: Text -> Maybe Word32
+listIndex component
+  | T.null digits || not (T.all isDigit digits) || value > toInteger (maxBound :: Word32) = Nothing
+  | otherwise = Just (fromInteger value)
+  where
+    digits = fromMaybe component (T.stripPrefix "+" component)
+    value = T.foldl' (\number digit -> number * 10 + toInteger (digitToInt digit)) 0 digits
 
 -- ---------------------------------------------------------------------------
 -- Messages
@@ -127,8 +142,20 @@ notFoundMessage name path =
   "attribute '" <> name <> "' in selection path '" <> path <> "' not found"
 
 notASetMessage :: Text -> Text -> Text
-notASetMessage path actual =
+notASetMessage = shouldBeMessage "a set"
+
+notAListMessage :: Text -> Text -> Text
+notAListMessage = shouldBeMessage "a list"
+
+shouldBeMessage :: Text -> Text -> Text -> Text
+shouldBeMessage expected path actual =
   "the expression selected by the selection path '"
     <> path
-    <> "' should be a set but is "
+    <> "' should be "
+    <> expected
+    <> " but is "
     <> actual
+
+outOfRangeMessage :: Word32 -> Text -> Text
+outOfRangeMessage index path =
+  "list index " <> T.pack (show index) <> " in selection path '" <> path <> "' is out of range"

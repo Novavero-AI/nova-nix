@@ -1,0 +1,1 @@
+- **A number in an attribute path takes that element of a list.** `build -A tests.0` builds the first of a list called `tests`, as upstream's `-A` does, where it was refused since a list is no set. An attribute whose name is a number, as in `-A nodejs.18`, can no longer be selected, as it cannot be upstream.

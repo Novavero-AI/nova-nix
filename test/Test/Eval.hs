@@ -2308,7 +2308,26 @@ testCoercionErrors = do
                   Left "the expression selected by the selection path 'c.x' should be a set but is a function"
                 ]
             )
-            (runPureEval (mapM (\path -> selectAttrPath pure path root) ["a.x", "b.x", "c.x"]))
+            (runPureEval (mapM (\path -> selectAttrPath pure path root) ["a.x", "b.x", "c.x"])),
+      runTest "a number in a selection path is the place of an element in a list, and nothing else is" $
+        assertRight "attrpath-index" (evalNix "{ a = [ 1 { b = [ 2 3 ]; } (throw \"unread\") ]; s = { \"0\" = 4; \"-1\" = 5; \"4294967296\" = 6; \"1x\" = 7; }; }") $ \root ->
+          assertEqual
+            "attrpath-index"
+            ( Right
+                [ Right (VInt 1),
+                  Right (VInt 3),
+                  Right (VInt 3),
+                  Right (VInt 2),
+                  Right (VInt 5),
+                  Right (VInt 6),
+                  Right (VInt 7),
+                  Left "list index 3 in selection path 'a.3' is out of range",
+                  Left "the expression selected by the selection path 's.0' should be a list but is a set",
+                  Left "the expression selected by the selection path 'a.-1' should be a set but is a list",
+                  Left "the expression selected by the selection path 'a.+' should be a set but is a list"
+                ]
+            )
+            (runPureEval (mapM (\path -> selectAttrPath pure path root) ["a.0", "a.1.b.1", "a.\"1\".b.+1", "a.01.b.0", "s.-1", "s.4294967296", "s.1x", "a.3", "s.0", "a.-1", "a.+"]))
     ]
 
 -- ---------------------------------------------------------------------------
