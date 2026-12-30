@@ -11,13 +11,13 @@
 module Main (main) where
 
 import Command.Flake (flakeCommand)
+import Command.Profile (chosenProfile, failProfile, generationText, packageSelector)
 import Command.Registries (registryAccess, withFlagEntries)
 import Command.Session
   ( BuildCommandStop (..),
     CommandStore (..),
     Styling,
     addMade,
-    argumentText,
     buildConfigFor,
     bytesHostPath,
     cliAssignments,
@@ -43,7 +43,6 @@ import Command.Session
     printError,
     printJson,
     printWritten,
-    profileLinkPlace,
     readKernelFile,
     refuseUpstreamManaged,
     reportStop,
@@ -53,7 +52,6 @@ import Command.Session
     style,
     toStdout,
     unspellableArgument,
-    userHome,
     variableHostPath,
     withCliSession,
     withCommandStore,
@@ -130,7 +128,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Void (Void, absurd)
-import Data.Word (Word32, Word64)
+import Data.Word (Word32)
 import Database.SQLite.Simple (SQLError)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
@@ -171,12 +169,11 @@ import Nix.Cli.Args
     ListFormat (..),
     OutLink,
     OutputKind (..),
+    PackageSelection,
     PcCommand (..),
-    ProfileSelection (..),
+    ProfileSelection,
     PurityFlag (..),
     PushArgs (..),
-    RemoveMatcher (..),
-    RemoveSelection (..),
     ShownDerivations (..),
     Source (..),
     StoreAddArgs (..),
@@ -344,7 +341,7 @@ import Nix.Develop.Shell
     shellProgramFor,
   )
 import Nix.Environment (argumentBytes, useUtf8Names)
-import Nix.ErrorText (errorPrefix, errorReport, ioFailureMessage, reportUnder)
+import Nix.ErrorText (errorPrefix, ioFailureMessage, reportUnder)
 import Nix.Eval
   ( AttrSet,
     Env,
@@ -388,7 +385,6 @@ import Nix.FileLimit (raiseFileLimit)
 import Nix.Flake.Attribute (Wanted (..))
 import Nix.Hash (FileIngestionMethod, parseHashAlgo)
 import Nix.Host (Host (..), currentHost)
-import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Init (InitOptions (..), initProject, initialisedLines, novaPkgs, setCommit)
 import Nix.Init.Recipe (definition)
 import Nix.Key
@@ -424,7 +420,6 @@ import Nix.Profile.Generation
     DatedGeneration (..),
     Generation (..),
     GenerationNumber (..),
-    ProfileFailure (..),
     RollbackTarget (..),
     WipeScope (..),
     absolutePath,
@@ -436,21 +431,15 @@ import Nix.Profile.Generation
     parseOlderThan,
     readGenerationNumber,
     readManifest,
-    readProfileEnvironment,
-    resolveDefaultProfile,
     switchGeneration,
     updateProfile,
     wipeHistory,
   )
 import Nix.Profile.Manifest
-  ( Conflict (..),
-    ConflictSide (..),
-    Element (..),
+  ( Element (..),
     FlakeSource (..),
     Manifest (..),
-    Matcher (..),
     Selection (..),
-    Selector (..),
     addElement,
     addedElementName,
     changeLine,
@@ -460,12 +449,9 @@ import Nix.Profile.Manifest
     flakeAttribute,
     holdsAlready,
     manifestChanges,
-    manifestErrorText,
     manifestJson,
-    regexMatcher,
     selectElements,
   )
-import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push
   ( PushCompression (..),
     PushConfig (..),
@@ -523,7 +509,7 @@ import Nix.Store.Path
     storePathToFilePath,
     storePathToText,
   )
-import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
+import Nix.Store.Refusal (refusalReport)
 import Nix.Store.Tree (emptyLeftover, removeTemporary)
 import Nix.Substituter (OpeningScope)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
@@ -2774,24 +2760,6 @@ daemonVerbosity = Verbosity 3
 -- Profile commands
 -- ---------------------------------------------------------------------------
 
--- | The profile a profile command works on.  The default profile is
--- resolved first, its directory and its link made when they are missing,
--- whether or not @--profile@ names another, as upstream's
--- @MixDefaultProfile@ resolves it (command.cc); a profile @--profile@ names
--- is made absolute without reading a link (@MixProfile::updateProfile@ in
--- command.cc).
-chosenProfile :: NixConfig -> ProfileSelection -> IO OsPath
-chosenProfile config selection = do
-  env <- readProfileEnvironment userHome >>= either failError pure
-  defaulted <- resolveDefaultProfile (profileLinkPlace config) env >>= either failError pure
-  case selection of
-    DefaultProfile -> pure defaulted
-    ProfileAt raw -> do
-      bytes <- commandLineBytes "--profile" raw
-      path <- maybe (failError "--profile is not valid UTF-8, so it names no Windows path") pure (hostPathFromBytes bytes)
-      cwd <- OsDir.getCurrentDirectory
-      pure (absolutePath cwd path)
-
 -- | Add a package to a profile: the store path a file argument leads to,
 -- or the target's derivation, built for the outputs it installs.  A flake's
 -- package is recorded with where it is from ('installedOrigin'), and is named
@@ -2898,12 +2866,10 @@ builtOutputs config opts storeDir dataDir ops target = do
 -- | Take packages off a profile, as the matchers select them.  A store
 -- directory upstream Nix's database also manages is refused first, when
 -- the store is opened directly.
-profileRemoveCommand :: NixConfig -> CliOpts -> CommandStore -> ProfileSelection -> RemoveSelection -> IO ()
+profileRemoveCommand :: NixConfig -> CliOpts -> CommandStore -> ProfileSelection -> PackageSelection -> IO ()
 profileRemoveCommand config opts store selection removals = do
   refuseUpstreamManaged "profile remove" store
-  selector <- case removals of
-    RemoveAll -> pure SelectAll
-    RemoveSome matchers -> SelectSome <$> traverse (removalMatcher storeDir) matchers
+  selector <- packageSelector storeDir removals
   profile <- chosenProfile config selection
   logger <- cliLogger
   -- A removal asks no cache, so its configuration names none and the
@@ -2925,36 +2891,6 @@ profileRemoveCommand config opts store selection removals = do
           mapM_ (\element -> TIO.hPutStrLn stderr ("removing '" <> elementIdentifier element <> "'")) (Map.restrictKeys elements names)
           TIO.hPutStrLn stderr ("removed " <> T.pack (show (Map.size elements - Map.size kept)) <> " packages, kept " <> T.pack (show (Map.size kept)) <> " packages")
           pure (Changed (Manifest kept))
-
--- | What a @profile remove@ selector matches (the @MixProfileElementMatchers@
--- constructor in profile.cc): a number is refused, as upstream refuses an
--- index, in words of nova-nix's own, since upstream's say it no longer takes
--- one, which describes upstream's history and not nova-nix's; a store path,
--- in the canonical spelling or the store's own, selects the elements holding
--- it; any other word, the element of that name.  A pattern that does not
--- compile is refused before the profile is read.
-removalMatcher :: StoreDir -> RemoveMatcher -> IO Matcher
-removalMatcher storeDir removal = case removal of
-  RemoveRegex raw -> do
-    regex <- argumentText "--regex" raw
-    maybe (failError ("invalid regular expression '" <> regex <> "'")) pure (regexMatcher regex)
-  RemoveNamed raw -> do
-    named <- argumentText "NAME" raw
-    case indexNumber raw of
-      Just index -> failError ("'nova-nix profile' does not support indices ('" <> T.pack (show index) <> "')")
-      Nothing -> pure (maybe (MatchName named) MatchStorePath (parseStorePath storeDir named <|> parseStorePath defaultStoreDir named))
-  where
-    -- Upstream's string2Int<size_t>: digits after an optional '+', within
-    -- 64 bits (util.cc).
-    indexNumber arg = do
-      value <- case arg of
-        '+' : digits -> decimal digits
-        digits -> decimal digits
-      if value <= toInteger (maxBound :: Word64) then Just value else Nothing
-    decimal :: String -> Maybe Integer
-    decimal digits
-      | not (null digits), all isDigit digits = readMaybe digits
-      | otherwise = Nothing
 
 -- | Print a new secret key with the given name, and no line feed after it,
 -- as @nix key generate-secret@ prints one ("Nix.Key").
@@ -3030,10 +2966,6 @@ historyLines styling current previous (DatedGeneration (Generation number _) mad
       | otherwise = ansiBold
     indent = "  "
 
--- | A generation's number, as a message shows it.
-generationText :: GenerationNumber -> T.Text
-generationText (GenerationNumber n) = T.pack (show n)
-
 -- | Switch a profile to the generation before its current one, or to the
 -- one the last @--to@ names, as upstream's @profile rollback@ does.  Every
 -- @--to@ is read, in order, and the first that does not read is refused, as
@@ -3094,68 +3026,6 @@ listLines styling storeDir (Manifest elements) = intercalate [""] (map elementLi
         "Original flake URL: " <> sourceOriginalUrl source,
         "Locked flake URL:   " <> sourceUrl source
       ]
-
--- | A profile's failure in words.  A conflict is upstream's, with
--- nova-nix's commands in its hints (the @BuildEnvFileConflictError@ handler
--- of @CmdProfileAdd::run@ in profile.cc).
-profileFailureText :: StoreDir -> ProfileFailure -> T.Text
-profileFailureText storeDir failure = case failure of
-  ProfileIOFailed reason -> reason
-  ManifestFailed path manifestError -> manifestErrorText path manifestError
-  NixEnvProfile profile -> "profile " <> quotedPath profile <> " was made by nix-env, whose manifest.nix nova-nix does not read"
-  ForeignGeneration profile current ->
-    "profile "
-      <> quotedPath profile
-      <> " is in another store: its current generation, "
-      <> quotedPath current
-      <> ", is not in the store \""
-      <> T.pack (unStoreDir storeDir)
-      <> "\"; name that store with --store, or another profile with --profile"
-  TreeFailed treeFailure -> buildEnvFailureText treeFailure
-  TreeConflict (Conflict (ConflictSide existingFile existingName _) (ConflictSide newFile _ newPaths) priority) ->
-    T.concat
-      [ "An existing package already provides the following file:\n\n  ",
-        quotedPath existingFile,
-        "\n\nThis is the conflicting file from the new package:\n\n  ",
-        quotedPath newFile,
-        "\n\nTo remove the existing package:\n\n  nova-nix profile remove ",
-        existingName,
-        "\n\nThe new package can also be added next to the existing one by assigning a different priority.\nThe conflicting packages have a priority of ",
-        T.pack (show priority),
-        ".\nTo prioritise the new package:\n\n  nova-nix profile add ",
-        T.unwords (Set.toAscList newPaths),
-        " --priority ",
-        T.pack (show (priority - 1)),
-        "\n\nTo prioritise the existing package:\n\n  nova-nix profile add ",
-        T.unwords (Set.toAscList newPaths),
-        " --priority ",
-        T.pack (show (priority + 1)),
-        "\n"
-      ]
-  StoreRefused refusal -> srMessage refusal
-  NoSuchGeneration number -> "profile version " <> generationText number <> " does not exist"
-  NoOlderGeneration current -> "no profile version older than the current (" <> generationText (fromMaybe (GenerationNumber 0) current) <> ") exists"
-  where
-    quotedPath path = "\"" <> hostPathText path <> "\""
-
--- | Fail with a profile's failure as upstream prints an error, under the
--- lines of context it carries ('profileFailureContext').
-failProfile :: StoreDir -> ProfileFailure -> IO a
-failProfile storeDir failure = failWith (errorReport (profileFailureContext failure) (profileFailureText storeDir failure))
-
--- | The lines of context a profile's failure is reported under: those a
--- store gave its refusal, and none for any other failure.
-profileFailureContext :: ProfileFailure -> [T.Text]
-profileFailureContext = \case
-  ProfileIOFailed _ -> []
-  ManifestFailed _ _ -> []
-  NixEnvProfile _ -> []
-  ForeignGeneration _ _ -> []
-  TreeFailed _ -> []
-  TreeConflict _ -> []
-  StoreRefused refusal -> srTraces refusal
-  NoSuchGeneration _ -> []
-  NoOlderGeneration _ -> []
 
 -- | Resolve push roots: every valid non-derivation path with @--all@, otherwise
 -- each named path.  Named paths may be full store paths in either store-dir

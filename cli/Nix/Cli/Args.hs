@@ -40,8 +40,8 @@ module Nix.Cli.Args
     StoreAddArgs (..),
     StoreGcMode (..),
     ProfileSelection (..),
-    RemoveSelection (..),
-    RemoveMatcher (..),
+    PackageSelection (..),
+    PackageMatcher (..),
     ListFormat (..),
     JsonLayout (..),
     parseArgs,
@@ -250,7 +250,7 @@ data Command
     -- @--priority@ gives, as the command line spells it.
     CmdProfileAdd !Target !ProfileSelection !(Maybe String)
   | -- | @profile remove@: take what the selection selects off a profile.
-    CmdProfileRemove !ProfileSelection !RemoveSelection
+    CmdProfileRemove !ProfileSelection !PackageSelection
   | -- | @profile list@: print what a profile holds.
     CmdProfileList !ProfileSelection !ListFormat
   | -- | @profile history@: print a profile's generations and what
@@ -684,23 +684,23 @@ data ProfileSelection
     ProfileAt !FilePath
   deriving (Eq, Show)
 
--- | What @profile remove@ takes off.  Upstream refuses a line that
--- selects nothing, and @--all@ beside any other selector, as usage errors
--- (@MixProfileElementMatchers::getMatchingElementNames@ in profile.cc), so
--- neither is a selection.
-data RemoveSelection
-  = -- | @--all@: every element.
-    RemoveAll
-  | -- | The elements any of these select, the flags' first.
-    RemoveSome !(NonEmpty RemoveMatcher)
+-- | The packages of a profile that a command line selects.  Upstream refuses a
+-- line that selects nothing, and @--all@ beside any other selector, as usage
+-- errors (@MixProfileElementMatchers::getMatchingElementNames@ in profile.cc),
+-- so neither is a selection.
+data PackageSelection
+  = -- | @--all@: every package.
+    AllPackages
+  | -- | The packages any of these select, the flags' first.
+    SomePackages !(NonEmpty PackageMatcher)
   deriving (Eq, Show)
 
--- | One selector of @profile remove@, as the command line spells it.
-data RemoveMatcher
-  = -- | An element's name or a store path an element holds.
-    RemoveNamed !String
-  | -- | @--regex@: the elements whose identifier a pattern matches.
-    RemoveRegex !String
+-- | One selector, as the command line spells it.
+data PackageMatcher
+  = -- | A package's name or a store path a package holds.
+    PackageNamed !String
+  | -- | @--regex@: the packages whose identifier a pattern matches.
+    PackagesMatching !String
   deriving (Eq, Show)
 
 -- | How @profile list@ prints.
@@ -714,8 +714,8 @@ data ListFormat
 -- | What @profile list@ is printing while its line is parsed.
 data ListOutput = TextOutput | JsonOutput
 
--- | A selector of @profile remove@ while its line is parsed.
-data Selected = SelectedAll | Selected !RemoveMatcher
+-- | A selector of a profile's packages while its line is parsed.
+data Selected = SelectedAll | Selected !PackageMatcher
 
 -- | A command that changes which generation of a profile is current, or
 -- which generations it has, taking one value flag and @--dry-run@.
@@ -1576,14 +1576,14 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     -- given, as upstream runs a flag's handler as it reads the flag and
     -- the arguments' once the line is read.
     goProfileRemove opts profile flagged named [] =
-      (\selection -> opts {optCommand = CmdProfileRemove profile selection}) <$> removeSelection (flagged ++ map (Selected . RemoveNamed) named)
+      (\selection -> opts {optCommand = CmdProfileRemove profile selection}) <$> packageSelection "profile remove" (flagged ++ map (Selected . PackageNamed) named)
     goProfileRemove opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goProfileRemove opts profile flagged named ("--store" : dir : rest) =
       goProfileRemove (opts {optStore = Just dir}) profile flagged named rest
     goProfileRemove opts _ flagged named ("--profile" : path : rest) =
       goProfileRemove opts (ProfileAt path) flagged named rest
     goProfileRemove opts profile flagged named ("--regex" : regex : rest) =
-      goProfileRemove opts profile (flagged ++ [Selected (RemoveRegex regex)]) named rest
+      goProfileRemove opts profile (flagged ++ [Selected (PackagesMatching regex)]) named rest
     goProfileRemove opts profile flagged named ("--all" : rest) =
       goProfileRemove opts profile (flagged ++ [SelectedAll]) named rest
     goProfileRemove _ _ _ _ [flag]
@@ -1701,12 +1701,12 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       RollsBack -> CmdProfileRollback profile values
       WipesHistory -> CmdProfileWipeHistory profile (listToMaybe (reverse values))
     -- Upstream's two usage errors, in this parser's words.
-    removeSelection selected = case selected of
-      [] -> Left "profile remove: no packages specified"
-      [SelectedAll] -> Right RemoveAll
+    packageSelection command selected = case selected of
+      [] -> Left (command ++ ": no packages specified")
+      [SelectedAll] -> Right AllPackages
       _ -> case traverse selectedMatcher selected of
-        Just (first : rest) -> Right (RemoveSome (first :| rest))
-        _ -> Left "profile remove: --all cannot be used with package names or regular expressions"
+        Just (first : rest) -> Right (SomePackages (first :| rest))
+        _ -> Left (command ++ ": --all cannot be used with package names or regular expressions")
     selectedMatcher entry = case entry of
       Selected matcher -> Just matcher
       SelectedAll -> Nothing

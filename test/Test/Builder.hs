@@ -9614,10 +9614,10 @@ testProfileManifest = do
         assertEqual "nothing" (Left "profile remove: no packages specified") (removal [])
           `andThen` assertEqual "--all and a name" (Left "profile remove: --all cannot be used with package names or regular expressions") (removal ["--all", "hello"])
           `andThen` assertEqual "--all twice" (Left "profile remove: --all cannot be used with package names or regular expressions") (removal ["--all", "--all"])
-          `andThen` assertEqual "--all" (Right (Cli.CmdProfileRemove Cli.DefaultProfile Cli.RemoveAll)) (removal ["--all"])
+          `andThen` assertEqual "--all" (Right (Cli.CmdProfileRemove Cli.DefaultProfile Cli.AllPackages)) (removal ["--all"])
           `andThen` assertEqual
             "flags' selectors first, each in order"
-            (Right (Cli.CmdProfileRemove Cli.DefaultProfile (Cli.RemoveSome (Cli.RemoveRegex "b" :| [Cli.RemoveRegex "c", Cli.RemoveNamed "a"]))))
+            (Right (Cli.CmdProfileRemove Cli.DefaultProfile (Cli.SomePackages (Cli.PackagesMatching "b" :| [Cli.PackagesMatching "c", Cli.PackageNamed "a"]))))
             (removal ["a", "--regex", "b", "--regex", "c"]),
       runTest "profile list --json is indented on a terminal unless --pretty or --no-pretty says otherwise, the later winning" $
         let listing args = fmap Cli.optCommand (Cli.parseArgs ("profile" : "list" : args))
