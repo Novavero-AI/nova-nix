@@ -613,12 +613,13 @@ realiseLaw checkCase =
 -- failure, reported beneath the root ('Realise.FailedBeneath') with the
 -- root's path and derivation, and a failure of the root itself is not.
 -- Cases that fail and cases that succeed are each held to a share well
--- under what 'genCheckCase' gives them.
+-- under what 'genCheckCase' gives them, and where a failure arose to about
+-- a third of it (2.7% in an input and 6.9% in the root).
 loneRequestLaw :: CheckCase -> QC.Property
 loneRequestLaw checkCase =
   QC.cover 10 (isLeft requested) "the request failed"
     . QC.cover 10 (isRight requested) "the request was realised"
-    . QC.cover 2 (isBeneath requested) "the failure arose in an input"
+    . QC.cover 1 (isBeneath requested) "the failure arose in an input"
     . QC.cover 2 (isOwn requested) "the failure arose in the root"
     $ QC.conjoin
       [ withoutBeneath alone QC.=== observed (either (Left . Realise.FailedWith) Right <$> Realise.realise settings Realise.BuildNormal effects graph rootDrv),
