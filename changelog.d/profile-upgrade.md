@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Profile.Upgrade` works out which packages of a profile can be upgraded, by the flakes they are from, and which of them may have changed, and gives the manifest and a JSON report that come of what the flakes have now. `Nix.Profile.Manifest` exports `drvNameVersion`.
