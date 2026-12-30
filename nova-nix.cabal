@@ -218,7 +218,9 @@ library
     Nix.Fetch.Zip
     Nix.FileRead
     Nix.Flake.Attribute
+    Nix.Flake.Check
     Nix.Flake.Directory
+    Nix.Flake.Output
     Nix.Flake.Ref
     Nix.Flake.Registry
     Nix.Host
@@ -774,6 +776,7 @@ test-suite nova-nix-test
     Test.FetchCache
     Test.Fetchzip
     Test.FileRead
+    Test.FlakeOutputs
     Test.FlakeTarget
     Test.GetDrvs
     Test.Harness

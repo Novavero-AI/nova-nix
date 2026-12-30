@@ -24,6 +24,8 @@ module Nix.Eval.GetDrvs
   ( PackageInfo,
     packageAttrs,
     getDerivations,
+    getDerivation,
+    isDerivation,
     queryDrvPath,
     requireDrvPath,
     queryOutputName,
@@ -95,6 +97,12 @@ descend args found input = withCallFrame $ do
       VList list -> clistThunks list >>= foldM (searchElement args) recorded . map Thunk
       _ -> throwEvalError "expression does not evaluate to a derivation (or a set or list of those)"
 
+-- | The derivation a value is, with its name read, or 'Nothing' for a value
+-- that is none.
+getDerivation :: (MonadEval m) => NixValue -> m (Maybe PackageInfo)
+getDerivation value =
+  derivationSet value >>= traverse (\attrs -> let package = PackageInfo attrs in package <$ queryName package)
+
 -- | A value that is a derivation is recorded, once, with its name read,
 -- and is not searched.
 record :: (MonadEval m) => Found -> NixValue -> m (Found, Search)
@@ -108,15 +116,19 @@ record found value =
           queryName package
           pure (Found (Set.insert (identityOf attrs) (foundSeen found)) (package : foundDerivations found), SearchedAlready)
 
--- | The set a value is when it is a derivation: a set whose @type@ is the
--- string @derivation@.
+-- | The set a value is when it is a derivation.
 derivationSet :: (MonadEval m) => NixValue -> m (Maybe AttrSet)
 derivationSet = \case
-  VAttrs attrs ->
-    attrSetLookup typeAttr attrs >>= traverse force >>= \case
-      Just (VStr kind _) | kind == derivationType -> pure (Just attrs)
-      _ -> pure Nothing
+  VAttrs attrs -> (\found -> if found then Just attrs else Nothing) <$> isDerivation attrs
   _ -> pure Nothing
+
+-- | Whether a set is a derivation: whether its @type@ is the string
+-- @derivation@.
+isDerivation :: (MonadEval m) => AttrSet -> m Bool
+isDerivation attrs =
+  attrSetLookup typeAttr attrs >>= traverse force >>= \case
+    Just (VStr kind _) -> pure (kind == derivationType)
+    _ -> pure False
 
 -- | The attributes of a set, in name order, each that is an identifier
 -- searched as a derivation or, when it is a set that asks for it, inside.
