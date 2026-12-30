@@ -10,6 +10,7 @@ import Command.FlakeClone (cloneFlake)
 import Command.FlakeMetadata (showFlakeMetadata)
 import Command.FlakePrefetch (prefetchFlake)
 import Command.FlakeShow (showFlakeOutputs)
+import Command.FlakeTemplate (TemplateTarget (..), makeFromTemplate)
 import Command.Locking (LockOptions, lockFlakeWith, readLockFlags, readWholeFlake, updating)
 import Command.NamedFlake (NamedFlake, openNamedFlake, settleFlake)
 import Command.Session (CommandStore, cliLogger, commandLineBytes, commandStoreDir, evalOrExit, failError, withFetchingSession, withReadOnlySession)
@@ -40,6 +41,9 @@ flakeCommand config opts assigned chosenStore openings dataDir command = do
     FlakePrefetch given flags -> reading given $ \named store -> prefetchFlake config opts store openings dataDir flags named
     FlakeArchive given flags -> reading given $ \named store -> archiveFlake config opts store openings dataDir options flags named
     FlakeClone given to -> reading given $ \named store -> cloneFlake config opts store openings dataDir to named
+    FlakeInit template -> makeFromTemplate config opts chosenStore openings dataDir WorkingDirectory template
+    FlakeNew Nothing _ -> failError "flake new takes the DIRECTORY to make"
+    FlakeNew (Just to) template -> makeFromTemplate config opts chosenStore openings dataDir (NewDirectory to) template
   where
     lockedAs options given = reading given (\named store -> lockGivenFlake config opts store openings dataDir options named)
     reading given action = do

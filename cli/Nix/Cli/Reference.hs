@@ -108,6 +108,8 @@ data CommandName
   | FlakePrefetchCommand
   | FlakeArchiveCommand
   | FlakeCloneCommand
+  | FlakeInitCommand
+  | FlakeNewCommand
   | PushCommand
   | StoreAddCommand
   | StoreAddFixedCommand
@@ -217,6 +219,8 @@ commandWords name = case name of
   FlakePrefetchCommand -> ["flake", "prefetch"]
   FlakeArchiveCommand -> ["flake", "archive"]
   FlakeCloneCommand -> ["flake", "clone"]
+  FlakeInitCommand -> ["flake", "init"]
+  FlakeNewCommand -> ["flake", "new"]
   PushCommand -> ["push"]
   StoreAddCommand -> ["store", "add"]
   StoreAddFixedCommand -> ["store", "add-fixed"]
@@ -724,6 +728,30 @@ command name = case name of
         commandExamples =
           Example "Clone a repository of GitHub's." ("flake" :| ["clone", "github:NixOS/patchelf", "--dest", "patchelf"]) [] :| []
       }
+  FlakeInitCommand ->
+    CommandEntry
+      { commandForms =
+          Form "" "Make the files of a flake template in the working directory" :| [],
+        commandDescription =
+          "Makes the files of a template in the working directory, as `nix flake init` does, and says on stderr what it wrote. "
+            <> flakeTemplates
+              :| [flakeTemplateSafety, flakesFeatureNeeded],
+        commandExamples =
+          Example "Start a flake from the default template." ("flake" :| ["init"]) []
+            :| [Example "Start one from the template `rust` of another flake." ("flake" :| ["init", "--template", "github:NixOS/templates#rust"]) []]
+      }
+  FlakeNewCommand ->
+    CommandEntry
+      { commandForms =
+          Form "DIRECTORY" "Make a directory with the files of a flake template" :| [],
+        commandDescription =
+          "Makes the files of a template in `DIRECTORY`, as `nix flake new` does, and the directory first if it is not there, and says on stderr what it wrote. "
+            <> flakeTemplates
+              :| [flakeTemplateSafety, flakesFeatureNeeded],
+        commandExamples =
+          Example "Start a flake in a new directory." ("flake" :| ["new", "project"]) []
+            :| [Example "Start one from the template `rust` of another flake." ("flake" :| ["new", "project", "-t", "github:NixOS/templates#rust"]) []]
+      }
   PushCommand ->
     CommandEntry
       { commandForms =
@@ -1187,6 +1215,14 @@ noNixConfig = "What the flake asks for in its `nixConfig` is not used. `--accept
 flakesFeatureNeeded :: Text
 flakesFeatureNeeded = "The experimental feature `flakes` has to be on."
 
+-- | Which template @flake init@ and @flake new@ use, and what they leave.
+flakeTemplates :: Text
+flakeTemplates = "The template is what `--template` refers to, a flake's reference, a `#` and the name of one of its `templates`, or the default of the flake that the registries know as `templates`. With no name it is `templates.default` of the flake, or else its `defaultTemplate`. The flake is evaluated purely unless `--impure` is given, and the settings it asks for in its `nixConfig` are used as for a target that is a flake's output. A file that is there already stays as it is: one with other contents is named, the rest is written, and the status is 1. No file is executable, whatever it is in the template. In the top directory of a Git repository the new files are made known to Git with `git add --intent-to-add`, and the template's `welcomeText` ends what is said."
+
+-- | What a template cannot do, being someone else's.
+flakeTemplateSafety :: Text
+flakeTemplateSafety = "Nothing is written outside the directory. A link that is there in the place of a directory of the template is not followed, a template with a name that this machine cannot give a file, or with two that would be one file, is refused before anything is written, and a `.git` in it is left out with a warning."
+
 -- | How a command reads a target that names an output of a flake, for one that
 -- wants a package.
 flakeTargets :: [Text]
@@ -1291,6 +1327,7 @@ data FlagName
   | CheckOutLinkFlag
   | TreeOutLinkFlag
   | DestinationFlag
+  | TemplateFlag
   | LegacyFlag
   | CommitLockFileFlag
   | AllowDirtyLocksFlag
@@ -1493,6 +1530,8 @@ flag name = case name of
     short 'o' "out-link" (Just "PATH") "Make `PATH` a link to the tree, which keeps it in the store" (CommandFlag (FlakePrefetchCommand :| []))
   DestinationFlag ->
     short 'f' "dest" (Just "PATH") "Clone into the directory `PATH`, which is made" (CommandFlag (FlakeCloneCommand :| []))
+  TemplateFlag ->
+    short 't' "template" (Just "FLAKE") "Use the template that `FLAKE` refers to (default `templates`)" (CommandFlag (FlakeInitCommand :| [FlakeNewCommand]))
   LegacyFlag ->
     long "legacy" Nothing "Show what `legacyPackages` holds" flakeShowOnly
   CommitLockFileFlag ->
@@ -1630,7 +1669,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakePrefetchCommand, FlakeArchiveCommand, FlakeCloneCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakePrefetchCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1656,19 +1695,19 @@ flag name = case name of
     -- The commands that evaluate a target, or an attribute of it.
     evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- Those that can be given a flake.
-    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakePrefetchCommand, FlakeArchiveCommand, FlakeCloneCommand, ProfileAddCommand])
+    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakePrefetchCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
     -- Those that lock a flake.
     locking = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeArchiveCommand, ProfileAddCommand])
     -- Those that lock a flake to use it.
     usingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeArchiveCommand, ProfileAddCommand])
     -- Those that evaluate a target or a flake's outputs.
-    evaluatingAny = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, ProfileAddCommand])
+    evaluatingAny = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
     flakeOutputs = CommandFlag (FlakeCheckCommand :| [FlakeShowCommand])
     flakeCheckOnly = CommandFlag (FlakeCheckCommand :| [])
     flakeShowOnly = CommandFlag (FlakeShowCommand :| [])
     -- The commands whose builds keep-failed can keep: trust builds only
     -- with builtins, which keep nothing.
-    building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, ProfileAddCommand])
+    building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
 
 -- ---------------------------------------------------------------------------
 -- Configuration

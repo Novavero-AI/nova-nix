@@ -425,12 +425,15 @@ testFlakeAttributes = do
   sequence
     [ runTest "no fragment is a command's defaults, in order" $
         assertEqual "package" ("packages.S.default" :| ["defaultPackage.S"]) (attributeCandidates WantedPackage "S" "")
-          `andThen` assertEqual "shell" ("devShells.S.default" :| ["devShell.S", "packages.S.default", "defaultPackage.S"]) (attributeCandidates WantedShell "S" ""),
+          `andThen` assertEqual "shell" ("devShells.S.default" :| ["devShell.S", "packages.S.default", "defaultPackage.S"]) (attributeCandidates WantedShell "S" "")
+          `andThen` assertEqual "template" ("templates.default" :| ["defaultTemplate"]) (attributeCandidates WantedTemplate "S" ""),
       runTest "a fragment is looked for in each set, then as it is" $
         assertEqual "package" ("packages.S.a.\"b.c\"" :| ["legacyPackages.S.a.\"b.c\"", "a.\"b.c\""]) (attributeCandidates WantedPackage "S" "a.\"b.c\"")
-          `andThen` assertEqual "shell" ("devShells.S.ci" :| ["packages.S.ci", "legacyPackages.S.ci", "ci"]) (attributeCandidates WantedShell "S" "ci"),
+          `andThen` assertEqual "shell" ("devShells.S.ci" :| ["packages.S.ci", "legacyPackages.S.ci", "ci"]) (attributeCandidates WantedShell "S" "ci")
+          `andThen` assertEqual "template" ("templates.rust" :| ["rust"]) (attributeCandidates WantedTemplate "S" "rust"),
       runTest "a fragment that starts with a dot is only what follows it" $
-        assertEqual "candidates" ["lib.x" :| [], "" :| [], ".x" :| []] (map (attributeCandidates WantedPackage "S") [".lib.x", ".", "..x"]),
+        assertEqual "candidates" ["lib.x" :| [], "" :| [], ".x" :| []] (map (attributeCandidates WantedPackage "S") [".lib.x", ".", "..x"])
+          `andThen` assertEqual "template" ("rust" :| []) (attributeCandidates WantedTemplate "S" ".rust"),
       runTest "the first candidate that is there is taken, and every one is looked up" $
         assertEqual
           "found"

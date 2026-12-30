@@ -246,6 +246,7 @@ library
     Nix.Flake.Registry
     Nix.Flake.Settings
     Nix.Flake.Template
+    Nix.Flake.Template.Host
     Nix.Flake.Show
     Nix.Flake.WorkTree
     Nix.Host
@@ -690,6 +691,7 @@ executable nova-nix
     Command.FlakeMetadata
     Command.FlakePrefetch
     Command.FlakeShow
+    Command.FlakeTemplate
     Command.Locking
     Command.NamedFlake
     Command.Registries

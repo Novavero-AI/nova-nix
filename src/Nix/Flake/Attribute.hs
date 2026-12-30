@@ -58,6 +58,8 @@ data Wanted
   | -- | A development shell, or else the package whose build environment
     -- makes one: what @develop@ and @print-dev-env@ take.
     WantedShell
+  | -- | A template, which is for every system: what a new flake is made from.
+    WantedTemplate
   deriving (Eq, Show)
 
 -- | The attribute paths a reference's fragment may mean on a system, as
@@ -74,6 +76,7 @@ attributeCandidates wanted system fragment
     (defaults, sets) = case wanted of
       WantedPackage -> package
       WantedShell -> kept (onSystem "devShells") (onSystem "devShell") <> package
+      WantedTemplate -> kept "templates" "defaultTemplate"
     package = (<> NE.singleton (onSystem "legacyPackages")) <$> kept (onSystem "packages") (onSystem "defaultPackage")
     -- The default of a set is an attribute of it, and was one beside it.
     kept set besideIt = (set <> ".default" :| [besideIt], NE.singleton set)

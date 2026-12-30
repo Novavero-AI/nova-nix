@@ -15,12 +15,13 @@ module Test.FlakeCli
     testFlakeMetadataCLI,
     testFlakeFetchedCLI,
     testFlakeTreesCLI,
+    testFlakeTemplateCLI,
   )
 where
 
 import qualified Codec.Archive.Tar as Tar
-import Control.Exception (bracket, finally)
-import Control.Monad (filterM)
+import Control.Exception (IOException, bracket, finally, try)
+import Control.Monad (filterM, when)
 import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -52,6 +53,7 @@ import Nix.Flake.Output (Coverage (..))
 import Nix.Flake.Ref (flakeRefToString)
 import Nix.Flake.Show (LegacyPackages (..))
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
+import Nix.HostPath (hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Store (Store (..), closeStore, isValid, openStore)
@@ -64,6 +66,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (searchPathSeparator, takeFileName, (</>))
 import System.IO (hSetBinaryMode)
 import qualified System.Info as SI
+import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import Test.BuildUser (runsAsRoot)
 import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedReason, fileUrlOf, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, tarDir, tarFile, testLogger, urlPathOf, withTestShell)
@@ -174,7 +177,18 @@ testFlakeArguments = do
           ]
           (map parsed [["flake", "prefetch", "-o", "r"], ["flake", "archive", "--dry-run", "./x", "--json"], ["flake", "clone", "./x", "--dest", "d"], ["flake", "prefetch", "--dry-run"], ["flake", "clone", "-f"]])
           `andThen` assertEqual "pure" (Right False) (purely ["flake", "prefetch"])
-          `andThen` assertEqual "locking" [False, True, True] (map refusesLocking [["archive"], ["prefetch"], ["clone"]])
+          `andThen` assertEqual "locking" [False, True, True] (map refusesLocking [["archive"], ["prefetch"], ["clone"]]),
+      runTest "flake init and flake new take a template, which is evaluated purely, and lock no flake" $
+        assertEqual
+          "read"
+          [ Right (Cli.CmdFlake (FlakeInit (Just "./x#t"))),
+            Right (Cli.CmdFlake (FlakeNew (Just "d") Nothing)),
+            Left "flake new takes one DIRECTORY, not two",
+            Left "flake init writes to the working directory and takes no other; use flake new for one"
+          ]
+          (map parsed [["flake", "init", "-t", "./x#t"], ["flake", "new", "d"], ["flake", "new", "a", "b"], ["flake", "init", "a"]])
+          `andThen` assertEqual "pure" [Right True, Right True] (map purely [["flake", "init"], ["flake", "new", "d"]])
+          `andThen` assertEqual "locking" [True, True] (map refusesLocking [["init"], ["new"]])
     ]
   where
     -- Whether a command is refused a flag that says how a flake is locked.
@@ -1340,7 +1354,9 @@ testFlakeFetchedCLI =
       [ ("metadata", [1, 1], \_ flake -> ["metadata", "--no-write-lock-file", flake]),
         ("prefetch", [1, 0], \_ flake -> ["prefetch", flake]),
         ("archive", [1, 1], \_ flake -> ["archive", "--no-write-lock-file", flake]),
-        ("clone", [1, 0], \time flake -> ["clone", flake, "--dest", "clone" <> show time])
+        ("clone", [1, 0], \time flake -> ["clone", flake, "--dest", "clone" <> show time]),
+        ("init", [1, 1], \_ flake -> ["init", "--template", flake]),
+        ("new", [1, 1], \_ flake -> ["new", "new", "--template", flake])
       ]
     -- A tarball of a tree with these files.
     served files =
@@ -1424,3 +1440,158 @@ testFlakeTreesCLI =
                pure (assertEqual "linked" (ExitSuccess, "source") (code, drop 33 (takeFileName target)))
            | links
            ]
+
+-- ---------------------------------------------------------------------------
+-- Templates
+-- ---------------------------------------------------------------------------
+
+-- | @flake init@ and @flake new@.
+testFlakeTemplateCLI :: IO [Bool]
+testFlakeTemplateCLI =
+  withFlakes
+    "flake-template"
+    [ ("templates", [("flake.nix", "{ outputs = { self }: { templates = { default = { path = ./start; }; welcoming = { path = ./start/src; welcomeText = \"# Hello\\n\\tthere\"; }; git = { path = ./git; }; stored = { path = \"${./start}/src\"; }; none = { }; found.path = <there>; telling = { path = ./start/src; welcomeText = \"made from ${./start}\"; }; numbered = { path = ./start; welcomeText = 1; }; plain = 1; linking.path = ./linking; accented.path = ./accented; }; }; }")]),
+      ("templates" </> "start", [("flake.nix", "{ }\n")]),
+      ("templates" </> "start" </> "src", [("run.sh", "#!/bin/sh\n")]),
+      ("templates" </> "linking" </> "src", [("run.sh", "#!/bin/sh\n")]),
+      ("templates" </> "git", [("kept", "")]),
+      ("templates" </> "git" </> ".git", [("config", "[core]\n\tfsmonitor = false\n")]),
+      ("outside", [("nothing", "")])
+    ]
+    $ \root run -> do
+      links <- symlinksAvailable
+      when links $ do
+        Dir.createDirectoryLink "src" (root </> "templates" </> "linking" </> "to-directory")
+        Dir.createFileLink ("src" </> "run.sh") (root </> "templates" </> "linking" </> "to-file")
+      -- A name whose accent is a character of its own.
+      createDirectoryIfMissing True (root </> "templates" </> "accented")
+      for_ (hostPathFromBytes "cafe\204\129") $ \name -> do
+        file <- OP.decodeFS name
+        BS.writeFile (root </> "templates" </> "accented" </> file) ""
+      closes <- closesDirectories (root </> "outside")
+      let place name = createDirectoryIfMissing True (root </> name)
+          from template = ["-t", "path:../templates" <> template]
+          initIn name template = place name *> run name "" (["flake", "init"] ++ from template)
+          same (code, out, err) = (code, out, map (T.replace "\\" "/" . T.replace (T.pack root) "ROOT") err)
+          source = T.replace "/nix/store/" "STORE/"
+          withoutHash line = case T.breakOn "STORE/" (source line) of
+            (start, path) | not (T.null path) -> start <> "STORE/" <> T.drop 39 path
+            _ -> line
+          said (code, out, err) = (code, out, map withoutHash err)
+          wrote name = "wrote: \"ROOT/" <> name <> "\""
+          contents name = BS.readFile (root </> name)
+      sequence $
+        [ runTestM "flake init makes the default template's files, and leaves them the next time" $ do
+            first <- same <$> initIn "empty" ""
+            again <- said . same <$> initIn "empty" ""
+            made <- traverse (contents . ("empty" </>)) ["flake.nix", "src" </> "run.sh"]
+            pure $
+              assertEqual "first" (ExitSuccess, [], [wrote "empty/flake.nix", wrote "empty/src/run.sh", wrote "empty/src"]) first
+                `andThen` assertEqual "again" (ExitSuccess, [], ["skipping identical file: STORE/source/start/flake.nix", "skipping identical file: STORE/source/start/src/run.sh", wrote "empty/src"]) again
+                `andThen` assertEqual "made" ["{ }\n", "#!/bin/sh\n"] made,
+          runTestM "what is there with other contents stays, the rest is written, and the status is 1" $ do
+            place "begun"
+            BS.writeFile (root </> "begun" </> "flake.nix") "mine"
+            ran <- said . same <$> initIn "begun" ""
+            mine <- contents ("begun" </> "flake.nix")
+            pure $
+              assertEqual "ran" (ExitFailure 1, [], ["refusing to overwrite existing file \"ROOT/begun/flake.nix\"", " please merge it manually with 'STORE/source/start/flake.nix'", wrote "begun/src/run.sh", wrote "begun/src", "error: encountered 1 conflicts - see above"]) ran
+                `andThen` assertEqual "mine" "mine" mine,
+          runTestM "flake new makes the directory, and a welcome ends what is said" $ do
+            ran <- same <$> run "outside" "" (["flake", "new", "made" </> "deep"] ++ from "#welcoming")
+            pure (assertEqual "ran" (ExitSuccess, [], [wrote "outside/made/deep/run.sh", "", "", "# Hello", "        there", ""]) ran),
+          runTestM "a welcome may name a path of the store" $ do
+            (code, _, err) <- run "outside" "" (["flake", "new", "told"] ++ from "#telling")
+            pure (assertEqual "told" (ExitSuccess, [True]) (code, [("made from /nix/store/" `T.isPrefixOf` line) && ("-start" `T.isSuffixOf` line) | line <- err, "made from" `T.isPrefixOf` line])),
+          runTestM "a template may be in what the store holds of a string" $ do
+            (code, _, _) <- initIn "stored" "#stored"
+            made <- contents ("stored" </> "run.sh")
+            pure (assertEqual "made" (ExitSuccess, "#!/bin/sh\n") (code, made)),
+          runTestM "under --impure a template may be in the search path, which is empty without it" $ do
+            place "searched"
+            let search purity = run "searched" ("nix-path = there=" <> (root </> "templates" </> "start") <> "\n") (["flake", "init"] ++ purity ++ from "#found")
+            (purely, _, _) <- search []
+            (impure, _, _) <- search ["--impure"]
+            made <- contents ("searched" </> "flake.nix")
+            pure (assertEqual "endings" (ExitFailure 1, ExitSuccess, "{ }\n") (purely, impure, made)),
+          runTestM "in a repository Git is told of what was written, and of nothing else that is there" $ do
+            _ <- makeGitFixture (root </> "tracked") [(".gitignore", ".env\n")]
+            place ("tracked" </> "src")
+            for_ [".env", "loose"] $ \name -> BS.writeFile (root </> "tracked" </> "src" </> name) "secret"
+            (code, _, _) <- initIn "tracked" ""
+            known <- fixtureGit (root </> "tracked") ["ls-files"]
+            pure (assertEqual "known" (ExitSuccess, [".gitignore", "flake.nix", "src/run.sh"]) (code, T.lines known)),
+          runTestM "Git is told of a file whatever characters its name is spelled in" $ do
+            _ <- makeGitFixture (root </> "spelled") [("README", "")]
+            (code, _, _) <- initIn "spelled" "#accented"
+            known <- fixtureGit (root </> "spelled") ["ls-files"]
+            pure (assertEqual "known" (ExitSuccess, 2) (code, length (T.lines known))),
+          runTestM "a file in conflict that is written again stays in conflict" $ do
+            let repository = root </> "conflicting"
+                commit text = BS.writeFile (repository </> "flake.nix") text *> fixtureGit repository ["commit", "--quiet", "--all", "-m", "change"]
+            _ <- makeGitFixture repository [("flake.nix", "base")]
+            _ <- fixtureGit repository ["checkout", "--quiet", "-b", "side"]
+            _ <- commit "side"
+            _ <- fixtureGit repository ["checkout", "--quiet", "-"]
+            _ <- commit "here"
+            merged <- try (fixtureGit repository ["merge", "side"])
+            Dir.removeFile (repository </> "flake.nix")
+            (code, _, _) <- initIn "conflicting" ""
+            unmerged <- fixtureGit repository ["ls-files", "--unmerged"]
+            pure (assertEqual "conflict" (True, ExitSuccess, 3) (isLeft (merged :: Either IOException Text), code, length (T.lines unmerged))),
+          runTestM "where Git would not take a file, nothing is written" $ do
+            let repository = root </> "divided"
+            commits <- makeGitFixture repository [("README", "")]
+            _ <- fixtureGit repository ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack (T.concat commits) <> ",src"]
+            place ("divided" </> "src")
+            (code, _, err) <- initIn "divided" ""
+            left <- (,) <$> doesFileExist (repository </> "flake.nix") <*> Dir.listDirectory (repository </> "src")
+            pure (assertEqual "refused" (ExitFailure 1, ["error: program \"git\" failed with exit code 128"], (False, [])) (code, take 1 (reverse err), left)),
+          runTestM "a repository's own directory in a template is left out, with a warning" $ do
+            (code, _, err) <- said . same <$> initIn "guarded" "#git"
+            copied <- Dir.doesPathExist (root </> "guarded" </> ".git")
+            pure (assertEqual "left out" (ExitSuccess, ["warning: leaving out 'STORE/source/git/.git' and all that is below it, which would be a Git repository's own", wrote "guarded/kept"], False) (code, err, copied)),
+          runTestM "a template the flake has not, and one with no path, are refused before anything is written" $ do
+            absent <- initIn "nothing" "#absent"
+            none <- initIn "nothing" "#none"
+            plain <- initIn "nothing" "#plain"
+            numbered <- initIn "nothing" "#numbered"
+            left <- Dir.listDirectory (root </> "nothing")
+            pure $
+              assertEqual "refused" [(ExitFailure 1, [], ["error: flake 'path:" <> urlPathOf (root </> "templates") <> "' does not provide attribute 'templates.absent' or 'absent'"]), (ExitFailure 1, [], ["error: attribute 'templates.none.path' does not exist"]), (ExitFailure 1, [], ["error: attribute 'templates.plain.path' does not exist"]), (ExitFailure 1, [], ["error: 'templates.numbered.welcomeText' is not a string but an integer"])] [absent, none, plain, numbered]
+                `andThen` assertEqual "left" [] left,
+          fails "flake new has to be told where to" (run "outside" "" ["flake", "new"]) ["error: flake new takes the DIRECTORY to make"]
+        ]
+          ++ [ runTestM "a link in the place of a directory is not followed" $ do
+                 place "linked"
+                 Dir.createDirectoryLink (root </> "outside") (root </> "linked" </> "src")
+                 (code, _, err) <- said . same <$> initIn "linked" ""
+                 through <- doesFileExist (root </> "outside" </> "run.sh")
+                 pure (assertEqual "kept" (ExitFailure 1, [wrote "linked/flake.nix", "refusing to overwrite existing file \"ROOT/linked/src\"", " please merge it manually with 'STORE/source/start/src'", "error: encountered 1 conflicts - see above"], False) (code, err, through))
+             | links
+             ]
+          ++ [ runTestM "the links of a template lead to what they led to, one to a directory and one to a file" $ do
+                 (code, _, _) <- initIn "leading" "#linking"
+                 targets <- traverse (fmap (T.replace "\\" "/" . T.pack) . Dir.getSymbolicLinkTarget . ((root </> "leading") </>)) ["to-directory", "to-file"]
+                 through <- traverse (contents . ("leading" </>)) ["to-directory" </> "run.sh", "to-file"]
+                 pure (assertEqual "led" (ExitSuccess, ["src", "src/run.sh"], ["#!/bin/sh\n", "#!/bin/sh\n"]) (code, targets, through))
+             | links
+             ]
+          ++ [ runTestM "Git is told of what was written before a failure" $ do
+                 let closed = root </> "partly" </> "src"
+                 _ <- makeGitFixture (root </> "partly") [("README", "")]
+                 createDirectoryIfMissing True closed
+                 (code, _, _) <- closing closed (initIn "partly" "")
+                 known <- fixtureGit (root </> "partly") ["ls-files"]
+                 left <- Dir.listDirectory closed
+                 pure (assertEqual "known" (ExitFailure 1, ["README", "flake.nix"], []) (code, T.lines known, left))
+             | closes
+             ]
+  where
+    -- An action while no file can be made in a directory, and whether this
+    -- account is one that can be kept from making one.
+    closing directory action = do
+      open <- Dir.getPermissions directory
+      Dir.setPermissions directory (Dir.setOwnerWritable False open)
+      action `finally` Dir.setPermissions directory open
+    closesDirectories directory = isLeft <$> closing directory (try (BS.writeFile (directory </> "new") "") :: IO (Either IOException ()))
