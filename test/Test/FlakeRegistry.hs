@@ -11,30 +11,40 @@ module Test.FlakeRegistry
   )
 where
 
-import Control.Exception (IOException, bracket_, try)
+import qualified Codec.Archive.Tar as Tar
+import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, bracket_, finally, try)
+import Control.Monad (void)
 import Control.Monad.Except (runExceptT)
 import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Lazy as BL
 import Data.Either (fromRight, isLeft)
+import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, isSuffixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import qualified Nix.Cli.Args as Cli
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.HostLink (ParentSteps (..), resolveHostPath)
 import Nix.Eval.Policy (ForgeArchives (..), PathRules (..))
 import Nix.ExperimentalFeature (parseFeatures)
-import Nix.Fetch.Input (InputContext (..), TreeRequirement (..))
+import Nix.Fetch.Input (InputContext (..), TreeRequirement (..), finalInput, narHashText)
 import Nix.Fetch.Url (runChecked)
 import Nix.Flake.Ref (FlakeRef, parseFlakeRef)
 import Nix.Flake.Registry (RegistryEntry (..), readRegistry, registryEntry)
 import Nix.Flake.Registry.Edit (addEntry, removeEntry, renderRegistry)
 import Nix.Flake.Registry.File (editRegistryFile)
+import Nix.Hash (sha256Digest)
 import Nix.HostPath (hostPathText)
+import Nix.Store.Tree (removeTree)
+import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
@@ -42,7 +52,7 @@ import System.IO (IOMode (AppendMode), withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), andThen, assertEqual, fileUrlOf, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable, urlPathOf)
+import Test.Harness (TestResult (..), andThen, assertEqual, fileUrlOf, forceRemoveIfExists, makeGitFixture, quickCheckPasses, runTest, runTestM, symlinksAvailable, tarDir, tarFile, urlPathOf)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -267,6 +277,8 @@ testRegistryArguments = do
             Right (Cli.CmdRegistry (Cli.RegistryAdd (Just "r.json") "a" "b")),
             Right (Cli.CmdRegistry (Cli.RegistryRemove (Just "r.json") "a")),
             Right (Cli.CmdRegistry (Cli.RegistryRemove Nothing "a")),
+            Right (Cli.CmdRegistry (Cli.RegistryPin Nothing "a" Nothing)),
+            Right (Cli.CmdRegistry (Cli.RegistryPin (Just "r.json") "a" (Just "b"))),
             Right (Cli.CmdRegistry (Cli.RegistryResolve ["a", "b", "c"])),
             Right (Cli.CmdRegistry (Cli.RegistryResolve []))
           ]
@@ -277,6 +289,8 @@ testRegistryArguments = do
                 ["add", "a", "--registry", "r.json", "b"],
                 ["remove", "--registry", "other.json", "a", "--registry", "r.json"],
                 ["remove", "--registry", "r.json", "--registry", "", "a"],
+                ["pin", "a"],
+                ["pin", "a", "b", "--registry", "r.json"],
                 ["resolve", "a", "b", "c"],
                 ["resolve"]
               ]
@@ -284,16 +298,20 @@ testRegistryArguments = do
       runTest "too few references, too many and an unknown word or flag are refused" $
         assertEqual
           "refusals"
-          [ Left "registry: expected a subcommand (list, add, remove, resolve)",
-            Left "unknown registry subcommand: pull (expected: list, add, remove, resolve)",
+          [ Left "registry: expected a subcommand (list, add, remove, pin, resolve)",
+            Left "unknown registry subcommand: pull (expected: list, add, remove, pin, resolve)",
             Left "registry list: unexpected argument 'a'",
             Left "registry add: name the flake reference to map and the one to map it to",
             Left "registry add: name the flake reference to map and the one to map it to",
             Left "registry remove: name one flake reference",
+            Left "registry pin: name the flake reference to pin, and then the one to pin it to where that is another",
+            Left "registry pin: name the flake reference to pin, and then the one to pin it to where that is another",
             Left "unknown registry resolve flag: --registry",
+            Left "unknown registry add flag: --override-flake",
+            Left "--override-flake requires two flake references",
             Left "--registry requires a value"
           ]
-          (map asked [[], ["pull"], ["list", "a"], ["add", "a"], ["add", "a", "b", "c"], ["remove"], ["resolve", "--registry", "r.json"], ["add", "a", "b", "--registry"]])
+          (map asked [[], ["pull"], ["list", "a"], ["add", "a"], ["add", "a", "b", "c"], ["remove"], ["pin"], ["pin", "a", "b", "c"], ["resolve", "--registry", "r.json"], ["add", "a", "b", "--override-flake", "a", "b"], ["pin", "a", "--override-flake", "a"], ["add", "a", "b", "--registry"]])
     ]
   where
     asked = fmap Cli.optCommand . Cli.parseArgs . ("registry" :)
@@ -324,12 +342,30 @@ testRegistryCLI = do
         (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe ("registry" : args)) {Proc.env = Just (environment config), Proc.cwd = Just work}) ""
         pure (code, lines (filter (/= '\r') out), lines (filter (/= '\r') err))
       run = runUnder (flakes <> globalFile)
+      -- What an evaluation reads of the file "here" of the flake an ID names.
+      reading config name = do
+        let asked = ["eval", "--store", root </> "store", "-I", "it=flake:" <> name, "--expr", "builtins.readFile <it/here>"]
+        (code, out, _) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe asked) {Proc.env = Just (environment config), Proc.cwd = Just work}) ""
+        pure (code, filter (`notElem` ("\r\n" :: String)) out)
       quiet = (ExitSuccess, [], [])
+      -- A flake at a path, last modified at a time of its own.
+      leafTree = root </> "pinned"
+      leafUrl = "path:" <> T.unpack (urlPathOf leafTree)
+      leaf = TE.encodeUtf8 (T.pack (shown leafTree))
+      pin arguments = run (["pin", "--store", root </> "store"] ++ arguments)
+      notLocked = "warning: flake '" <> leafUrl <> "?lastModified=1700000000' is not locked"
+      servedTree = BL.toStrict (Tar.write [tarDir "leaf", tarFile "leaf/here" "served"])
+      -- A Git repository for one test: its URL, and a commit of a file.
+      repository = root </> "repository"
+      withRepository test = test ("git+" <> T.unpack (fileUrlOf repository)) (\content -> void (makeGitFixture repository [("here", content)])) `finally` removeTree repository
+      pinned from to = (\entry -> entry {reTo = finalInput (reTo entry)}) <$> mapping from to
       -- Each test starts from the same three registries.
       expecting label steps = runTestM ("CLI " <> label) $ do
         place user (written userEntries)
         place system (written [mapping "mine" "path:/hidden", mapping "machine" "git+https://example.org/r?ref=main"])
         place global (written [mapping "global" "github:o/r", mapping "alias" "global/v1"])
+        place (leafTree </> "here") "here"
+        traverse_ (`Dir.setModificationTime` posixSecondsToUTCTime 1700000000) [leafTree </> "here", leafTree]
         steps
       prints label args expected = expecting label (assertEqual label (ExitSuccess, expected, []) <$> run args)
       refuses label args message = expecting label (assertEqual label (ExitFailure 1, [], ["error: " <> message]) <$> run args)
@@ -422,10 +458,7 @@ testRegistryCLI = do
               url = T.unpack (fileUrlOf served)
               configured ttl = flakes <> "flake-registry = " <> url <> "\ntarball-ttl = " <> ttl <> "\n"
               entries = ["global flake:leaf path:" <> T.unpack (urlPathOf tree)]
-              looksUp ttl = do
-                let asked = ["eval", "--store", root </> "store", "-I", "leaf=flake:leaf", "--expr", "builtins.readFile <leaf/here>"]
-                (code, out, _) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe asked) {Proc.env = Just (environment (configured ttl)), Proc.cwd = Just work}) ""
-                pure (code, filter (`notElem` ("\r\n" :: String)) out)
+              looksUp ttl = reading (configured ttl) "leaf"
           place (tree </> "here") "found"
           place served (written [mapping "leaf" ("path:" <> TE.encodeUtf8 (T.pack (shown tree)))])
           -- The entry's download is what the command after it goes by.
@@ -439,6 +472,118 @@ testRegistryCLI = do
               `andThen` assertEqual "kept" (ExitSuccess, entries, []) kept
               `andThen` assertEqual "past its time" (ExitSuccess, entries, [(True, True)]) (code, out, [(("warning: unable to download '" <> url <> "': ") `isPrefixOf` line, "; using cached version" `isSuffixOf` line) | line <- said])
               `andThen` assertEqual "looked up again" (ExitSuccess, "\"found\"") again,
+        expecting "registry pin maps a reference to what it names now, and says of a path that it is not locked" $ do
+          place user (written [mapping "nixpkgs" "path:/other", mapping "leaf" ("path:" <> leaf)])
+          outcome <- pin ["leaf"]
+          bytes <- BS.readFile user
+          resolved <- run ["resolve", "leaf"]
+          pure $
+            assertEqual "outcome" (ExitSuccess, [], [notLocked]) outcome
+              `andThen` assertEqual "bytes" (written [mapping "nixpkgs" "path:/other", pinned "leaf" ("path:" <> leaf <> "?lastModified=1700000000")]) bytes
+              `andThen` assertEqual "resolved" (ExitSuccess, [leafUrl <> "?lastModified=1700000000"], []) resolved,
+        expecting "registry pin takes another reference to pin to, and a registry file, whose other entries stay" $ do
+          place (work </> "pins.json") (written [exactly <$> mapping "mine" "path:/mine", mapping "to" "path:/old"])
+          outcome <- pin ["--registry", "pins.json", "to", leafUrl]
+          bytes <- BS.readFile (work </> "pins.json")
+          kept <- BS.readFile user
+          pure $
+            assertEqual "outcome" (ExitSuccess, [], [notLocked]) outcome
+              `andThen` assertEqual "bytes" (written [exactly <$> mapping "mine" "path:/mine", pinned "to" ("path:" <> leaf <> "?lastModified=1700000000")]) bytes
+              `andThen` assertEqual "the user's" (written userEntries) kept,
+        expecting "registry pin keeps the directory of the flake it finds, wherever that is named" $ do
+          place user (written [mapping "held" ("path:" <> leaf <> "?dir=sub")])
+          let into = "path:" <> leaf <> "?dir=sub&lastModified=1700000000"
+          outcomes <- traverse pin [["held"], ["given", leafUrl <> "?dir=sub"], ["flake:own?dir=sub", leafUrl]]
+          bytes <- BS.readFile user
+          pure $
+            assertEqual "outcomes" (replicate 3 (ExitSuccess, [], [notLocked])) outcomes
+              `andThen` assertEqual "bytes" (written [pinned "held" into, pinned "given" into, pinned "own" into]) bytes,
+        expecting "registry pin with one reference and a file writes there what the registries map it to" $ do
+          place user (written [mapping "leaf" ("path:" <> leaf)])
+          place (work </> "pins.json") (written [mapping "leaf" "path:/old", mapping "only" ("path:" <> leaf)])
+          outcomes <- traverse (pin . (["--registry", "pins.json"] ++)) [["leaf"], ["only"]]
+          bytes <- BS.readFile (work </> "pins.json")
+          kept <- BS.readFile user
+          pure $
+            assertEqual "outcomes" [(ExitSuccess, [], [notLocked]), (ExitFailure 1, [], ["error: cannot find flake 'flake:only' in the flake registries"])] outcomes
+              `andThen` assertEqual "bytes" (written [mapping "only" ("path:" <> leaf), pinned "leaf" ("path:" <> leaf <> "?lastModified=1700000000")]) bytes
+              `andThen` assertEqual "the user's" (written [mapping "leaf" ("path:" <> leaf)]) kept,
+        expecting "a pinned Git repository is read at its commit after a later one, and pinning it again does not move it" . withRepository $ \url commit -> do
+          commit "one"
+          outcome <- pin ["repo", url]
+          entry <- BS.readFile user
+          commit "two"
+          found <- reading (flakes <> globalFile) "repo"
+          again <- pin ["repo"]
+          entryAgain <- BS.readFile user
+          moved <- pin ["repo", url]
+          foundMoved <- reading (flakes <> globalFile) "repo"
+          pure $
+            assertEqual "outcomes" [quiet, quiet, quiet] [outcome, again, moved]
+              `andThen` assertEqual "read" (ExitSuccess, "\"one\"") found
+              `andThen` assertEqual "bytes" entry entryAgain
+              `andThen` assertEqual "read once it is moved" (ExitSuccess, "\"two\"") foundMoved,
+        expecting "a Git work tree with changes is not locked, goes on naming what is there, and is refused after a commit" . withRepository $ \url commit -> do
+          commit "one"
+          BS.writeFile (repository </> "here") "changed"
+          (code, _, said) <- pin ["repo", url]
+          found <- reading (flakes <> globalFile) "repo"
+          -- What tells the trees apart is the second they were committed in.
+          threadDelay 1100000
+          commit "two"
+          refused <- reading (flakes <> globalFile) "repo"
+          pure $
+            assertEqual "code" ExitSuccess code
+              `andThen` assertEqual "said" [True, True] (zipWith isSuffixOf ["' is dirty", "' is not locked"] said)
+              `andThen` assertEqual "lines" 2 (length said)
+              `andThen` assertEqual "read" (ExitSuccess, "\"changed\"") found
+              `andThen` assertEqual "read after a commit" (ExitFailure 1, "") refused,
+        expecting "registry pin takes what --override-flake says a reference is, and writes nothing else of it" $ do
+          outcome <- pin ["leaf", "--override-flake", "leaf", leafUrl]
+          bytes <- BS.readFile user
+          pure $
+            assertEqual "outcome" (ExitSuccess, [], [notLocked]) outcome
+              `andThen` assertEqual "bytes" (written (userEntries ++ [pinned "leaf" ("path:" <> leaf <> "?lastModified=1700000000")])) bytes,
+        expecting "a flake that is pinned is not asked for again" $
+          withHttpServer (\_ _ -> Send (httpResponse "200 OK" servedTree)) $ \server requests _ -> do
+            let config = flakes <> globalFile <> "tarball-ttl = 0\n"
+                again arguments = runUnder config (["pin", "--store", root </> "store"] ++ arguments)
+            once <- again ["served", T.unpack server <> "/leaf.tar"]
+            entry <- BS.readFile user
+            asked <- length <$> requests
+            second <- again ["served"]
+            entryAgain <- BS.readFile user
+            askedThen <- length <$> requests
+            found <- reading config "served"
+            pure $
+              assertEqual "outcomes" [quiet, quiet] [once, second]
+                `andThen` assertEqual "requests" (1, 1) (asked, askedThen)
+                `andThen` assertEqual "bytes" entry entryAgain
+                `andThen` assertEqual "read" (ExitSuccess, "\"served\"") found,
+        expecting "registry pin gives a file the hash that locks it" $ do
+          place (root </> "served.txt") "served"
+          let url = "file+" <> fileUrlOf (root </> "served.txt")
+              hash = narHashText (sha256Digest (NAR.serialise (NAR.NarRegular False "served")))
+          outcome <- pin ["file", T.unpack url]
+          bytes <- BS.readFile user
+          pure $
+            assertEqual "outcome" quiet outcome
+              `andThen` assertEqual "its hash" True (("\"narHash\": \"" <> hash <> "\"") `BS.isInfixOf` bytes),
+        expecting "a pinned path goes on naming what is there" $ do
+          _ <- pin ["leaf", leafUrl]
+          BS.writeFile (leafTree </> "here") "changed"
+          found <- reading (flakes <> globalFile) "leaf"
+          pure (assertEqual "read" (ExitSuccess, "\"changed\"") found),
+        expecting "a flake that is not found or cannot be fetched is not pinned, and the file stays" $ do
+          absent <- pin ["absent"]
+          (code, out, said) <- pin ["mine", "path:" <> T.unpack (urlPathOf (root </> "none"))]
+          (wrong, _, _) <- pin ["mine", leafUrl <> "?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+          kept <- BS.readFile user
+          pure $
+            assertEqual "absent" (ExitFailure 1, [], ["error: cannot find flake 'flake:absent' in the flake registries"]) absent
+              `andThen` assertEqual "none there" (ExitFailure 1, [], True) (code, out, any ("error:" `isPrefixOf`) said)
+              `andThen` assertEqual "of another hash" (ExitFailure 102) wrong
+              `andThen` assertEqual "bytes" (written userEntries) kept,
         expecting "a global registry that cannot be downloaded fails a list before it prints, and no command that does not read it" $ do
           let absent = runUnder (flakes <> "flake-registry = " <> T.unpack (fileUrlOf (root </> "absent.json")) <> "\n")
           (listCode, listed, listSaid) <- absent ["list"]

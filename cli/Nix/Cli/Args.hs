@@ -371,6 +371,9 @@ data RegistryCommand
     RegistryAdd !(Maybe FilePath) !String !String
   | -- | @registry remove@: take what maps the reference out of that file.
     RegistryRemove !(Maybe FilePath) !String
+  | -- | @registry pin@: map the first reference to what the second names now,
+    -- or the first itself where there is no second, in that file.
+    RegistryPin !(Maybe FilePath) !String !(Maybe String)
   | -- | @registry resolve@: print what each reference names once every
     -- registry has been consulted.
     RegistryResolve ![String]
@@ -735,7 +738,7 @@ generationValueFlag kind = case kind of
   WipesHistory -> "--older-than"
 
 -- | A command on the flake registries while its line is parsed.
-data RegistryVerb = ListsRegistries | AddsEntry | RemovesEntry | ResolvesReferences
+data RegistryVerb = ListsRegistries | AddsEntry | RemovesEntry | PinsReference | ResolvesReferences
   deriving (Eq, Enum, Bounded)
 
 -- | The word after @registry@ that selects a command on the flake
@@ -745,11 +748,12 @@ registryWord verb = case verb of
   ListsRegistries -> "list"
   AddsEntry -> "add"
   RemovesEntry -> "remove"
+  PinsReference -> "pin"
   ResolvesReferences -> "resolve"
 
 -- | Whether a command changes a registry file, which @--registry@ names.
 changesRegistry :: RegistryVerb -> Bool
-changesRegistry verb = verb `elem` [AddsEntry, RemovesEntry]
+changesRegistry verb = verb `elem` [AddsEntry, RemovesEntry, PinsReference]
 
 -- | What @develop@ runs in place of an interactive shell, and how it
 -- changes the shell's environment, as the command line gives them, each
@@ -1604,7 +1608,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goProfileList _ _ _ _ (arg : _) = Left ("unknown profile list argument: " ++ arg)
     -- Sub-parser for the commands on the flake registries.  --store is
     -- taken as upstream's take it, a setting every command accepts, though
-    -- they open no store.
+    -- only pin opens a store.
     goRegistry _ [] = Left ("registry: expected a subcommand (" ++ registryWords ++ ")")
     goRegistry opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goRegistry opts (word : rest) = case lookup word [(registryWord verb, verb) | verb <- [minBound .. maxBound]] of
@@ -1619,6 +1623,11 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       | flag == extraFeaturesFlag = goRegistryVerb verb (withFeatures features opts) file gathered rest
     goRegistryVerb verb opts file gathered ("--store" : dir : rest) =
       goRegistryVerb verb (opts {optStore = Just dir}) file gathered rest
+    -- Of the commands here a pin alone looks a reference up and lets a flag
+    -- say what one is, as upstream's does.
+    goRegistryVerb PinsReference opts file gathered args@("--override-flake" : _)
+      | Just given <- registryFlag args =
+          given >>= \(flag, rest) -> goRegistryVerb PinsReference (withRegistryFlag flag opts) file gathered rest
     -- An empty path is the user's registry, as upstream's flag reads one.
     goRegistryVerb verb opts _ gathered ("--registry" : path : rest)
       | changesRegistry verb = goRegistryVerb verb opts (if null path then Nothing else Just path) gathered rest
@@ -1633,6 +1642,9 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       (AddsEntry, _) -> Left "registry add: name the flake reference to map and the one to map it to"
       (RemovesEntry, [from]) -> Right (RegistryRemove file from)
       (RemovesEntry, _) -> Left "registry remove: name one flake reference"
+      (PinsReference, [from]) -> Right (RegistryPin file from Nothing)
+      (PinsReference, [from, to]) -> Right (RegistryPin file from (Just to))
+      (PinsReference, _) -> Left "registry pin: name the flake reference to pin, and then the one to pin it to where that is another"
       (ResolvesReferences, _) -> Right (RegistryResolve references)
     -- Sub-parser for key verbs.  The last --key-name given is the name,
     -- as upstream's flag handler sets it each time it is read.  --store is

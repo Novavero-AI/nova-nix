@@ -22,7 +22,7 @@ import Nix.Cli.Locking (LockFlag (..), Locker (..))
 import Nix.Cli.Registry (RegistryAccess (..))
 import Nix.Cli.RegistryFlag (RegistryFlag (..))
 import Nix.Config (NixConfig (..))
-import Nix.Eval (MonadEval (..), inputStep)
+import Nix.Eval (MonadEval (..), fetchInput, inputStep)
 import Nix.Eval.IO (EvalIO, readKeptUrl)
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.CacheHome (lazyDownloadCache)
@@ -54,11 +54,11 @@ withFlagEntries config chosenStore openings dataDir given = foldM reading given 
           evalOrExit st $
             openNamedFlake named >>= lockFlakeWith config options named >>= inputEntries . cfLock
 
--- | What the commands on flake registries work through.  They open no store:
--- one is chosen only for the download of the global registry, as a lookup
--- downloads it.
-registryAccess :: CliOpts -> NixConfig -> IO CommandStore -> IO RegistryAccess
-registryAccess opts config chosenStore = do
+-- | What the commands on flake registries work through.  A store is chosen
+-- only for the download of the global registry, as a lookup downloads it, and
+-- opened only for the flake that a pin fetches.
+registryAccess :: CliOpts -> NixConfig -> IO CommandStore -> OpeningScope -> FilePath -> IO RegistryAccess
+registryAccess opts config chosenStore openings dataDir = do
   logger <- cliLogger
   (user, _) <- flakeRegistryFiles
   sources <- flakeRegistrySources opts config
@@ -69,9 +69,16 @@ registryAccess opts config chosenStore = do
         raUserRegistry = user,
         raSources = sources,
         raDownload = \url -> chosenStore >>= \store -> readKeptUrl logger (settingsTransferPolicy config) cache (commandStoreDir store) url,
+        raFetch = fetched,
         raLogger = logger,
         raPrint = toStdout . TIO.putStrLn
       }
+  where
+    fetched input = do
+      store <- chosenStore
+      withReadOnlySession config opts store openings $ \session ->
+        withFetchingSession opts config (commandStoreDir store) session dataDir $ \st ->
+          evalOrExit st (fetchInput input)
 
 -- | An entry for each input of the flake a lock file is of, from the input's
 -- name to what it is locked to, through the inputs it follows.

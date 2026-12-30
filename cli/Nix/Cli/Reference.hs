@@ -127,6 +127,7 @@ data CommandName
   | RegistryListCommand
   | RegistryAddCommand
   | RegistryRemoveCommand
+  | RegistryPinCommand
   | RegistryResolveCommand
   | KeyGenerateSecretCommand
   | KeyConvertSecretToPublicCommand
@@ -244,6 +245,7 @@ commandWords name = case name of
   RegistryListCommand -> ["registry", "list"]
   RegistryAddCommand -> ["registry", "add"]
   RegistryRemoveCommand -> ["registry", "remove"]
+  RegistryPinCommand -> ["registry", "pin"]
   RegistryResolveCommand -> ["registry", "resolve"]
   KeyGenerateSecretCommand -> ["key", "generate-secret"]
   KeyConvertSecretToPublicCommand -> ["key", "convert-secret-to-public"]
@@ -999,6 +1001,22 @@ command name = case name of
         commandExamples =
           Example "Remove what the user's registry maps `nixpkgs` to." ("registry" :| ["remove", "nixpkgs"]) [] :| []
       }
+  RegistryPinCommand ->
+    CommandEntry
+      { commandForms =
+          Form "FLAKE-REF" "Have a flake reference name what it names now, in the user's registry"
+            :| [Form "FLAKE-REF TO" "Have it name what another flake reference names now"],
+        commandDescription =
+          "Maps the flake reference `FLAKE-REF` to the version of a flake that it names now, or that `TO` names, as `nix registry pin` does, in place of what the registry mapped it to. The reference is looked up in every registry, as `registry resolve` looks it up, and not in a file that `--registry` names. The flake is fetched, so a branch becomes the revision it is at, and a tarball or a file gets its hash. "
+            <> "The entry goes last, as `registry add` puts it, so one for `nixpkgs` that is there already hides a pin of `nixpkgs/BRANCH`. To move a `FLAKE-REF` that is pinned in the user's registry to a newer version, name the flake with `TO`, or take the entry out with `registry remove` first: by itself it names the pinned version. While it is pinned to a flake of GitHub, GitLab or SourceHut, `FLAKE-REF/BRANCH` is refused unless that branch is at the pinned revision, and while it is pinned to a Git repository, `FLAKE-REF/BRANCH` is the pinned version too. "
+            <> "A flake at a path, and a Git work tree with changes that are not committed, have no revision and are not pinned, and the command warns that the flake is not locked: the entry names what is there, and a work tree's is refused once the repository has another commit. "
+            <> referenceSpelling
+            <> " "
+            <> registryWriting :| [],
+        commandExamples =
+          Example "Have `nixpkgs` name the revision that its branch is at." ("registry" :| ["pin", "nixpkgs"]) []
+            :| [Example "Have it name the revision that another branch is at." ("registry" :| ["pin", "nixpkgs", "github:NixOS/nixpkgs/nixos-unstable"]) []]
+      }
   RegistryResolveCommand ->
     CommandEntry
       { commandForms = Form "FLAKE-REF..." "Print what flake references name once the registries are consulted" :| [],
@@ -1598,7 +1616,7 @@ flag name = case name of
   NoAcceptFlakeConfigFlag ->
     long "no-accept-flake-config" Nothing "Ask about the settings a flake asks for, as `accept-flake-config = false` does" takingFlakes
   OverrideFlakeFlag ->
-    long "override-flake" (Just "FROM TO") "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at" takingFlakes
+    long "override-flake" (Just "FROM TO") "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at" (CommandFlag (flakeCommands <> (RegistryPinCommand :| [])))
   InputsFromFlag ->
     long "inputs-from" (Just "FLAKE") "Take each input of the flake `FLAKE` refers to, by its name, for what that flake locks it to, before any flake registry is looked at" takingFlakes
   FlakeFlag ->
@@ -1732,7 +1750,7 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   RegistryFlag ->
-    long "registry" (Just "PATH") "Change the registry file at `PATH`, relative to the working directory, in place of the user's registry" (CommandFlag (RegistryAddCommand :| [RegistryRemoveCommand]))
+    long "registry" (Just "PATH") "Change the registry file at `PATH`, relative to the working directory, in place of the user's registry" (CommandFlag (RegistryAddCommand :| [RegistryRemoveCommand, RegistryPinCommand]))
   DryRunFlag ->
     long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files, locks a flake and writes its `flake.lock`, and builds what an `import` needs), for `flake archive`, work out the store paths of the inputs (the flake itself is still fetched, and its lock file written), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [FlakeArchiveCommand, StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
   StoreOnlyFlag ->
@@ -1768,7 +1786,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, RegistryListCommand, RegistryAddCommand, RegistryRemoveCommand, RegistryResolveCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, RegistryListCommand, RegistryAddCommand, RegistryRemoveCommand, RegistryPinCommand, RegistryResolveCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1797,7 +1815,7 @@ flag name = case name of
     takingFlakes = CommandFlag flakeCommands
     flakeCommands = EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand]
     -- Those that read flake references alone.
-    registryCommands = RegistryListCommand :| [RegistryAddCommand, RegistryRemoveCommand, RegistryResolveCommand]
+    registryCommands = RegistryListCommand :| [RegistryAddCommand, RegistryRemoveCommand, RegistryPinCommand, RegistryResolveCommand]
     -- Those that lock a flake.
     locking = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand])
     -- Those that lock a flake to use it.
@@ -1907,7 +1925,7 @@ configuration =
                Setting "warn-dirty" "Whether a Git work tree whose tracked files differ from its last commit is warned of when it is fetched, and whether a command warns of a lock file that it does not write for an input that is not locked (default `true`)" Nothing,
                Setting "trust-tarballs-from-git-forges" "Whether the revision of a GitHub, GitLab or SourceHut input names its tree for good, the archive the forge serves of it being trusted to be that revision's; with `false` pure evaluation asks for its `narHash` too (default `true`)" Nothing,
                Setting "experimental-features" "Experimental features to turn on, by upstream's names (default: none); a name upstream does not know is dropped with a warning" (Just ExtraExperimentalFeaturesFlag),
-               Setting "flake-registry" ("The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` is given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads and keeps as `tarball-ttl` says, an absolute path, or empty for none (default: " <> defaultFlakeRegistry <> "); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late") Nothing,
+               Setting "flake-registry" ("The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` and `registry pin` are given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads and keeps as `tarball-ttl` says, an absolute path, or empty for none (default: " <> defaultFlakeRegistry <> "); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late") Nothing,
                Setting "access-tokens" "Tokens to fetch the flakes of GitHub, GitLab and SourceHut with, which a private repository needs and which raise the number of requests GitHub answers, each a `HOST=TOKEN`, `HOST/OWNER=TOKEN` or `HOST/OWNER/REPO=TOKEN`, of which the longest that names a repository is used; a token for GitLab begins with its kind, `PAT:` for a personal access token or `OAuth2:`" Nothing,
                Setting "use-registries" "Whether a flake ID, such as `nixpkgs`, that a command or `builtins.getFlake` is given is looked up in the flake registries, as well as those of the flake's inputs (default: true); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late" Nothing,
                Setting "accept-flake-config" "Use the settings that a flake named on the command line asks for in its `nixConfig` without asking (default `false`); without it `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix`, which only `develop` reads, and `commit-lock-file-summary` are used, and any other is asked about, with its value, where standard input and standard error are a terminal, and is otherwise ignored with a warning; an answer can be kept, in `trusted-settings.json` in the user's data directory: `$NIX_DATA_HOME`, else `$XDG_DATA_HOME/nix`, else `~/.local/share/nix`, or on Windows `$NIX_DATA_HOME`, else `nix\\data` in the Local AppData folder; ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one" (Just AcceptFlakeConfigFlag),

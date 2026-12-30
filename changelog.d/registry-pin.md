@@ -1,0 +1,2 @@
+- **`nova-nix registry pin` has a flake reference name one version of a flake.** `registry pin nixpkgs` maps `nixpkgs` in the user's registry to the revision its branch is at, as `nix registry pin` does, and `registry pin nixpkgs github:NixOS/nixpkgs/nixos-unstable` to that of another branch. Unlike upstream it keeps the directory of a flake that is not at the root of its repository, and refuses a reference with a `narHash` that its tree does not have.
+- **Library API:** `Nix.Fetch.Input` exports `hashesTree` and `foundInput`, a fetched input as its fetch leaves it.

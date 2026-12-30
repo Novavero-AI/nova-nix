@@ -1,18 +1,19 @@
 -- | The commands on flake registries: what each prints, and the change each
 -- makes to a registry file.
 --
--- They need no store: the registries are read where they are, and the global
--- one is downloaded where it is at a URL.
+-- Only a pin needs a store, for the flake it fetches: the registries are read
+-- where they are, and the global one is downloaded where it is at a URL.
 module Nix.Cli.Registry
   ( RegistryAccess (..),
     registryCommand,
   )
 where
 
-import Control.Monad ((>=>))
+import Control.Monad (unless, (>=>))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -21,7 +22,7 @@ import qualified Data.Text as T
 import Nix.Cli.Args (RegistryCommand (..))
 import Nix.Environment (argumentBytes, readOnce)
 import Nix.Fetch.Attrs (attrsToQuery)
-import Nix.Fetch.Input (InputContext, TreeRequirement (RequireTree), inputToUrlString)
+import Nix.Fetch.Input (FetchedInput, Input, InputContext, TreeRequirement (RequireTree), foundInput, inputLocked, inputToUrlString)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, runChecked)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString, parseFlakeRef)
 import Nix.Flake.Registry (Registries, RegistryEntry (..), RegistryKind (..), RegistrySource, RegistryUse (AllRegistries), lookupInRegistries, registryEntry)
@@ -42,6 +43,9 @@ data RegistryAccess = RegistryAccess
     raSources :: !(Map RegistryKind RegistrySource),
     -- | A URL's download, or why it failed.
     raDownload :: !(Text -> IO (Either Text ByteString)),
+    -- | Fetch an input into the store.  A fetch that fails is reported, and
+    -- ends the program.
+    raFetch :: !(Input -> IO FetchedInput),
     raLogger :: !Logger,
     -- | Print a line.
     raPrint :: !(Text -> IO ())
@@ -61,6 +65,17 @@ registryCommand access asked = runExceptT $ case asked of
   RegistryRemove named from -> do
     input <- flakeInput <$> reference access from
     changing named (removeEntry input)
+  RegistryPin named from to -> do
+    source <- reference access from
+    wanted <- maybe (pure source) (reference access) to
+    registries <- readRegistries access
+    resolved <- liftEither (lookupInRegistries (raContext access) AllRegistries registries wanted)
+    pinned <- foundInput <$> liftIO (raFetch access (flakeInput resolved))
+    locked <- checked access (inputLocked (raContext access) pinned)
+    unless locked $ do
+      shown <- checked access (inputToUrlString (raContext access) [] pinned)
+      warning access ["flake '" <> bytesToTextLossy shown <> "' is not locked"]
+    changing named (addEntry (registryEntry source (FlakeRef pinned (pinnedDirectory source resolved))))
   RegistryResolve references -> do
     registries <- liftIO (readOnce (runExceptT (readRegistries access)))
     for_ references $ \given -> do
@@ -73,6 +88,14 @@ registryCommand access asked = runExceptT $ case asked of
     changing named edit =
       maybe (pure (raUserRegistry access)) (liftIO . OP.encodeFS) named
         >>= editRegistryFile (raContext access) edit
+
+-- | The directory an entry gives a pinned flake: the one of the flake that was
+-- found, or else the one of the reference that is mapped to it.  Upstream gives
+-- only the second, and so loses the first.
+pinnedDirectory :: FlakeRef -> FlakeRef -> ByteString
+pinnedDirectory source resolved
+  | BS.null (flakeSubdir resolved) = flakeSubdir source
+  | otherwise = flakeSubdir resolved
 
 -- | An entry as @registry list@ prints it: its registry, the reference it
 -- maps, and the one it maps it to.

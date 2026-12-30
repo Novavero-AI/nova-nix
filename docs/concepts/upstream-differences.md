@@ -109,7 +109,7 @@ take the place of upstream's:
 | `develop`, `print-dev-env` | `nix develop`, `nix print-dev-env` |
 | `derivation show` | `nix derivation show` |
 | `profile` | `nix profile` |
-| `registry list`, `add`, `remove`, `resolve` | `nix registry list`, `add`, `remove`, `resolve` |
+| `registry list`, `add`, `remove`, `pin`, `resolve` | `nix registry list`, `add`, `remove`, `pin`, `resolve` |
 | `store add` | `nix store add` |
 | `store add-fixed` | `nix-store --add-fixed` |
 | `store gc` | `nix-store --gc` |
@@ -769,7 +769,7 @@ say how a flake is locked, as they lock none for you.
 
 ### Flake registries
 
-`registry add` and `registry remove` change the file they read:
+`registry add`, `registry remove` and `registry pin` change the file they read:
 
 - A relative `--registry` is a path from the working directory. Upstream
   refuses a file name on its own. It reads a path such as `./registry.json` from
@@ -785,14 +785,19 @@ say how a flake is locked, as they lock none for you.
   stays as it was. Its extended attributes are lost, and another hard link to it
   keeps the old entries.
 
+`registry pin` keeps the directory of the flake that it pins, such as `sub` of
+`github:owner/repo?dir=sub`. Upstream writes only a directory that the reference
+being pinned names, so otherwise the entry names the flake at the root of the
+repository. A reference with a `narHash` that its tree does not have is refused,
+where upstream pins a path, a Git repository or a forge's flake to it.
+
 A global registry at a URL is kept for `tarball-ttl` seconds in the download
 cache, and used after that, with a warning, when it cannot be downloaded again.
 Upstream adds it to the store and keeps it there with a root.
 
 ### What nova-nix does not implement
 
-- `nix flake archive --to`, `nix-shell` and `nix-env`,
-  `nix profile upgrade`, and `nix registry pin`.
+- `nix flake archive --to`, `nix-shell` and `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).
