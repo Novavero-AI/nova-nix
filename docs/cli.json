@@ -2002,7 +2002,7 @@
         "nova-nix derivation show",
         "nova-nix profile add"
       ],
-      "description": "Select a dotted attribute path (`a.b.c`)",
+      "description": "Select a dotted attribute path (`a.b.c`), in which a number is the place of an element in a list, from 0",
       "name": "--attr",
       "spellings": [
         "-A",
