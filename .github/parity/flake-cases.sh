@@ -9,7 +9,7 @@
 #   fetch     builtins.fetchTree, of an input of each scheme but Mercurial's
 #   eval      builtins.getFlake, of locked flakes and of malformed ones
 #   name      a flake named on the command line of eval, build and the rest
-#   lock      flake lock and flake update, by the lock file they write
+#   lock      the lock files that flake lock, flake update and eval write
 #   commands  the other flake commands, and the registry's
 #   nixpkgs   a flake with a locked nixpkgs, whose package getFlake evaluates
 #
