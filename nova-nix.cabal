@@ -197,6 +197,7 @@ library
     Nix.Environment
     Nix.ErrorText
     Nix.ExperimentalFeature
+    Nix.Fetch.AccessToken
     Nix.Fetch.Archive
     Nix.Fetch.Attrs
     Nix.Fetch.Cache
@@ -267,6 +268,7 @@ library
     Nix.Pc.State
     Nix.Pc.User
     Nix.Http
+    Nix.Http.Credential
     Nix.Http.Manager
     Nix.Http.Manager.Internal
     Nix.Http.Proxy
@@ -314,11 +316,12 @@ library
     , directory           >= 1.3.8 && < 1.4
     , filepath            >= 1.4.100 && < 1.6
     -- 0.7.14 is the first that exports redactHeaders, which hides a
-    -- proxy's credentials when a request is shown.  Nix.Http.Manager.Internal
-    -- uses three names only Network.HTTP.Client.Internal exports, which
-    -- keeps no promise for them (Connection, managerTlsProxyConnection and
-    -- throwHttp), so a new bound checks that each is still there with its
-    -- type.
+    -- proxy's credentials and a forge's when a request is shown.
+    -- Nix.Http.Manager.Internal and Nix.Http.Credential use four names only
+    -- Network.HTTP.Client.Internal exports, which keeps no promise for them
+    -- (Connection, managerTlsProxyConnection and throwHttp; and
+    -- mModifyRequest, which must see each request a redirect makes too), so a
+    -- new bound checks that each is still there with its type.
     , http-client         >= 0.7.14 && < 0.8
     -- 0.3.6.2 is the first whose TLS goes through crypton-connection.
     , http-client-tls     >= 0.3.6.2 && < 0.5
@@ -725,6 +728,7 @@ test-suite nova-nix-test
     DirDacl
     HttpFixture
     NodeStatus
+    Test.AccessToken
     Test.Ahead
     Test.Archive
     Test.BuildAccounts

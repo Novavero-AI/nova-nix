@@ -5105,16 +5105,16 @@ testCliReference = do
            in assertEqual "malformed" [] [Ref.flagLong entry | (_, entry) <- referenceFlags, not (wellFormed entry)]
                 `andThen` assertEqual "repeated" [] [spelling | (spelling, count) <- Map.toList (Map.fromListWith (+) [(spelling, 1 :: Int) | spelling <- spellings]), count > 1],
         -- A value of 1 or 0 moves each from its default, a Boolean that is
-        -- on by default by 0, and sandbox, whose values are words, by
-        -- relaxed.  Each is set with flakes on, without which flake-registry
-        -- is ignored.
+        -- on by default by 0, sandbox, whose values are words, by relaxed,
+        -- and access-tokens by a token for a host.  Each is set with flakes
+        -- on, without which flake-registry is ignored.
         runTest "every setting is one nix.conf resolves" $
           let resolved assignments = Config.resolveConfig (Config.ConfigAssignment "experimental-features" "flakes" : assignments)
               moves setting value = case resolved [Config.ConfigAssignment (TE.encodeUtf8 (Ref.settingName setting)) value] of
                 Left _ -> False
                 moved -> moved /= resolved []
            in allPass
-                [ if any (moves setting) ["1", "0", "relaxed"] then Pass else Fail (Ref.settingName setting <> ": none of 1, 0 and relaxed moves the configuration")
+                [ if any (moves setting) ["1", "0", "relaxed", "host=token"] then Pass else Fail (Ref.settingName setting <> ": none of 1, 0, relaxed and host=token moves the configuration")
                 | setting <- toList (Ref.configSettings Ref.configuration)
                 ],
         runTest "the settings reference states each host's default substituters, and the names of its default trusted keys, as code" $

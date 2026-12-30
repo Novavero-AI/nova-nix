@@ -4289,6 +4289,13 @@ withConfig "$flakesOn" withNovaStore checkValue "a flake: entry's file URL names
 withConfig "$flakesOn" withNovaStore checkValue "a Git flake is fetched at the revision it names" "toString (builtins.findFile [ { prefix = \"p\"; path = \"flake:git+file://$fixture/repo?rev=$fetchedRev\"; } ] \"p\")"
 withConfig "$flakesOn" withNovaStore checkValue "a GitHub flake is fetched as the archive of its commit" 'toString (builtins.findFile [ { prefix = "p"; path = "flake:github:NixOS/flake-registry/0cf23bb0dd27be8fbdc859dc75b93eb09fe0ff94"; } ] "p")'
 upstreamAtLeast 2.34.9 || withConfig "$flakesOn" refused "a GitHub flake of another NAR hash is refused" 'builtins.findFile [ { prefix = "p"; path = "flake:github:NixOS/flake-registry/0cf23bb0dd27be8fbdc859dc75b93eb09fe0ff94?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D"; } ] "p"'
+# Each evaluator asks GitHub for the archive with the token of the repository,
+# here one GitHub does not take, and without one where the only token is
+# another owner's.  Their caches are new ones, so neither has the archive
+# already.
+tokenFlake='toString (builtins.findFile [ { prefix = "p"; path = "flake:github:NixOS/flake-registry/0cf23bb0dd27be8fbdc859dc75b93eb09fe0ff94"; } ] "p")'
+XDG_CACHE_HOME="$fixture/token-cache" withConfig "$flakesOn${newline}access-tokens = github.com=no-token" withNovaStore refusedByBoth "a GitHub flake is refused with a token GitHub does not take" "$tokenFlake"
+XDG_CACHE_HOME="$fixture/token-cache" withConfig "$flakesOn${newline}access-tokens = github.com/other=no-token" withNovaStore checkValue "a GitHub flake is fetched without the token of another owner" "$tokenFlake"
 # A path flake's path is made canonical lexically before anything is read
 # (getAbsPath), so a .. is not read through a link before it, a trailing
 # separator is dropped, and a directory that is not there may be passed

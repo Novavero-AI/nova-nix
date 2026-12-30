@@ -1227,7 +1227,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   let searchPath = mapM parseSearchPathEntry (lookupPathEntries currentHost policy sources)
   downloadCache <- lazyDownloadCache logger (ncTarballTtl config) home
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
-    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esTransferPolicy = settingsTransferPolicy config, esDownloadCache = downloadCache}
+    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esTransferPolicy = settingsTransferPolicy config, esDownloadCache = downloadCache, esAccessTokens = ncAccessTokens config}
     evalOrExit st resolveSearchPathRoots
     action st
 

@@ -2,12 +2,13 @@
 -- GitHub, GitLab and SourceHut.  Such an input is fetched as the archive
 -- the forge makes of a commit, over HTTP and with no git, and one that
 -- names a ref, or nothing, has its commit asked of the forge first.  This
--- module says which pages are read and what each means, and is given how one
--- is read.
+-- module says which pages are read, what each means and what the forge is
+-- shown to serve a private repository, and is given how a page is read.
 module Nix.Fetch.Forge
   ( Forge (..),
     ForgeRepository (..),
     forgeRepository,
+    forgeCredential,
     Commit,
     commitFromDigest,
     archiveUrl,
@@ -23,13 +24,15 @@ import qualified Data.ByteString.Char8 as BC
 import Data.List (find)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
+import Nix.Fetch.AccessToken (AccessTokens, accessTokenFor, tokenBytes)
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (Input (..), Scheme (..))
 import Nix.Fetch.Url (percentEncode)
 import Nix.Hash (bytesToHexText, hexToBytes)
+import Nix.Http.Credential (Credential, credentialHeader)
 import Nix.Json (Json (..), jsonText, parseJsonBytes)
 
 -- ---------------------------------------------------------------------------
@@ -74,6 +77,39 @@ ownHost forge = case forge of
   SourceHut -> "git.sr.ht"
 
 -- ---------------------------------------------------------------------------
+-- Private repositories
+-- ---------------------------------------------------------------------------
+
+-- | What a forge is shown to serve a repository, where the user has an
+-- access token for it ('accessTokenFor'), and what to warn the user of.
+--
+-- GitHub's and SourceHut's tokens are of one kind.  GitLab has several, each
+-- with a header of its own, so a token for it says its kind before a colon:
+-- @OAuth2@, @PAT@ for a personal access token, or the name of the header
+-- itself, as @JOB-TOKEN@ is.  That last is warned of, as upstream warns of
+-- it, since it can be a kind spelled wrong.
+--
+-- A warning names the host alone.  Upstream's shows what stands before the
+-- colon, which is the whole of a token whose kind was left out.
+forgeCredential :: AccessTokens -> ForgeRepository -> ([Text], Maybe Credential)
+forgeCredential tokens repository =
+  maybe ([], Nothing) (shown . tokenBytes) (accessTokenFor tokens (frHost repository) [frOwner repository, frName repository])
+  where
+    shown token = case frForge repository of
+      GitHub -> recognized [] (authorization "token" token)
+      SourceHut -> recognized [] (authorization "Bearer" token)
+      GitLab -> case BS.uncons <$> BC.break (== ':') token of
+        (kind, Just (_, secret)) | not (BS.null secret) -> case kind of
+          "OAuth2" -> recognized [] (authorization "Bearer" secret)
+          "PAT" -> recognized [] (credentialHeader "Private-Token" secret)
+          _ -> recognized ["Unrecognized GitLab token type for host '" <> host <> "'"] (credentialHeader kind secret)
+        _ -> unrecognized
+    authorization scheme secret = credentialHeader "Authorization" (scheme <> " " <> secret)
+    recognized warnings = maybe unrecognized (\credential -> (warnings, Just credential))
+    unrecognized = (["Unrecognized access token for host '" <> host <> "'"], Nothing)
+    host = TE.decodeUtf8Lenient (frHost repository)
+
+-- ---------------------------------------------------------------------------
 -- Commits and their archives
 -- ---------------------------------------------------------------------------
 
@@ -94,13 +130,16 @@ commitFromDigest digest
 commitFromHex :: Text -> Maybe Commit
 commitFromHex hex = hexToBytes hex >>= commitFromDigest
 
--- | The URL of the archive a forge makes of a commit.  A GitHub at a host
--- of its own is asked for it through its API, and a GitLab always is.
-archiveUrl :: ForgeRepository -> Commit -> ByteString
-archiveUrl repository (Commit commit) = case frForge repository of
+-- | The URL of the archive a forge makes of a commit, given what the forge
+-- is shown.  A GitHub at a host of its own is asked for it through its API,
+-- and a GitLab always is.  GitHub itself is asked through its API only where
+-- it is shown a credential, which its page for everyone does not read: the
+-- API answers few requests an hour without one.
+archiveUrl :: Maybe Credential -> ForgeRepository -> Commit -> ByteString
+archiveUrl credential repository (Commit commit) = case frForge repository of
   GitHub
-    | frHost repository == ownHost GitHub -> archivePage
-    | otherwise -> pageOf (frHost repository) (gitHubApi repository ++ ["tarball", commit])
+    | frHost repository == ownHost GitHub, isNothing credential -> archivePage
+    | otherwise -> gitHubApi repository ["tarball", commit]
   GitLab -> pageOf (frHost repository) (gitLabApi repository ++ ["archive.tar.gz"]) <> "?sha=" <> commit
   SourceHut -> archivePage
   where
@@ -123,10 +162,14 @@ repositoryPage repository segments = pageOf (frHost repository) (repositoryPath 
 repositoryPath :: ForgeRepository -> [ByteString]
 repositoryPath repository = map (percentEncode BS.empty) [frOwner repository, frName repository]
 
--- | The path of a repository's part of the API of a GitHub at a host of its
--- own.
-gitHubApi :: ForgeRepository -> [ByteString]
-gitHubApi repository = ["api", "v3", "repos"] ++ repositoryPath repository
+-- | The URL of a page of a repository's part of GitHub's API, which has a
+-- host of its own at GitHub itself and is below the host's path elsewhere.
+gitHubApi :: ForgeRepository -> [ByteString] -> ByteString
+gitHubApi repository segments
+  | frHost repository == ownHost GitHub = pageOf ("api." <> frHost repository) ("repos" : path)
+  | otherwise = pageOf (frHost repository) (["api", "v3", "repos"] ++ path)
+  where
+    path = repositoryPath repository ++ segments
 
 -- | The path of a repository's part of GitLab's API, which takes the owner
 -- and the name as one segment.  An owner that is a group and the groups
@@ -149,9 +192,7 @@ gitLabApi repository = ["api", "v4", "projects", percentEncode "%" (frOwner repo
 -- @#@ or a @?@ in one is part of its name.
 refCommit :: (Monad m) => (ByteString -> m ByteString) -> Text -> ForgeRepository -> ByteString -> m (Either Text Commit)
 refCommit readPage shown repository ref = case frForge repository of
-  GitHub
-    | frHost repository == ownHost GitHub -> gitHubCommit <$> readPage (pageOf ("api." <> frHost repository) (["repos"] ++ repositoryPath repository ++ ["commits", escaped]))
-    | otherwise -> gitHubCommit <$> readPage (pageOf (frHost repository) (gitHubApi repository ++ ["commits", escaped]))
+  GitHub -> gitHubCommit <$> readPage (gitHubApi repository ["commits", escaped])
   GitLab -> gitLabCommit <$> readPage (pageOf (frHost repository) (gitLabApi repository ++ ["commits"]) <> "?ref_name=" <> escaped)
   SourceHut -> runExceptT $ do
     names <- case ref of

@@ -1854,6 +1854,11 @@
         "name": "flake-registry"
       },
       {
+        "description": "Tokens to fetch the flakes of GitHub, GitLab and SourceHut with, which a private repository needs and which raise the number of requests GitHub answers, each a `HOST=TOKEN`, `HOST/OWNER=TOKEN` or `HOST/OWNER/REPO=TOKEN`, of which the longest that names a repository is used; a token for GitLab begins with its kind, `PAT:` for a personal access token or `OAuth2:`",
+        "flag": null,
+        "name": "access-tokens"
+      },
+      {
         "description": "Whether a build runs in a sandbox: `true`, `relaxed` (a build that is fixed-output or sets `__noChroot` does not) or `false`; on Windows a process whose builds run as build accounts sandboxes a build in a less privileged AppContainer of its own, and builds one it does not sandbox as a build account in none, except that `relaxed` acts as `true` for a client the daemon does not trust, whose fixed-output build then runs in a container on the host's network and whose derivation that sets `__noChroot` is refused (default: `true` on Linux and in a Windows process whose token holds `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`, `false` elsewhere)",
         "flag": "--sandbox",
         "name": "sandbox"

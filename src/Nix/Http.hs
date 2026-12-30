@@ -38,6 +38,7 @@ module Nix.Http
     etagBytes,
     Provenance (..),
     Delivery (..),
+    deliveredBody,
     downloadUrlConditional,
 
     -- * Transfer policy
@@ -97,6 +98,7 @@ import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Types.Header (Header, hETag, hIfNoneMatch, hRetryAfter, hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
+import Nix.Http.Credential (Credential, presenting)
 import Nix.Http.Manager (UnmarkedSocket, transferManager)
 import Nix.Http.Proxy (ProxyRefusal (..), proxyRefusalMessage)
 import Nix.Http.Timeout (TimedOutResponse (..), TransferTimeout, TransferTimeouts, defaultTransferTimeouts)
@@ -257,7 +259,7 @@ userErrorWords err = ioeGetErrorString <$> mfilter isUserError (fromException er
 -- transfer is queued (@VerbatimURL::scheme@ in url.hh at 2.36.0, which
 -- @enqueueFileTransfer@ in filetransfer.cc asks): no retry changes it.
 downloadUrlWith :: TransferTimeouts -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure a)
-downloadUrlWith timeouts url consume = fmap deliveredBody <$> downloadUrlConditional timeouts (Nothing :: Maybe (ETag, Void)) url consume
+downloadUrlWith timeouts url consume = fmap deliveredBody <$> downloadUrlConditional timeouts Nothing (Nothing :: Maybe (ETag, Void)) url consume
 
 -- | What a request that held no copy was delivered.  No 304 could answer
 -- it, so the copy a 304 would hand back is a 'Void', and a delivery is a
@@ -318,16 +320,18 @@ data Delivery held a
 -- failure of the class its status has.  The redirects the client follows
 -- are part of the transfer, and the URLs they went through are the
 -- t'Provenance' of the delivery, with the @ETag@ of the response that
--- ended them.
-downloadUrlConditional :: TransferTimeouts -> Maybe (ETag, held) -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Delivery held a))
-downloadUrlConditional timeouts held url consume
+-- ended them.  A credential, where one is given, goes to the URL's own
+-- server alone, whatever the redirects ("Nix.Http.Credential"), and into no
+-- failure.
+downloadUrlConditional :: TransferTimeouts -> Maybe Credential -> Maybe (ETag, held) -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Delivery held a))
+downloadUrlConditional timeouts credential held url consume
   | T.any (== ':') url = fetch `catches` transferFailureHandlers url
   | otherwise = pure (Left (FatalFailure ("URL '" <> url <> "' doesn't have a scheme")))
   where
     fetch = do
       manager <- transferManager timeouts
       request <- withUserAgent . withValidator (fst <$> held) <$> HTTP.parseRequest (T.unpack url)
-      withTransferHistory request manager $ \history -> do
+      withTransferHistory request (maybe id (`presenting` request) credential manager) $ \history -> do
         let response = HTTP.hrFinalResponse history
         answered response (Provenance (redirectChain url history) (responseETag response))
     answered response provenance

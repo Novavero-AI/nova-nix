@@ -8,7 +8,8 @@
 -- (@always-allow-substitutes@), how many cores a builder is told it may
 -- use (@cores@), how deep function calls may nest, how far an evaluation
 -- may reach (@restrict-eval@, @pure-eval@, @allowed-uris@), where
--- @\<name\>@ is looked up (@nix-path@), whether @builtins.traceVerbose@
+-- @\<name\>@ is looked up (@nix-path@), the tokens a private repository is
+-- fetched with (@access-tokens@), whether @builtins.traceVerbose@
 -- traces (@trace-verbose@), whether a path
 -- reader may build what its argument's context names
 -- (@allow-import-from-derivation@, @trace-import-from-derivation@), how
@@ -193,7 +194,7 @@ module Nix.Config
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (mfilter, when)
+import Control.Monad (mfilter, when, zipWithM)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.State.Strict (StateT, execStateT, get, put)
 import Control.Monad.Trans (lift)
@@ -221,6 +222,7 @@ import Nix.Builder.Log (defaultLogLines)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
+import Nix.Fetch.AccessToken (AccessTokens, parseAccessTokens)
 import Nix.Fetch.Cache (defaultTarballTtl)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
@@ -275,6 +277,9 @@ data NixConfig = NixConfig
     -- search path's entries are.  @NIX_PATH@ and the command line apply
     -- over it ("Nix.SearchPath").
     ncNixPath :: ![ByteString],
+    -- | Upstream's @access-tokens@: the tokens GitHub, GitLab and SourceHut
+    -- are asked for a repository with.
+    ncAccessTokens :: !AccessTokens,
     -- | Upstream @restrict-eval@.
     ncRestrictEval :: !Bool,
     -- | Upstream @pure-eval@.
@@ -434,9 +439,9 @@ defaultNixConfig = defaultNixConfigFor currentHost
 -- and its key, no secret key files, signatures required, no fallback,
 -- @allowSubstitutes@ heeded, @cores@ unset so that the
 -- machine's default applies, upstream's call-depth ceiling, no allowed
--- URIs, no @nix-path@ entries, both evaluation modes off, @trace-verbose@
--- off, an import from derivation allowed and not traced, upstream's
--- sandbox settings,
+-- URIs, no @nix-path@ entries, no access tokens, both evaluation modes
+-- off, @trace-verbose@ off, an import from derivation allowed and not
+-- traced, upstream's sandbox settings,
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
@@ -465,6 +470,7 @@ defaultNixConfigFor host =
       ncMaxCallDepth = defaultMaxCallDepth,
       ncAllowedUris = [],
       ncNixPath = [],
+      ncAccessTokens = mempty,
       ncRestrictEval = False,
       ncPureEval = False,
       ncTraceVerbose = False,
@@ -992,29 +998,44 @@ data ConfigAssignment = ConfigAssignment
 -- than a silent skip, as upstream Nix makes it - a typo in a
 -- security-relevant file must not pass for an empty setting.  The error
 -- quotes the line as upstream does, comment-truncated and otherwise
--- verbatim, leading whitespace included.
+-- verbatim, leading whitespace included.  A source with @access-tokens@ in
+-- its text or its name may hold a token on any line, since its writer may
+-- have left the setting's name out or gone on with its value on the next
+-- line, so there the error gives the line's number in place of the line.
+--
+-- A line whose value goes on to set @access-tokens@ is two settings folded
+-- into one, and is malformed too.  Upstream takes the rest of the line for
+-- the first setting's value, which would be quoted where it is not valid,
+-- and would send the token to a daemon or a server among the first
+-- setting's words where it is.
 --
 -- On 'WindowsHost' a UTF-8 byte order mark that starts the source, as some
 -- programs of Windows write one, is no part of its first line.  On
 -- 'PosixHost' it is, as upstream reads it.
 parseConfigLines :: Host -> OsPath -> ByteString -> Either Text [ConfigLine]
-parseConfigLines host name = fmap catMaybes . traverse (parseLine . BS8.takeWhile (/= commentChar)) . BS8.lines . unmarked
+parseConfigLines host name text = catMaybes <$> zipWithM parseLine [1 ..] (map (BS8.takeWhile (/= commentChar)) (BS8.lines unmarked))
   where
-    unmarked text = case host of
+    unmarked = case host of
       WindowsHost -> fromMaybe text (BS.stripPrefix utf8Mark text)
       PosixHost -> text
-    parseLine line = case configTokens line of
+    -- Read past the zero bytes of a source written as UTF-16, which is a
+    -- syntax error.
+    mayHoldTokens = any (accessTokensKey `BS.isInfixOf`) [TE.encodeUtf8 (hostPathText name), BS.filter (/= 0) text]
+    setsTokens word = BS8.takeWhile (/= '=') word `elem` [accessTokensKey, extraPrefix <> accessTokensKey]
+    parseLine :: Int -> ByteString -> Either Text (Maybe ConfigLine)
+    parseLine number line = case configTokens line of
       [] -> Right Nothing
       [directive, target]
         | directive == includeDirective -> Right (Just (LineInclude IncludeRequired target))
         | directive == bangIncludeDirective -> Right (Just (LineInclude IncludeOptional target))
       (directive : _)
-        | directive == includeDirective || directive == bangIncludeDirective -> syntaxError line
+        | directive == includeDirective || directive == bangIncludeDirective -> syntaxError number line
       (key : eq : valueTokens)
-        | eq == assignEq -> Right (Just (LineAssignment (ConfigAssignment key (BS.intercalate valueSeparator valueTokens))))
-      _ -> syntaxError line
-    syntaxError line =
-      Left (configErrorPrefix <> "syntax error in configuration line '" <> shownBytes line <> "' in '" <> hostPathText name <> "'")
+        | eq == assignEq, setsTokens key || not (any setsTokens valueTokens) -> Right (Just (LineAssignment (ConfigAssignment key (BS.intercalate valueSeparator valueTokens))))
+      _ -> syntaxError number line
+    syntaxError number line
+      | mayHoldTokens = Left (configErrorPrefix <> "syntax error in configuration line " <> T.pack (show number) <> " of '" <> hostPathText name <> "', which is not shown since a line there may hold an access token")
+      | otherwise = Left (configErrorPrefix <> "syntax error in configuration line '" <> shownBytes line <> "' in '" <> hostPathText name <> "'")
 
 -- | Upstream's @tokenizeString@ under its default separators (util.hh at
 -- 2.24.9): the maximal runs of bytes other than space, tab, CR and LF.
@@ -1170,6 +1191,8 @@ applyAssignment config (ConfigAssignment name value) =
     Just (BytesSetting field, _) -> Right (setBytes field value config)
     Just (StringSetSetting field, mode) ->
       Right (setStringSet field (combineStrings mode (getStringSet field config) (Set.fromList (configTokens value))) config)
+    Just (AccessTokensSetting, mode) ->
+      Right (config {ncAccessTokens = combineTokens mode (ncAccessTokens config) (parseAccessTokens (configTokens value))})
     Just (FeaturesSetting, mode) ->
       Right (config {ncExperimentalFeatures = combineFeatures mode (ncExperimentalFeatures config) (parseFeatures value)})
   where
@@ -1181,6 +1204,10 @@ applyAssignment config (ConfigAssignment name value) =
     -- configuration.cc at 2.36.0).
     combineStrings ReplaceMode _ new = StringSetValue ReplacesDefault new
     combineStrings AppendMode old new = old {ssvStrings = Set.union (ssvStrings old) new}
+    -- A plain assignment replaces the tokens and @extra-@ adds to them, a
+    -- token set for a place already there standing, as upstream has it.
+    combineTokens ReplaceMode _ new = new
+    combineTokens AppendMode old new = old <> new
     -- Upstream's set of features: a plain assignment replaces it and
     -- @extra-@ adds to it (@appendOrSet@ in configuration.cc at 2.36.0).
     combineFeatures ReplaceMode = replaceFeatures
@@ -1211,6 +1238,7 @@ resolveName name = case baseSetting name of
     Just setting@(ListSetting _) -> Just (setting, AppendMode)
     Just setting@(WordsSetting _) -> Just (setting, AppendMode)
     Just setting@(StringSetSetting _) -> Just (setting, AppendMode)
+    Just AccessTokensSetting -> Just (AccessTokensSetting, AppendMode)
     Just FeaturesSetting -> Just (FeaturesSetting, AppendMode)
     _ -> Nothing
   where
@@ -1268,6 +1296,7 @@ resolveName name = case baseSetting name of
       | n == bashPromptPrefixKey = Just (BytesSetting BashPromptPrefixField)
       | n == bashPromptSuffixKey = Just (BytesSetting BashPromptSuffixField)
       | n == flakeRegistryKey = Just (BytesSetting FlakeRegistryField)
+      | n == accessTokensKey = Just AccessTokensSetting
       | n == experimentalFeaturesKey = Just FeaturesSetting
       | otherwise = Nothing
 
@@ -1275,7 +1304,8 @@ resolveName name = case baseSetting name of
 -- text, a list of tokens kept as bytes, a Boolean, an unsigned integer
 -- of 32 bits, a size of 64, a C @unsigned long@, as wide as the system
 -- makes one, a number of seconds, @sandbox@'s mode, a string kept as
--- bytes, a set of strings, or @experimental-features@' set of features.
+-- bytes, a set of strings, @access-tokens@' tokens, or
+-- @experimental-features@' set of features.
 data Setting
   = ListSetting !ListField
   | WordsSetting !WordsField
@@ -1287,6 +1317,7 @@ data Setting
   | ModeSetting
   | BytesSetting !BytesField
   | StringSetSetting !StringSetField
+  | AccessTokensSetting
   | FeaturesSetting
   deriving (Eq, Show)
 
@@ -1713,6 +1744,7 @@ overrideOf config setting = case setting of
   ModeSetting -> named (renderSandboxMode <$> ncSandbox config)
   BytesSetting field -> named (getBytes field config)
   StringSetSetting field -> stringSetOverride key (getStringSet field config)
+  AccessTokensSetting -> Nothing
   FeaturesSetting -> Nothing
   where
     key = settingKey setting
@@ -1751,7 +1783,8 @@ data Carriage
     -- substitute.
     InOptions
   | -- | Not at all: the client's own.  These are the settings of
-    -- upstream's other configuration objects (the evaluator's, which says
+    -- upstream's other configuration objects (the fetchers', the access
+    -- tokens among them, which no daemon is told; the evaluator's, which says
     -- how deep calls nest, what an evaluation may reach, where a lookup
     -- path finds a file and whether an import from a derivation builds
     -- and traces; the @develop@ command's prompt; the daemon command's,
@@ -1804,6 +1837,7 @@ carriage setting = case setting of
   ModeSetting -> everySystem
   BytesSetting field -> bytesCarriage field
   StringSetSetting field -> stringSetCarriage field
+  AccessTokensSetting -> ClientsOwn
   FeaturesSetting -> ClientsOwn
 
 -- | A setting of the store library or the file transfer, declared on every
@@ -1910,6 +1944,7 @@ settingKey setting = case setting of
   ModeSetting -> sandboxKey
   BytesSetting field -> bytesFieldKey field
   StringSetSetting field -> stringSetFieldKey field
+  AccessTokensSetting -> accessTokensKey
   FeaturesSetting -> experimentalFeaturesKey
 
 -- ---------------------------------------------------------------------------
@@ -2066,6 +2101,10 @@ darwinLogSandboxViolationsKey = "darwin-log-sandbox-violations"
 
 extraPlatformsKey :: ByteString
 extraPlatformsKey = "extra-platforms"
+
+-- | The setting of the tokens a private repository is fetched with.
+accessTokensKey :: ByteString
+accessTokensKey = "access-tokens"
 
 experimentalFeaturesKey :: ByteString
 experimentalFeaturesKey = "experimental-features"

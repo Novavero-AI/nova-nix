@@ -477,8 +477,26 @@ name. Upstream puts the names into a page's address as they are, so a `#` cuts
 one short, and looks for a SourceHut branch or tag by a pattern, so `v1.0` can
 find `v1x0`.
 
-`access-tokens` is not read, so a private repository is fetched through its Git
-URL, such as `git+ssh://git@github.com/owner/repo`.
+A token of `access-tokens` goes to the forge it is for, and stays behind where
+the forge redirects to another host, to another port or to plain HTTP. Upstream
+sends GitLab's `Private-Token` header on to wherever a redirect leads.
+
+What nova-nix says of a token that `access-tokens` sets names its host alone.
+Upstream's warning about a GitLab token of a kind that is not `PAT` or `OAuth2`
+shows what is before the colon, or the whole token where there is none. That
+last is not sent, since it says nothing to GitLab. A syntax error in a
+configuration file with `access-tokens` in its text or its name gives the number
+of the line, where upstream shows the line.
+
+A line that sets `access-tokens` after another setting, as when the lines of
+`NIX_CONFIG` are folded into one, is a syntax error. Upstream takes the rest of
+the line for the first setting's value, and can show the token with it.
+
+An entry of `access-tokens` with nothing after its equals sign is passed over.
+Upstream takes `github.com=` for an empty token, which GitHub refuses, and after
+`github.com/owner/repo=` it uses the token of `github.com` itself for that
+repository, and not one of `github.com/owner`. A slash between the groups of a
+GitLab owner can be `%2F` in `access-tokens` too.
 
 ### What nova-nix does not implement
 
