@@ -31,10 +31,10 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (Version)
-import Nix.Cli.Exchange (Install (..), Steps (..), binFolder, copyRelease, posixInstallName, programAt, programEntry, putWholeAgain, replaceRelease)
+import Nix.Cli.Exchange (Install (..), Steps (..), binFolder, copyRelease, programAt, programEntry, putWholeAgain, replaceRelease)
 import Nix.Cli.Release (saysRelease)
 import Nix.Cli.Self.Plan (EncryptAsked, Place (..), Scope (..), StorePart (..))
-import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, kindAt, kindOf, leftAsItWas, letGoFolder, ownHome, placeAt, putStartup, readStartup, runStorePart, statusAt, unclaimedRoot)
+import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, installFolder, kindAt, kindOf, leftAsItWas, letGoFolder, ownHome, placeAt, putStartup, readStartup, runStorePart, statusAt, unclaimedRoot)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, pathFolders, refusalText)
 import Nix.Cli.Self.Posix.Plan (insideStore)
 import qualified Nix.Cli.Self.Posix.Volume as Volume
@@ -119,7 +119,7 @@ machineAt :: (Text -> IO ()) -> Places -> IO (Machine () Found Step)
 machineAt say places = do
   held <- newIORef Nothing
   made <- newIORef False
-  let root = installFolder places
+  let root = installFolder (placeCommon places)
       hold = case placeScope places of
         StoreOnly -> pure (Right ())
         WholeInstall _ -> do
@@ -140,9 +140,6 @@ machineAt say places = do
           when (place == EmptyFolder) (removeTree root)
           letGoFolder held
       }
-
-installFolder :: Places -> FilePath
-installFolder places = placeHome (placeCommon places) </> posixInstallName
 
 -- ---------------------------------------------------------------------------
 -- Looking
@@ -270,7 +267,7 @@ lookInstall places = do
       }
   where
     common = placeCommon places
-    root = installFolder places
+    root = installFolder (placeCommon places)
     written file = case startupWritten file of
       Always -> pure True
       WhereThere -> Dir.doesFileExist (startupPath file)
@@ -287,7 +284,7 @@ lookInstall places = do
 
 -- | What to add to what is said of a startup file that is left.
 byHand :: Places -> Text
-byHand places = "; add " <> pathFolders (placeHome (placeCommon places)) (installFolder places) <> " to the front of PATH there yourself"
+byHand places = "; add " <> pathFolders (placeHome (placeCommon places)) (installFolder (placeCommon places)) <> " to the front of PATH there yourself"
 
 -- ---------------------------------------------------------------------------
 -- Performing

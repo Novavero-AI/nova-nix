@@ -27,7 +27,7 @@ import qualified Nix.Cli.Self.Windows.Plan as Plan
 #else
 import Data.Bifunctor (bimap)
 import Data.Maybe (isJust)
-import Nix.Cli.Self.Plan (Audience (..), Prepared (..), StoreFate (..), sudoRefusal, systemRefusal)
+import Nix.Cli.Self.Plan (Audience (..), Prepared (..), StoreFate (..), ownerRefusal, sudoRefusal, systemRefusal)
 import qualified Nix.Cli.Self.Posix as Posix
 import qualified Nix.Cli.Self.Posix.Daemon as Daemon
 import qualified Nix.Cli.Self.Posix.Plan as Plan
@@ -105,7 +105,7 @@ rootPartOn fate owner say = case systemRefusal os of
     user <- getEffectiveUserID
     pure $
       if user /= 0
-        then Left "--owner is for root: leave it out, and root is asked for where it is needed"
+        then Left ownerRefusal
         else Right (Daemon.rootPart fate owner Nothing say)
 
 handedToRoot audience fate changes say

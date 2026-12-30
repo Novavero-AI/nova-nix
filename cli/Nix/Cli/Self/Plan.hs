@@ -21,6 +21,7 @@ module Nix.Cli.Self.Plan
     systemRefusal,
     underSudo,
     sudoRefusal,
+    ownerRefusal,
 
     -- * What a command says of its plan
     SelfPlan (..),
@@ -136,6 +137,10 @@ sudoRefusal :: Maybe String -> Maybe Text
 sudoRefusal sudoUser
   | underSudo sudoUser = Just "under sudo, run this without sudo, which it asks for itself; or name whose store it is with --owner UID"
   | otherwise = Nothing
+
+-- | Why a run that is not root's does not take @--owner@.
+ownerRefusal :: Text
+ownerRefusal = "--owner is for root: leave it out, and root is asked for where it is needed"
 
 -- | What is where an install goes.
 data Place
