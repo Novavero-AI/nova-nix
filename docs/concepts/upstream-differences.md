@@ -785,9 +785,9 @@ say how a flake is locked, as they lock none for you.
   stays as it was. Its extended attributes are lost, and another hard link to it
   keeps the old entries.
 
-A command that consults the global registry downloads it each time, and fails
-without the network. Upstream keeps the download for `tarball-ttl` seconds, and
-uses what it kept, with a warning, when a later download fails.
+A global registry at a URL is kept for `tarball-ttl` seconds in the download
+cache, and used after that, with a warning, when it cannot be downloaded again.
+Upstream adds it to the store and keeps it there with a root.
 
 ### What nova-nix does not implement
 

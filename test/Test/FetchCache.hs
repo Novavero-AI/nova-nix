@@ -8,6 +8,7 @@ module Test.FetchCache
     testFetchCacheEntries,
     testFetchCacheStorage,
     testFetchCacheHome,
+    testFetchKept,
     testFetchRecordIO,
   )
 where
@@ -20,6 +21,7 @@ import Data.Foldable (traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (isPrefixOf)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isNothing, maybeToList)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -27,10 +29,11 @@ import Data.Word (Word32)
 import Nix.Environment (readOnce)
 import Nix.Eval.IO (runEvalIO)
 import Nix.Eval.Types (MonadEval (lookupFetchCache, writeFetchCache))
-import Nix.Fetch.Cache (Decision (..), DownloadCache (..), Downloaded (..), Entry (..), Key (..), decide, decodeEntry, defaultTarballTtl, downloadCacheName, encodeEntry, entryExpired, keyFileName, lookupEntry, recordEntry, withKeyUrl)
+import Nix.Fetch.Cache (Decision (..), DownloadCache (..), Downloaded (..), Entry (..), KeptFile (..), Key (..), decide, decodeEntry, decodeKept, defaultTarballTtl, downloadCacheName, encodeEntry, encodeKept, entryExpired, keyFileName, lookupEntry, recordEntry, withKeyUrl)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, lazyDownloadCache)
+import Nix.Fetch.Kept (fetchKept)
 import Nix.Hash (bytesToHexText, sha256Digest)
-import Nix.Http (etagBytes, etagFromBytes)
+import Nix.Http (Delivery (..), ETag, Provenance (..), etagBytes, etagFromBytes)
 import Nix.Store.Path (StoreDir (..))
 import qualified System.Directory as Dir
 import qualified System.Environment.Blank as Blank
@@ -55,7 +58,7 @@ genTtl :: QC.Gen Word32
 genTtl = QC.frequency [(1, pure 0), (1, pure maxBound), (6, QC.choose (1, 100000))]
 
 genKey :: QC.Gen Key
-genKey = QC.oneof [FileKey <$> genText <*> genText, TarballKey <$> genText]
+genKey = QC.oneof [FileKey <$> genText <*> genText, TarballKey <$> genText, KeptKey <$> genText]
 
 -- | Text of the characters the parts of a key are told apart by: its
 -- length prefix's digits, the colon after it, and a line break.
@@ -240,6 +243,80 @@ testFetchCacheStorage = do
           pure $ case stored of
             Left _ -> assertEqual "file kept" "a file where the cache's directory would be" still
             Right () -> Fail "expected a failure to write below a file"
+      ]
+
+-- ---------------------------------------------------------------------------
+-- Files the cache holds
+-- ---------------------------------------------------------------------------
+
+-- | A file kept with its bytes: when a request is made, what it asks, and
+-- what stands for a download that fails.
+testFetchKept :: IO [Bool]
+testFetchKept = do
+  putStrLn "fetch/kept"
+  tmpBase <- Dir.getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-fetch-kept"
+      url = "https://example.org/registry.json"
+      moved = "https://example.org/moved.json"
+      cacheIn name = DownloadCache (root </> name) 100
+      holding bytes = KeptFile (Entry 1700000000 (etagFromBytes "\"a\"") (Downloaded (sha256Digest bytes) 0 Nothing)) bytes
+      delivered through etag bytes _ = Right (Delivered (Provenance through (etagFromBytes etag) Nothing) bytes)
+      unchanged etag = maybe (Left "asked about no copy") (\(_, file) -> Right (NotModified file (Provenance (url :| []) (etagFromBytes etag) Nothing)))
+      failing _ = Left "unable to download"
+      -- Fetch at a time, given what the server answers: the bytes, what the
+      -- server was asked, by the validator each request had, and what was
+      -- said.
+      fetchAt cache now answer asked = do
+        requests <- newIORef []
+        said <- newIORef []
+        let download held = answer (held :: Maybe (ETag, KeptFile)) <$ modifyIORef' requests ((etagBytes . fst <$> held) :)
+        outcome <- fetchKept (textLogger (\_ line -> modifyIORef' said (line :)) (const (pure ()))) cache now download asked
+        (,,) outcome <$> readIORef requests <*> readIORef said
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+    sequence
+      [ runTestM "a kept file is decoded as it was encoded, whatever its bytes" . quickCheckPasses $
+          QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) $
+            \bytes -> decodeKept (encodeKept (holding bytes)) == Just (holding bytes),
+        runTestM "a kept file cut short, or with other bytes after its entry, is none" . quickCheckPasses $
+          QC.forAll ((,) . BS.pack <$> QC.listOf1 QC.arbitrary <*> QC.choose (1, 40)) $
+            \(bytes, cut) -> all (isNothing . decodeKept) [BS.dropEnd cut (encodeKept (holding bytes)), encodeKept (holding bytes) <> "x"],
+        runTestM "a file is downloaded once in its ttl, and asked about after it" $ do
+          let cache = Just (cacheIn "ttl")
+          outcomes <-
+            sequence
+              [ fetchAt cache 1000 (delivered (url :| []) "\"a\"" "one") url,
+                fetchAt cache 1100 failing url,
+                fetchAt cache 1101 (unchanged "\"b\"") url,
+                fetchAt cache 1201 failing url,
+                fetchAt cache 1202 (delivered (url :| []) "\"c\"" "two") url,
+                fetchAt cache 1302 failing url
+              ]
+          pure $
+            assertEqual
+              "outcomes"
+              [(Right "one", [Nothing], []), (Right "one", [], []), (Right "one", [Just "\"a\""], []), (Right "one", [], []), (Right "two", [Just "\"b\""], []), (Right "two", [], [])]
+              outcomes,
+        runTestM "an expired file stands for a download that fails, with a warning, and none held does not" $ do
+          let cache = Just (cacheIn "failing")
+          none <- fetchAt cache 1000 failing url
+          _ <- fetchAt cache 1000 (delivered (url :| []) "\"a\"" "one") url
+          expired <- fetchAt cache 5000 failing url
+          again <- fetchAt cache 5001 failing url
+          let held = (Right "one", [Just "\"a\""], ["warning: unable to download; using cached version"])
+          pure (assertEqual "outcomes" [(Left "unable to download", [Nothing], []), held, held] [none, expired, again]),
+        runTestM "a file is kept under each URL it was redirected through" $ do
+          let cache = Just (cacheIn "moved")
+          _ <- fetchAt cache 1000 (delivered (url :| [moved]) "" "one") url
+          found <- traverse (fetchAt cache 1001 failing) [url, moved]
+          pure (assertEqual "found" [(Right "one", [], []), (Right "one", [], [])] found),
+        runTestM "with no cache a file is downloaded each time" $ do
+          outcomes <- traverse (\now -> fetchAt Nothing now (delivered (url :| []) "" "one") url) [1000, 1001]
+          pure (assertEqual "outcomes" [(Right "one", [Nothing], []), (Right "one", [Nothing], [])] outcomes),
+        runTestM "a file that cannot be kept is warned of, and is what was downloaded" $ do
+          Dir.createDirectoryIfMissing True root
+          BS.writeFile (root </> "in the way") ""
+          (outcome, _, said) <- fetchAt (Just (cacheIn "in the way")) 1000 (delivered (url :| []) "" "one") url
+          pure (assertEqual "outcome" (Right "one", [True]) (outcome, map ("warning: cannot update the download cache: " `T.isPrefixOf`) said))
       ]
 
 -- ---------------------------------------------------------------------------
