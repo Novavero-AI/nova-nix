@@ -104,6 +104,7 @@ data CommandName
   | FlakeUpdateCommand
   | FlakeCheckCommand
   | FlakeShowCommand
+  | FlakeMetadataCommand
   | PushCommand
   | StoreAddCommand
   | StoreAddFixedCommand
@@ -209,6 +210,7 @@ commandWords name = case name of
   FlakeUpdateCommand -> ["flake", "update"]
   FlakeCheckCommand -> ["flake", "check"]
   FlakeShowCommand -> ["flake", "show"]
+  FlakeMetadataCommand -> ["flake", "metadata"]
   PushCommand -> ["push"]
   StoreAddCommand -> ["store", "add"]
   StoreAddFixedCommand -> ["store", "add-fixed"]
@@ -657,6 +659,21 @@ command name = case name of
                  Example "Print them as JSON." ("flake" :| ["show", "--json"]) []
                ]
       }
+  FlakeMetadataCommand ->
+    CommandEntry
+      { commandForms =
+          Form "FLAKE" "Print what is known of a flake and its inputs"
+            :| [Form "" "Print it of the working directory's flake"],
+        commandDescription =
+          "Prints the reference of the flake `FLAKE` refers to as the registries give it and as it locks the tree that was fetched, its description, the store path of its tree, its revision, how many revisions led to it and when it was last modified, in this machine's time zone, as `nix flake metadata` does. A fingerprint follows, which two flakes have in common only where their outputs are the same, and then the inputs as a tree, each with the reference it is locked to and the time of that in UTC. With `--json` it prints all that as an object, with the lock file in it."
+            :| [ "A line is left out where there is nothing to say: a flake that is not locked, as a Git work tree with changes, has no locked reference, and one whose lock file has an input that is not locked has no fingerprint. Nothing of the outputs is evaluated.",
+                 noNixConfig,
+                 flakeInputsUse
+               ],
+        commandExamples =
+          Example "Print what is known of the working directory's flake." ("flake" :| ["metadata"]) []
+            :| [Example "Print the revision that a branch is at, and the rest, as JSON." ("flake" :| ["metadata", "github:NixOS/patchelf", "--json"]) []]
+      }
   PushCommand ->
     CommandEntry
       { commandForms =
@@ -1096,7 +1113,15 @@ flakeLockSettings = "The experimental feature `flakes` has to be on. The setting
 
 -- | What the commands that evaluate a flake as a whole do with its lock file.
 flakeUse :: Text
-flakeUse = "The experimental feature `flakes` has to be on. The flake is evaluated purely unless `--impure` is given. An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. " <> lockFileKept
+flakeUse = flakesFeatureNeeded <> " The flake is evaluated purely unless `--impure` is given. " <> inputsLocked
+
+-- | What those do that evaluate nothing of the flake.
+flakeInputsUse :: Text
+flakeInputsUse = flakesFeatureNeeded <> " " <> inputsLocked
+
+-- | What a command that uses a flake does with an input that is not locked.
+inputsLocked :: Text
+inputsLocked = "An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. " <> lockFileKept
 
 -- | When a command that uses a flake does not write a lock file that has to
 -- change.
@@ -1107,6 +1132,10 @@ lockFileKept = "With an input that is not locked, such as a Git work tree with c
 -- and with the flags for it, which scripts give every command on a flake.
 noNixConfig :: Text
 noNixConfig = "What the flake asks for in its `nixConfig` is not used. `--accept-flake-config` and `--no-accept-flake-config` are taken and have no effect."
+
+-- | What every command on a flake needs.
+flakesFeatureNeeded :: Text
+flakesFeatureNeeded = "The experimental feature `flakes` has to be on."
 
 -- | How a command reads a target that names an output of a flake, for one that
 -- wants a package.
@@ -1395,9 +1424,9 @@ flag name = case name of
   OutputLockFileFlag ->
     long "output-lock-file" (Just "FILE") "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not" takingFlakes
   NoUpdateLockFileFlag ->
-    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeCheckCommand, FlakeShowCommand, ProfileAddCommand]))
+    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, ProfileAddCommand]))
   NoWriteLockFileFlag ->
-    long "no-write-lock-file" Nothing "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it" evaluatingAny
+    long "no-write-lock-file" Nothing "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it" usingFlakes
   NoBuildFlag ->
     long "no-build" Nothing "Build no check" flakeCheckOnly
   AllSystemsFlag ->
@@ -1527,7 +1556,7 @@ flag name = case name of
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->
-    long "json" Nothing "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, or the report or the flake's outputs in place of their lines" jsonCommands
+    long "json" Nothing "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, or what the others say in place of their lines" jsonCommands
   PrettyFlag ->
     long "pretty" Nothing "Indent the JSON the command prints, as when stdout is a terminal: all of `derivation show`'s output, and what `--json` prints for the others" prettyCommands
   NoPrettyFlag ->
@@ -1545,7 +1574,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1565,13 +1594,15 @@ flag name = case name of
     derivationShowOnly = CommandFlag (DerivationShowCommand :| [])
     daemonOnly = CommandFlag (DaemonCommand :| [])
     -- The commands that print JSON with --json.
-    jsonCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, FlakeShowCommand, ProfileListCommand])
+    jsonCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, FlakeShowCommand, FlakeMetadataCommand, ProfileListCommand])
     -- Those, and the command that prints JSON whatever it is asked.
-    prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, FlakeShowCommand, ProfileListCommand])
+    prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, FlakeShowCommand, FlakeMetadataCommand, ProfileListCommand])
     -- The commands that evaluate a target, or an attribute of it.
     evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- Those that evaluate, or write a flake's lock file.
-    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, ProfileAddCommand])
+    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, ProfileAddCommand])
+    -- Those that lock a flake to use it.
+    usingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, ProfileAddCommand])
     -- Those that evaluate a target or a flake's outputs.
     evaluatingAny = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, ProfileAddCommand])
     flakeOutputs = CommandFlag (FlakeCheckCommand :| [FlakeShowCommand])

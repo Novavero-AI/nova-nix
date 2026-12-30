@@ -996,6 +996,42 @@
       ]
     },
     {
+      "description": "Prints the reference of the flake `FLAKE` refers to as the registries give it and as it locks the tree that was fetched, its description, the store path of its tree, its revision, how many revisions led to it and when it was last modified, in this machine's time zone, as `nix flake metadata` does. A fingerprint follows, which two flakes have in common only where their outputs are the same, and then the inputs as a tree, each with the reference it is locked to and the time of that in UTC. With `--json` it prints all that as an object, with the lock file in it.\n\nA line is left out where there is nothing to say: a flake that is not locked, as a Git work tree with changes, has no locked reference, and one whose lock file has an input that is not locked has no fingerprint. Nothing of the outputs is evaluated.\n\nWhat the flake asks for in its `nixConfig` is not used. `--accept-flake-config` and `--no-accept-flake-config` are taken and have no effect.\n\nThe experimental feature `flakes` has to be on. An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. With an input that is not locked, such as a Git work tree with changes, the file is not written, with a warning, unless `--allow-dirty-locks` is given. A flake that has no place for the file, such as one on GitHub or in the store, is refused where the file would have to change, unless a flag such as `--no-write-lock-file` or `--output-lock-file` keeps it from being written there.",
+      "examples": [
+        {
+          "arguments": [
+            "flake",
+            "metadata"
+          ],
+          "command": "nova-nix flake metadata",
+          "description": "Print what is known of the working directory's flake.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "flake",
+            "metadata",
+            "github:NixOS/patchelf",
+            "--json"
+          ],
+          "command": "nova-nix flake metadata github:NixOS/patchelf --json",
+          "description": "Print the revision that a branch is at, and the rest, as JSON.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix flake metadata",
+      "synopsis": [
+        {
+          "summary": "Print what is known of a flake and its inputs",
+          "usage": "nova-nix flake metadata FLAKE"
+        },
+        {
+          "summary": "Print it of the working directory's flake",
+          "usage": "nova-nix flake metadata"
+        }
+      ]
+    },
+    {
       "description": "Copies the closure of each `PATH`, or with `--all` every valid path except derivations, to the binary cache at `URL`. A `PATH` is a store path, in full or as its base name; a derivation is refused, since a binary cache serves outputs. Paths the cache already holds are skipped, and every NAR is in place before any narinfo announces it. A narinfo carries the signatures the store holds of its path, and the path's content address, as the narinfo upstream's `nix copy` writes does; a signature whose key name is not UTF-8 is left out, with a warning, where upstream writes the name's bytes. An `http://` or `https://` `URL` is a nova-cache server, which adds its own signature to what it receives, and a narinfo is read back to check that the server signed it. A `file://` `URL` names a directory, which gets the layout upstream's `nix copy --to file://` writes, so that any web server can serve it and a substituter can read it through the same `URL`: `nix-cache-info`, a narinfo for each path, signed with the secret key in `--secret-key-file`, and the NARs under `nar/`. The key file is one `key generate-secret` writes, or upstream's `nix key generate-secret` or `nix-store --generate-binary-cache-key`, and a substituter of the cache trusts the public key `key convert-secret-to-public` prints for it. It prints how many paths it pushed and how many the cache already held. Through a daemon (see `--store`) each path's references, NAR hash, deriver, signatures and content address are the daemon's, and its files are read from the store's directory, as upstream's client of a daemon on the same machine reads them.",
       "examples": [
         {
@@ -2681,6 +2717,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Use the settings a flake asks for in its `nixConfig` without asking, as `accept-flake-config = true` does",
@@ -2704,6 +2741,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Ask about the settings a flake asks for, as `accept-flake-config = false` does",
@@ -2727,6 +2765,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at",
@@ -2750,6 +2789,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Take each input of the flake `FLAKE` refers to, by its name, for what that flake locks it to, before any flake registry is looked at",
@@ -2784,6 +2824,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Lock the input at the path `INPUT`, such as `nixpkgs` or `home-manager/nixpkgs`, to what `FLAKE` refers to in place of what its flake says. `flake lock` and `flake update` write that to the lock file, which keeps it until the input is updated; any other command uses it for itself and writes no lock file",
@@ -2807,6 +2848,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Read `FILE` in place of the flake's `flake.lock`; it needs the setting `allow-dirty`",
@@ -2830,6 +2872,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not",
@@ -2852,6 +2895,7 @@
         "nova-nix flake lock",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on",
@@ -2873,6 +2917,7 @@
         "nova-nix derivation show",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it",
@@ -2964,6 +3009,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Commit the lock file, and nothing else, when it was written in a Git work tree; `commit-lock-file-summary` gives the summary",
@@ -2987,6 +3033,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Write a lock file with an input that is not locked but has a NAR hash, such as a Git work tree with changes, as `allow-dirty-locks = true` does",
@@ -3010,6 +3057,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Write no such lock file, as `allow-dirty-locks = false` does",
@@ -3075,6 +3123,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile add"
       ],
       "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
@@ -3811,9 +3860,10 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile list"
       ],
-      "description": "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, or the report or the flake's outputs in place of their lines",
+      "description": "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, or what the others say in place of their lines",
       "name": "--json",
       "spellings": [
         "--json"
@@ -3826,6 +3876,7 @@
         "nova-nix trust",
         "nova-nix derivation show",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile list"
       ],
       "description": "Indent the JSON the command prints, as when stdout is a terminal: all of `derivation show`'s output, and what `--json` prints for the others",
@@ -3841,6 +3892,7 @@
         "nova-nix trust",
         "nova-nix derivation show",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix profile list"
       ],
       "description": "Print the JSON the command prints on one line, as when stdout is not a terminal: all of `derivation show`'s output, and what `--json` prints for the others",
@@ -3930,6 +3982,7 @@
         "nova-nix flake update",
         "nova-nix flake check",
         "nova-nix flake show",
+        "nova-nix flake metadata",
         "nova-nix push",
         "nova-nix store add",
         "nova-nix store add-fixed",

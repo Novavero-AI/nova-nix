@@ -13,6 +13,7 @@ module Command.NamedFlake
     readNamedFlake,
     settleFlake,
     openNamedFlake,
+    fetchedFor,
     registriesFor,
   )
 where
@@ -32,12 +33,12 @@ import Nix.Eval.IO (EvalIO, SessionFetches, adoptFetches, noFetches, sessionFetc
 import Nix.Eval.Policy (ForgeArchives (..), hostPathRules)
 import Nix.ExperimentalFeature (flakesFeature, requireFeature)
 import Nix.Fetch.Attrs (AttrValue (..))
-import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..))
+import Nix.Fetch.Input (FetchedInput, Input (..), InputContext (..), Scheme (..))
 import Nix.Fetch.Url (runChecked)
 import Nix.Flake.Directory (FlakeSearch, Remark (..), parseFlakeRefIn)
 import Nix.Flake.File (FlakeFile (..), FlakeSetting (..))
 import Nix.Flake.Look (lookAtPath)
-import Nix.Flake.Open (OpenFlake (..), fetchFlake, flakeSettings, throughRegistries)
+import Nix.Flake.Open (FlakeLocation (..), OpenFlake (..), TreeOrigin (..), fetchFlake, flakeSettings, throughRegistries)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString)
 import Nix.Flake.Registry (RegistryUse (..))
 import Nix.Flake.Settings (AcceptSettings (..), AskedSetting (..), askedSettings)
@@ -121,6 +122,12 @@ openNamedFlake named = do
   adoptFetches (nfFetches named)
   registries <- registriesFor AllRegistries <$> evalPolicy
   throughRegistries registries (nfResolved named) >>= fetchFlake
+
+-- | What a flake that was opened was fetched for, and what the fetch gave.
+fetchedFor :: NamedFlake -> OpenFlake -> EvalIO (FlakeRef, FetchedInput)
+fetchedFor named flake = case flOrigin (ofLocation flake) of
+  FetchedFor ref fetched -> pure (ref, fetched)
+  FoundInStore _ -> throwEvalError ("flake '" <> nfShown named <> "' was not fetched")
 
 -- | The registries a command looks a reference up in, of those that hold for
 -- who gives it: none where the @use-registries@ setting is off.  Unlike an

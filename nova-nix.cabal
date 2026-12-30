@@ -589,6 +589,7 @@ library cli
     Nix.Cli.Flake
     Nix.Cli.FlakeOutputs
     Nix.Cli.FlakeSettings
+    Nix.Cli.FlakeTrees
     Nix.Cli.JsonLayout
     Nix.Cli.Locking
     Nix.Cli.Missing
@@ -682,6 +683,7 @@ executable nova-nix
   other-modules:
     Command.Flake
     Command.FlakeCheck
+    Command.FlakeMetadata
     Command.FlakeShow
     Command.Locking
     Command.NamedFlake
@@ -723,6 +725,7 @@ executable nova-nix
     -- SQLError, which the library's store raises.
     , sqlite-simple       >= 0.4.19 && < 0.4.20
     , text                >= 2.0 && < 2.2
+    , time                >= 1.9 && < 1.17
 
 -- ---------------------------------------------------------------------------
 -- Sandbox helper: the program every sandboxed build runs through.  Its
