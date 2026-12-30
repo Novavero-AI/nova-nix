@@ -26,7 +26,7 @@ import qualified Nix.Cli.Self.Windows.InstallPlan as Plan
 #else
 import Data.Bifunctor (bimap)
 import Data.Maybe (isJust)
-import Nix.Cli.Self.Plan (Asked (..), Audience (..), EncryptAsked (..), Prepared (..), Scope (..), StorePart (..), refusedWith, sudoRefusal, systemRefusal)
+import Nix.Cli.Self.Plan (Audience (..), EncryptAsked (..), Prepared (..), Scope (..), StorePart (..), refusedWith, sudoRefusal, systemRefusal)
 import qualified Nix.Cli.Self.Posix as OneUser
 import qualified Nix.Cli.Self.Posix.DaemonInstall as DaemonInstall
 import qualified Nix.Cli.Self.Posix.Install as Posix
@@ -124,7 +124,7 @@ storePartOn part owner say
       SetUpStore asked -> Volumes.setUpSteps nix asked facts
       TakeDownStore -> Volumes.removeSteps nix facts
 
-rootInstallOn asked version settings owner say = case systemRefusal os (ToInstall (WholeInstall EveryUser)) of
+rootInstallOn asked version settings owner say = case systemRefusal os of
   Just why -> pure (Left why)
   Nothing
     | asked == EncryptAnyway, os /= "darwin" -> pure (Left encryptElsewhere)
@@ -135,7 +135,7 @@ rootInstallOn asked version settings owner say = case systemRefusal os (ToInstal
           else Right <$> DaemonInstall.rootPart asked version settings owner say
 
 handedToRoot scope say
-  | scope /= WholeInstall EveryUser || isJust (systemRefusal os (ToInstall scope)) = pure Nothing
+  | scope /= WholeInstall EveryUser || isJust (systemRefusal os) = pure Nothing
   | otherwise = do
       user <- User.getEffectiveUserID
       if user == 0
@@ -149,7 +149,7 @@ handedToRoot scope say
                       OneUser.runAsRoot common (arguments <> ["--owner", show user])
                 )
 
-installOn scope asked version say _ settings = case systemRefusal os (ToInstall scope) of
+installOn scope asked version say _ settings = case systemRefusal os of
   Just why -> pure (Left why)
   Nothing
     | asked == EncryptAnyway, os /= "darwin" -> pure (Left encryptElsewhere)

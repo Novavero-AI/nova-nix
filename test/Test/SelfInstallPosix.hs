@@ -18,7 +18,6 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Version (makeVersion)
 import Nix.Cli.Exchange (InstallState (..), ProgramFound (..))
-import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), Scope (..), SelfPlan (..), systemRefusal)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, installPlan, planNotes, planSteps, selfPlan)
 import Nix.Cli.Self.Posix.VolumePlan (VolumeWork (..))
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), ZshReads (..), installerLine, installerLines, startupFiles, withInstallerLine, withoutInstallerLines)
@@ -33,6 +32,7 @@ import Data.List (sort)
 import qualified Data.Text as T
 import Data.Traversable (for)
 import Nix.Cli.Release (releaseContents, releaseRequired)
+import Nix.Cli.Self.Plan (Audience (..), Place (..), Scope (..), SelfPlan (..), systemRefusal)
 import qualified Nix.Cli.Self.Plan as Shared
 import qualified Nix.Cli.Self.Posix as Uninstall
 import qualified Nix.Cli.Self.Posix.Install as Install
@@ -48,6 +48,7 @@ import qualified System.Posix.User as User
 import System.Process (CreateProcess (env), proc, readCreateProcess)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 #else
+import Nix.Cli.Self.Plan (Place (..), SelfPlan (..), systemRefusal)
 import Test.Harness (allFailures, assertEqual, quickly, runTest, runTestM)
 #endif
 
@@ -204,13 +205,8 @@ testSelfInstallPosix = do
                 alone "u" ["v"] accounts,
                 alone "u" [] (("w", 5) : accounts)
               ],
-      runTest "Linux and macOS are served, for one user and for every user" $
-        assertEqual
-          "refused"
-          [False, False, False, False, False, True, True]
-          [ isJust (systemRefusal system (ToInstall scope))
-          | (system, scope) <- [("linux", WholeInstall OneUser), ("linux", StoreOnly), ("linux", WholeInstall EveryUser), ("darwin", WholeInstall OneUser), ("darwin", StoreOnly), ("freebsd", StoreOnly), ("freebsd", WholeInstall EveryUser)]
-          ],
+      runTest "Linux and macOS are served, and no other POSIX system" $
+        assertEqual "refused" [False, False, True] (map (isJust . systemRefusal) ["linux", "darwin", "freebsd"]),
       runTest "whose a node is" $
         let node = Node
             judged = flawOf 1

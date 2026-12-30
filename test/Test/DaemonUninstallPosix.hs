@@ -546,7 +546,7 @@ testDaemonUninstallPosixIO = do
         twice <- foundRecord <$> lookedFor places
         pure $
           assertEqual "records" [NoRecord, RecordedRemoving, NoRecord] [linked, written, twice]
-            `andThen` assertEqual "bytes" "/nix is root's for the nova-nix daemon; install.sh --uninstall --daemon gives it back\nstate=removing\n" bytes
+            `andThen` assertEqual "bytes" "/nix is root's for the nova-nix daemon; nova-nix self uninstall --daemon gives it back\nstate=removing\n" bytes
             `andThen` assertEqual "outside" "x" outside,
       runTestM "the program and a startup file that names it are found" $ onFolder $ \base -> do
         install base

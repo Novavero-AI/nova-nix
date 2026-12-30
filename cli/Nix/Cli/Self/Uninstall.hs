@@ -27,7 +27,7 @@ import qualified Nix.Cli.Self.Windows.Plan as Plan
 #else
 import Data.Bifunctor (bimap)
 import Data.Maybe (isJust)
-import Nix.Cli.Self.Plan (Asked (..), Audience (..), Prepared (..), StoreFate (..), sudoRefusal, systemRefusal)
+import Nix.Cli.Self.Plan (Audience (..), Prepared (..), StoreFate (..), sudoRefusal, systemRefusal)
 import qualified Nix.Cli.Self.Posix as Posix
 import qualified Nix.Cli.Self.Posix.Daemon as Daemon
 import qualified Nix.Cli.Self.Posix.Plan as Plan
@@ -77,7 +77,7 @@ selfDeleteFinish = Windows.finishSelfDelete
 
 #else
 
-uninstallOn audience fate say = case systemRefusal os (ToUninstall audience) of
+uninstallOn audience fate say = case systemRefusal os of
   Just why -> pure (Left why)
   Nothing -> case audience of
     EveryUser -> do
@@ -99,7 +99,7 @@ uninstallOn audience fate say = case systemRefusal os (ToUninstall audience) of
       let planned = bimap Plan.refusedLines Plan.selfPlan . Plan.uninstallPlan fate
       fmap (\machine -> Prepared machine fate planned) <$> Posix.thisMachine say
 
-rootPartOn fate owner say = case systemRefusal os (ToUninstall EveryUser) of
+rootPartOn fate owner say = case systemRefusal os of
   Just why -> pure (Left why)
   Nothing -> do
     user <- getEffectiveUserID
@@ -109,7 +109,7 @@ rootPartOn fate owner say = case systemRefusal os (ToUninstall EveryUser) of
         else Right (Daemon.rootPart fate owner Nothing say)
 
 handedToRoot audience fate changes say
-  | audience == OneUser || isJust (systemRefusal os (ToUninstall audience)) = pure Nothing
+  | audience == OneUser || isJust (systemRefusal os) = pure Nothing
   | otherwise = do
       user <- getEffectiveUserID
       if user == 0 then pure Nothing else Just <$> Daemon.userPart fate changes say
