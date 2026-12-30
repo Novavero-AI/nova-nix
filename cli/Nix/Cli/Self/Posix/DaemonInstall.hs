@@ -41,7 +41,7 @@ import Nix.Cli.Release (releaseName, saysRelease)
 import Nix.Cli.Self.Plan (EncryptAsked, Prepared (..), carryOnText, refusedWith)
 import qualified Nix.Cli.Self.Posix as OneUser
 import qualified Nix.Cli.Self.Posix.Daemon as Uninstall
-import Nix.Cli.Self.Posix.DaemonInstallPlan
+import Nix.Cli.Self.Posix.DaemonInstallPlan (Found (..), RootPlan (..), StartupFound (..), Step (..), rootPlan, rootSelfPlan, startupChange, startupWritten)
 import Nix.Cli.Self.Posix.DaemonPlan (SystemFile (..), systemFile)
 import Nix.Cli.Self.Posix.Files (attempt)
 import Nix.Cli.Self.Posix.Plan (insideStore)

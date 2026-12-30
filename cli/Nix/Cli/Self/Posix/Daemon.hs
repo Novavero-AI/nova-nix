@@ -38,7 +38,7 @@ import qualified Nix.Cli.Daemon.Posix.Plan as DaemonPlan
 import Nix.Cli.Exchange (programEntry)
 import Nix.Cli.Self.Plan (Prepared (..), StoreFate (..), refusedWith)
 import qualified Nix.Cli.Self.Posix as OneUser
-import Nix.Cli.Self.Posix.DaemonPlan
+import Nix.Cli.Self.Posix.DaemonPlan (FileFound (..), Found (..), StateBy (..), Step (..), SystemFile (..), VolumeFound (..), everyUserInstall, fileFound, rootPlan, rootSelfPlan, systemFile, systemLines)
 import Nix.Cli.Self.Posix.Files (attempt, kindAt, statusAt)
 import qualified Nix.Cli.Self.Posix.Volume as Volume
 import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes

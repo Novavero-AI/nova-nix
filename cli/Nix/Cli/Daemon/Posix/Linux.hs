@@ -19,9 +19,9 @@ import Data.Maybe (catMaybes, isJust, isNothing)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
-import Nix.Cli.Daemon.Posix.Host
-import Nix.Cli.Daemon.Posix.InstallPlan
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.Host (Accounts (..), Host (..), Places (..), findProgram, runProgram, succeeding, systemAccounts, systemStartup)
+import Nix.Cli.Daemon.Posix.InstallPlan (Platform (..), unitText)
+import Nix.Cli.Daemon.Posix.Plan (Convention (..), ServiceFile (..), Should (..), buildGroupName, buildUserId, buildUserName, buildUserNote, buildUserNumbers, linuxConvention, mountInfo)
 import Nix.Cli.Exchange (posixDaemonUnit)
 import Nix.Cli.Self.Posix.Files (statusAt)
 import Nix.Store.Metadata (removableAttributes, removeExtendedAttributes)

@@ -21,7 +21,7 @@ import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32)
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.Plan (Convention (..), Found (..), Group (..), NixDir (..), Owner (..), Record (..), Refusal (..), ServiceFile (..), Step (..), Survey (..), buildGroupName, buildUserId, buildUserName, buildUserNumbers, covers, isOurAccount, poolDirIn, recordIn, socketDirIn, stateDirIn, storeIn, varDirIn)
 import System.FilePath.Posix (takeDirectory, takeFileName)
 
 -- | What the machine is, as far as it decides whether it can have a daemon.

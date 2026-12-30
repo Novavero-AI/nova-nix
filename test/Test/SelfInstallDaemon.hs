@@ -24,7 +24,7 @@ import qualified Nix.Cli.Daemon.Posix.InstallPlan as Daemon
 import qualified Nix.Cli.Daemon.Posix.Plan as Daemon
 import Nix.Cli.Exchange (InstallState (..), ProgramFound (..))
 import Nix.Cli.Self.Plan (Confirmation (..), DaemonPart (..), EncryptAsked (..), Place (..), sudoRefusal)
-import Nix.Cli.Self.Posix.DaemonInstallPlan
+import Nix.Cli.Self.Posix.DaemonInstallPlan (Found (..), RootPlan (..), StartupFound (..), Step (..), rootPlan, startupChange, startupWritten)
 import Nix.Cli.Self.Posix.DaemonPlan (systemFile, systemLines)
 import Nix.Cli.Self.StartupFile (withoutLines)
 import Nix.Profile.Generation (Changes (..))

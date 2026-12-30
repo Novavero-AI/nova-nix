@@ -59,7 +59,7 @@ import Nix.Expr.ParsedString (plainStringBytes)
 import Nix.Expr.Print (printSrcPos, printSymbol)
 import Nix.Expr.Show (assertion, selection)
 import Nix.Expr.Types
-import Nix.Parser.Internal
+import Nix.Parser.Internal (Parser (..), SymbolPlace, advance, atEnd, currentPos, deeperError, expect, expectIdent, failAs, failWithError, match, parseError, peek, peekMaybe, peekSecond, recordName, showToken, sourceBetween, symbolPlace, tryParserKeepError, warn)
 import Nix.Parser.Lexer (Token (..))
 import Nix.Parser.ParseError (ParseError (..))
 import Nix.Parser.ParseWarning (ParseWarning (..))

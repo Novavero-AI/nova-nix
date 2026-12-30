@@ -16,10 +16,10 @@ import qualified Data.ByteString as BS
 import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
 import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), SelfPlan (..), StoreFate (..), systemRefusal)
-import Nix.Cli.Self.Posix.Plan
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), ZshReads (..), installerLine, installerLines, startupFiles, strayLines, withoutInstallerLines)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
+import Nix.Cli.Self.Posix.Plan (Found (..), NixRoot (..), Refusal (..), Step (..), VolumeRemoval (..), VolumeUse (..), describeStep, insideStore, placeOf, planNotes, planSteps, refusalText, selfPlan, takesStore, uninstallPlan)
 import Control.Exception (IOException, bracket, try)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
@@ -38,6 +38,7 @@ import qualified System.Posix.Temp as Temp
 import qualified System.Posix.User as User
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 #else
+import Nix.Cli.Self.Posix.Plan (Found (..), NixRoot (..), Refusal (..), Step (..), VolumeRemoval (..), VolumeUse (..), describeStep, insideStore, placeOf, planSteps, selfPlan, takesStore, uninstallPlan)
 import Test.Harness (allFailures, assertEqual, quickly, runTest, runTestM)
 #endif
 

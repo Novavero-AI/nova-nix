@@ -30,9 +30,9 @@ import Foreign.C.Types (CInt (..), CSize (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
-import Nix.Cli.Daemon.Posix.Host
-import Nix.Cli.Daemon.Posix.InstallPlan
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.Host (Host (..), Places (..), runProgram, systemAccounts, systemStartup)
+import Nix.Cli.Daemon.Posix.InstallPlan (Platform (..), darwinPlist, darwinScript)
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Convention (..), ServiceFile (..), buildGroupName, buildUserId, buildUserName, buildUserNote, buildUserNumbers, macConvention)
 import Nix.Cli.Exchange (darwinDaemonLabel, darwinDaemonPlist)
 import Nix.Cli.Self.Plan (EncryptAsked (..), refusedWith)
 import Nix.Cli.Self.Posix.Files (statusAt)

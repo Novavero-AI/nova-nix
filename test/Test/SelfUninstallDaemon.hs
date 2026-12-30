@@ -18,7 +18,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Nix.Cli.Daemon.Posix.Plan as Daemon
 import Nix.Cli.Self.Plan (StoreFate (..))
-import Nix.Cli.Self.Posix.DaemonPlan
+import Nix.Cli.Self.Posix.DaemonPlan (FileFound (..), Found (..), RootPlan (..), StateBy (..), Step (..), SystemFile (..), VolumeFound (..), fileFound, rootPlan, systemFile, systemLines)
 import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import qualified Test.DaemonUninstallPosix as Model
 import qualified Test.QuickCheck as QC
