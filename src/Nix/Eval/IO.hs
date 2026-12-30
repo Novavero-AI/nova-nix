@@ -339,7 +339,7 @@ import Nix.Fetch.Download
   )
 import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
 import Nix.Fetch.Forge (Commit, ForgeRepository, archiveUrl, commitFromDigest, commitRevision, forgeCredential, forgeRepository, refCommit)
-import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TarballUrl, TreeRequirement (..), heldToFinal, inputFromUrl, inputName, inputNarHash, inputRev, isFinalInput, narHashText, notFinalInput, tarballParsedUrl, tarballUrl, tarballUrlText)
+import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TarballUrl, TreeRequirement (..), hashesTree, heldToFinal, inputFromUrl, inputName, inputNarHash, inputRev, isFinalInput, narHashText, notFinalInput, tarballParsedUrl, tarballUrl, tarballUrlText)
 import Nix.Fetch.Kept (fetchKept)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (Checked, Leniency (..), isZipUrl, parseUrl, refuse, resolvePseudoUrl, runChecked)
@@ -1224,7 +1224,7 @@ settledInput shown input digest found = do
           throwOutside ("'rev' attribute mismatch in input '" <> named <> "', expected " <> bytesToHexText (snd rev))
       pure found
   where
-    hashed = inputScheme input `elem` [Just SchemeTarball, Just SchemeFile]
+    hashed = hashesTree input
     withNarHash given hash = given {inputAttrs = Map.insert "narHash" (AttrString (narHashText hash)) (inputAttrs given)}
 
 -- | The name an input's tree is stored under, as text.

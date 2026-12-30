@@ -1804,6 +1804,43 @@
       ]
     },
     {
+      "description": "Maps the flake reference `FLAKE-REF` to the version of a flake that it names now, or that `TO` names, as `nix registry pin` does, in place of what the registry mapped it to. The reference is looked up in every registry, as `registry resolve` looks it up, and not in a file that `--registry` names. The flake is fetched, so a branch becomes the revision it is at, and a tarball or a file gets its hash. The entry goes last, as `registry add` puts it, so one for `nixpkgs` that is there already hides a pin of `nixpkgs/BRANCH`. To move a `FLAKE-REF` that is pinned in the user's registry to a newer version, name the flake with `TO`, or take the entry out with `registry remove` first: by itself it names the pinned version. While it is pinned to a flake of GitHub, GitLab or SourceHut, `FLAKE-REF/BRANCH` is refused unless that branch is at the pinned revision, and while it is pinned to a Git repository, `FLAKE-REF/BRANCH` is the pinned version too. A flake at a path, and a Git work tree with changes that are not committed, have no revision and are not pinned, and the command warns that the flake is not locked: the entry names what is there, and a work tree's is refused once the repository has another commit. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`. The file is `registry.json` beside the user's `nix.conf`, made with its directory where there is none, or the one `--registry` names, and is replaced whole. Its entries are kept, and what else it holds is not, as upstream keeps nothing else. Where two commands change it at the same time, one of the changes can be lost. A file that does not hold a registry, or has an entry that cannot be read, is refused and left as it is, where upstream writes over it.",
+      "examples": [
+        {
+          "arguments": [
+            "registry",
+            "pin",
+            "nixpkgs"
+          ],
+          "command": "nova-nix registry pin nixpkgs",
+          "description": "Have `nixpkgs` name the revision that its branch is at.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "registry",
+            "pin",
+            "nixpkgs",
+            "github:NixOS/nixpkgs/nixos-unstable"
+          ],
+          "command": "nova-nix registry pin nixpkgs github:NixOS/nixpkgs/nixos-unstable",
+          "description": "Have it name the revision that another branch is at.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix registry pin",
+      "synopsis": [
+        {
+          "summary": "Have a flake reference name what it names now, in the user's registry",
+          "usage": "nova-nix registry pin FLAKE-REF"
+        },
+        {
+          "summary": "Have it name what another flake reference names now",
+          "usage": "nova-nix registry pin FLAKE-REF TO"
+        }
+      ]
+    },
+    {
       "description": "Prints what each flake reference names on a line, as `nix registry resolve` does: the first entry that maps the reference replaces it, and the search starts again until none does. A branch or a revision the reference has and the entry does not is kept, so with `nixpkgs` mapped to `github:NixOS/nixpkgs`, `nixpkgs/nixos-unstable` is `github:NixOS/nixpkgs/nixos-unstable`. A flake ID that no registry maps is refused. The flake is not fetched. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL, and kept as `tarball-ttl` says. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
       "examples": [
         {
@@ -2552,7 +2589,7 @@
         "name": "experimental-features"
       },
       {
-        "description": "The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` is given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads and keeps as `tarball-ttl` says, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
+        "description": "The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` and `registry pin` are given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads and keeps as `tarball-ttl` says, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
         "flag": null,
         "name": "flake-registry"
       },
@@ -3119,7 +3156,8 @@
         "nova-nix flake clone",
         "nova-nix flake init",
         "nova-nix flake new",
-        "nova-nix profile add"
+        "nova-nix profile add",
+        "nova-nix registry pin"
       ],
       "description": "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at",
       "name": "--override-flake",
@@ -3560,6 +3598,7 @@
         "nova-nix registry list",
         "nova-nix registry add",
         "nova-nix registry remove",
+        "nova-nix registry pin",
         "nova-nix registry resolve"
       ],
       "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference, as the `registry` commands do",
@@ -4210,7 +4249,8 @@
       "argument": "PATH",
       "commands": [
         "nova-nix registry add",
-        "nova-nix registry remove"
+        "nova-nix registry remove",
+        "nova-nix registry pin"
       ],
       "description": "Change the registry file at `PATH`, relative to the working directory, in place of the user's registry",
       "name": "--registry",
@@ -4485,6 +4525,7 @@
         "nova-nix registry list",
         "nova-nix registry add",
         "nova-nix registry remove",
+        "nova-nix registry pin",
         "nova-nix registry resolve",
         "nova-nix key generate-secret",
         "nova-nix key convert-secret-to-public",

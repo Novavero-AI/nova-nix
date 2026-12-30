@@ -694,7 +694,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
     CmdProfileRollback selection to changes -> chosenStore >>= \store -> profileRollbackCommand config opts store selection to changes
     CmdProfileWipeHistory selection olderThan changes -> chosenStore >>= \store -> profileWipeHistoryCommand config opts store selection olderThan changes
-    CmdRegistry asked -> registryAccess opts config chosenStore >>= (`registryCommand` asked) >>= either failError pure
+    CmdRegistry asked -> registryAccess opts config chosenStore openings dataDir >>= (`registryCommand` asked) >>= either failError pure
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     -- The daemon serves what is configured: of its own command line it takes

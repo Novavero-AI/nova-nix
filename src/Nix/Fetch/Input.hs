@@ -48,6 +48,8 @@ module Nix.Fetch.Input
     -- * Fetched inputs
     FetchedInput (..),
     lockedInput,
+    hashesTree,
+    foundInput,
 
     -- * What an input names
     inputRelativePath,
@@ -753,6 +755,19 @@ data FetchedInput = FetchedInput
 -- | A fetched input as a lock file names it: with the NAR hash of its tree.
 lockedInput :: FetchedInput -> Input
 lockedInput fetched = input {inputAttrs = Map.insert "narHash" (AttrString (narHashText (fetchedNarHash fetched))) (inputAttrs input)}
+  where
+    input = fetchedInput fetched
+
+-- | Whether the fetch of an input finds out the NAR hash of its tree, as
+-- upstream's fetch of a tarball and of a file does and no other.
+hashesTree :: Input -> Bool
+hashesTree input = inputScheme input `elem` [Just SchemeTarball, Just SchemeFile]
+
+-- | A fetched input as its fetch leaves it, final: with the NAR hash of its
+-- tree where the fetch finds that out ('hashesTree'), and otherwise with the one
+-- it was given, if it was.
+foundInput :: FetchedInput -> Input
+foundInput fetched = finalInput (if hashesTree input then lockedInput fetched else input)
   where
     input = fetchedInput fetched
 
