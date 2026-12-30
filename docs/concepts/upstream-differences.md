@@ -708,8 +708,10 @@ so these are stricter than upstream's:
 In what `flake check` says and in the lines of `flake show`, a control character
 in an attribute's name, a description or a template's path is written as an
 escape such as `\u001b`, where upstream writes most of them to a terminal as they
-are. A flake could otherwise change the terminal, or make a line that looks like
-one of the command's own. JSON is written as upstream writes it.
+are, and so is a character that ends a line or sets the direction of text. A
+flake could otherwise change the terminal, show a name in another order than it
+has, or make a line that looks like one of the command's own. JSON is written as
+upstream writes it.
 
 `flake check` goes on after a failure where `--keep-going` is given. Upstream
 also reads the setting `keep-going` from `nix.conf`.

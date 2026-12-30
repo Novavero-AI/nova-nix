@@ -66,11 +66,11 @@ import qualified Data.Text as T
 import Data.Time (showGregorian, utctDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Nix.ErrorText (escapedControls)
-import Nix.Fetch.Attrs (AttrValue (..), attrsFromJson, attrsJsonText, maybeIntAttr)
+import Nix.Fetch.Attrs (attrsFromJson, attrsJsonText, maybeIntAttr)
 import Nix.Fetch.Input (Input (..), InputContext (..), finalAttr, inputLocked, inputNarHash, inputRelativePath, isFlakeId, notFinalInput)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, refuse, warn)
-import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefToString, inputFlakeRefFromAttrs)
-import Nix.Json (Json (..), documentVersion, jsonAsArray, jsonAsBool, jsonAsText, jsonItems, jsonMembers, parseJsonBytes, refusalText, renderIndentedJson, utf8Text, versionMember)
+import Nix.Flake.Ref (FlakeRef (..), flakeRefJson, flakeRefToString, inputFlakeRefFromAttrs)
+import Nix.Json (Json (..), documentVersion, jsonAsArray, jsonAsBool, jsonAsText, jsonItems, jsonMembers, parseJsonBytes, refusalText, renderIndentedJson, versionMember)
 import Nix.Logger (ansiBold, ansiGreen, ansiNormal, ansiRed)
 
 -- ---------------------------------------------------------------------------
@@ -363,8 +363,8 @@ lockFileJson lock = do
 -- inputs, its parent and that it is no flake.
 nodeMembers :: LockedNode NodeKey -> Either Text (Map Text Json)
 nodeMembers node = do
-  locked <- referenceJson (nodeLocked node)
-  original <- referenceJson (nodeOriginal node)
+  locked <- flakeRefJson (nodeLocked node)
+  original <- flakeRefJson (nodeOriginal node)
   pure . Map.union (inputMembers (nodeInputs node)) . Map.fromList $
     [(lockedMember, locked), (originalMember, original)]
       ++ [(flakeMember, JsonBool False) | not (nodeIsFlake node)]
@@ -383,15 +383,6 @@ inputMembers inputs
 -- | A path of input names as JSON.
 pathJson :: InputPath -> Json
 pathJson (InputPath names) = JsonArray (map JsonString names)
-
--- | A reference's attributes as JSON.
-referenceJson :: FlakeRef -> Either Text Json
-referenceJson = fmap JsonObject . traverse attrJson . flakeRefAttrs
-  where
-    attrJson value = case value of
-      AttrString s -> JsonString <$> utf8Text s
-      AttrInt n -> Right (JsonInt (toInteger n))
-      AttrBool b -> Right (JsonBool b)
 
 -- ---------------------------------------------------------------------------
 -- Finding a node

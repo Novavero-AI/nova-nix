@@ -32,6 +32,7 @@ module Nix.Fetch.Input
 
     -- * Attributes every input reads alike
     inputRev,
+    isNullRev,
     inputNarHash,
     narHashText,
     inputName,
