@@ -1360,11 +1360,16 @@ evalCases() {
     # The flake beside it is there on disk, and not beside its copy.
     flake outside '{ outputs = { self }: { value = "outside"; }; }'
     flake leaving '{ inputs.outside.url = "path:../outside"; outputs = { self, outside }: { value = outside.value; }; }'
-    withConfig "pure-eval = true" refused "getFlake in pure mode of a flake whose relative input leaves its source" "(builtins.getFlake \"path:$flakes/leaving?narHash=$(encoded "$(narHash "$flakes/leaving")")\").value"
+    # Upstream reads on from the copy's place in the store, and nova-nix
+    # refuses to leave the copy.
+    local kept="1:error: '../outside' leads out of the source tree '/nix/store/*-source'"
+    apart "1:error: access to absolute path '/nix/store/outside/flake.nix' is forbidden in pure evaluation mode (use '--impure' to override)" "$kept" \
+      withConfig "pure-eval = true" meant "getFlake in pure mode of a flake whose relative input leaves its source" "(builtins.getFlake \"path:$flakes/leaving?narHash=$(encoded "$(narHash "$flakes/leaving")")\").value"
   fi
   if upstreamAtLeast 2.36.1; then
     refused "getFlake of a path that is not there" "(builtins.getFlake \"path:$fixture/gone\").value"
-    refused "getFlake of a flake whose relative input leaves its source" "$(got leaving).value"
+    apart "1:error: path '/nix/store/outside/flake.nix' does not exist" "$kept" \
+      meant "getFlake of a flake whose relative input leaves its source" "$(got leaving).value"
   fi
   echo
 
