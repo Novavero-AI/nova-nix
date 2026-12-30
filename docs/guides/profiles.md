@@ -2,8 +2,8 @@
 
 A profile holds the programs you add to it and links them into one `bin`
 directory. Each change makes a new generation, so a change can be undone. This
-page adds and removes packages, reads a profile's history, rolls back, deletes
-old generations, and works on a profile other than the default.
+page adds, removes and upgrades packages, reads a profile's history, rolls back,
+deletes old generations, and works on a profile other than the default.
 
 ## What you need
 
@@ -93,6 +93,37 @@ in place of a name is refused.
 
 Removing a package leaves its files in the store. [Clean up the
 store](clean-up-store.md) frees them.
+
+## Upgrade
+
+`profile upgrade` upgrades packages that were added from a flake to what the
+flake has now, and takes the packages `profile remove` would: names, store
+paths, `--regex PATTERN` or `--all`. `--dry-run` says what there is to upgrade
+and leaves the profile as it is:
+
+```sh
+nova-nix profile upgrade --all --dry-run
+nova-nix profile upgrade --all
+nova-nix profile upgrade hello
+```
+
+It says `upgrading 'ATTRIBUTE' from flake 'OLD' to 'NEW'` for each package whose
+flake has changed, and all of them go into one new generation. A package that was
+not added from a flake, or was added by a reference with a revision, cannot be
+upgraded, and is warned of. When a package cannot be evaluated or built, or has a
+file that another package has at the same priority, the command says which, and
+the profile is left as it is.
+
+For a package of a flake, `--regex` matches its flake reference and attribute,
+such as `flake:nixpkgs#legacyPackages.x86_64-linux.hello`, so `--regex '.*hello'`
+selects it.
+
+With `--dry-run --json` it prints the packages that would change, each with its
+`version` and its `newVersion`:
+
+```sh
+nova-nix profile upgrade --all --dry-run --json --pretty
+```
 
 ## Read the history
 

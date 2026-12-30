@@ -1,3 +1,5 @@
+{-# LANGUAGE LambdaCase #-}
+
 -- | Tests of the commands that take a flake: which arguments name one, and,
 -- through the program itself, how one is found, what each command makes of its
 -- outputs, and the settings it asks for.
@@ -16,18 +18,26 @@ module Test.FlakeCli
     testFlakeFetchedCLI,
     testFlakeTreesCLI,
     testFlakeTemplateCLI,
+    testFlakeUpgradeCLI,
+    testFlakeUpgradeSettingsCLI,
+    testFlakeUpgradeLockCLI,
+    testFlakeUpgradeDownloadsCLI,
+    testFlakeUpgradeMeanwhileCLI,
   )
 where
 
 import qualified Codec.Archive.Tar as Tar
+import Control.Concurrent.Async (wait, withAsync)
 import Control.Exception (IOException, bracket, finally, try)
-import Control.Monad (filterM, when)
+import Control.Monad (filterM, unless, void, when)
 import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (fromRight, isLeft)
 import Data.Foldable (for_)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, isSuffixOf, partition, sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, isJust, mapMaybe)
 import qualified Data.Set as Set
@@ -35,7 +45,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
-import HttpFixture (Reply (..), httpResponse, withCountedDirectoryServer, withHttpServer)
+import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, httpResponseWith, withCountedDirectoryServer, withHttpServer, withRequestServer)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Flake (FlakeCommand (..))
 import Nix.Cli.FlakeOutputs (CheckFlags (..), ChecksBuilt (..), PathsPrinted (..), ShowFlags (..), ShownAs (..))
@@ -52,7 +62,7 @@ import Nix.Flake.Lock (LockedNode (..), NodeInput (..), inputPathText, inputsByP
 import Nix.Flake.Output (Coverage (..))
 import Nix.Flake.Ref (flakeRefToString)
 import Nix.Flake.Show (LegacyPackages (..))
-import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, sha256Digest)
 import Nix.HostPath (hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
@@ -63,13 +73,15 @@ import qualified NovaCache.NAR as NAR
 import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory)
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))
-import System.FilePath (searchPathSeparator, takeFileName, (</>))
-import System.IO (hSetBinaryMode)
+import System.FilePath (searchPathSeparator, splitDirectories, takeFileName, (</>))
+import System.IO (IOMode (WriteMode), hSetBinaryMode, withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
+import System.Timeout (timeout)
 import Test.BuildUser (runsAsRoot)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedReason, fileUrlOf, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, tarDir, tarFile, testLogger, urlPathOf, withTestShell)
+import Test.Builder (waitUntilWithin)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedReason, fileUrlOf, fixtureGit, forceRemoveIfExists, hostToolsAttrs, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, tarDir, tarFile, testLogger, urlPathOf, withTestShell)
 
 -- ---------------------------------------------------------------------------
 -- The command line
@@ -124,6 +136,19 @@ testFlakeArguments = do
       runTest "one target is taken, a flake or not" $
         assertEqual "two" (Left "build takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["build", ".#a", "."])
           `andThen` assertEqual "eval" True (isLeft (parsed ["eval", ".#a", ".#b"])),
+      runTest "profile upgrade takes the packages profile remove does, builds with no flag, and prints JSON beside --dry-run alone" $
+        assertEqual
+          "upgrades"
+          [ Right (Cli.CmdProfileUpgrade Cli.DefaultProfile Cli.AllPackages Cli.MakeUpgrades),
+            Right (Cli.CmdProfileUpgrade (Cli.ProfileAt "p") (Cli.SomePackages (Cli.PackagesMatching "b" :| [Cli.PackageNamed "a"])) Cli.TellUpgrades),
+            Right (Cli.CmdProfileUpgrade Cli.DefaultProfile (Cli.SomePackages (Cli.PackageNamed "a" :| [])) (Cli.ReportUpgrades Cli.Compact))
+          ]
+          (map (parsed . (["profile", "upgrade"] ++)) [["--all"], ["a", "--dry-run", "--profile", "p", "--regex", "b"], ["--json", "a", "--no-pretty", "--dry-run"]])
+          `andThen` assertEqual
+            "refused"
+            [Left "profile upgrade: no packages specified", Left "profile upgrade: --all cannot be used with package names or regular expressions", Left "profile upgrade: --json prints what there is to upgrade, and needs --dry-run", Left "unknown profile upgrade flag: --priority"]
+            (map (parsed . (["profile", "upgrade"] ++)) [[], ["--all", "a"], ["--all", "--json"], ["--all", "--priority", "3"]])
+          `andThen` assertEqual "pure" [Right True, Right False] (map (fmap Cli.evaluatesPurelyByDefault . parsed) [["profile", "upgrade", "--all"], ["profile", "remove", "--all"]]),
       runTest "the last of --accept-flake-config and --no-accept-flake-config stands" $
         assertEqual
           "accepts"
@@ -264,13 +289,27 @@ runOf program directory config args = ranOf (program directory config args)
 
 -- | What a process comes to.
 ranOf :: Proc.CreateProcess -> IO Ran
-ranOf program =
+ranOf program = withPipes program (\_ outcome -> outcome)
+
+-- | What a process comes to that is ended, and then has failed, where it takes
+-- longer than the microseconds given.
+ranWithin :: Int -> Proc.CreateProcess -> IO Ran
+ranWithin limit program = withPipes program $ \process outcome -> withAsync outcome $ \running ->
+  timeout limit (wait running) >>= maybe (Proc.terminateProcess process >> overdue <$> wait running) pure
+  where
+    overdue (_, out, err) = (ExitFailure (-1), out, err ++ ["ended, as it took too long"])
+
+-- | Run an action with a process that has been started, and what reads its
+-- output to the end and says what it comes to.
+withPipes :: Proc.CreateProcess -> (Proc.ProcessHandle -> IO Ran -> IO a) -> IO a
+withPipes program action =
   Proc.withCreateProcess program {Proc.std_out = Proc.CreatePipe, Proc.std_err = Proc.CreatePipe} $ \_ outPipe errPipe process -> do
     mapM_ (`hSetBinaryMode` True) (catMaybes [outPipe, errPipe])
-    out <- maybe (pure BS.empty) BS.hGetContents outPipe
-    err <- maybe (pure BS.empty) BS.hGetContents errPipe
-    code <- Proc.waitForProcess process
-    pure (code, textLines out, textLines err)
+    action process $ do
+      out <- maybe (pure BS.empty) BS.hGetContents outPipe
+      err <- maybe (pure BS.empty) BS.hGetContents errPipe
+      code <- Proc.waitForProcess process
+      pure (code, textLines out, textLines err)
   where
     -- A byte that is not UTF-8 is read as the character of its number, so
     -- that it differs from the character that stands for one.
@@ -1631,3 +1670,400 @@ testFlakeTemplateCLI =
       Dir.setPermissions directory (Dir.setOwnerWritable False open)
       action `finally` Dir.setPermissions directory open
     closesDirectories directory = isLeft <$> closing directory (try (BS.writeFile (directory </> "new") "") :: IO (Either IOException ()))
+
+-- ---------------------------------------------------------------------------
+-- Upgrades
+-- ---------------------------------------------------------------------------
+
+-- | A flake that asks for these settings, with these packages, each given by its
+-- name and an expression.
+flakeOf :: Text -> [(Text, Text)] -> Text
+flakeOf settings packages =
+  "{ nixConfig = " <> settings <> "; outputs = { self }: { packages." <> currentSystemStr <> " = { " <> foldMap (\(name, expression) -> name <> " = " <> expression <> "; ") packages <> "}; }; }"
+
+-- | A derivation of a name with these outputs, which the shell given makes by
+-- a script that finds the host's tools.
+madeBy :: Text -> Text -> [Text] -> Text -> Text
+madeBy shell name outputs script =
+  "derivation { name = \"" <> name <> "\"; outputs = [ " <> T.unwords (map (\output -> "\"" <> output <> "\"") outputs) <> " ]; system = \"" <> currentSystemStr <> "\"; builder = " <> nixQuotedPath (T.unpack shell) <> "; " <> hostToolsAttrs <> "args = [ \"-c\" \"" <> script <> "\" ]; }"
+
+-- | The elements of the profile at a path, by their names.
+profileElements :: FilePath -> IO (Map.Map Text Json)
+profileElements profile = do
+  manifest <- BS.readFile (profile </> "manifest.json")
+  pure $ case parseJson (TE.decodeUtf8Lenient manifest) of
+    Right (JsonObject top) | Just (JsonObject held) <- Map.lookup "elements" top -> held
+    _ -> Map.empty
+
+jsonMember :: Text -> Json -> Maybe Json
+jsonMember name = \case
+  JsonObject members -> Map.lookup name members
+  _ -> Nothing
+
+-- | The names of an element's store paths, each with its hash.
+elementPathNames :: Json -> [FilePath]
+elementPathNames element = [takeFileName (T.unpack path) | Just (JsonArray paths) <- [jsonMember "storePaths" element], JsonString path <- paths]
+
+-- | The names of those paths alone.
+elementNames :: Json -> [String]
+elementNames = map (drop 33) . elementPathNames
+
+-- | The generation a profile links to, by its link's name.
+profileGeneration :: FilePath -> IO FilePath
+profileGeneration = fmap takeFileName . Dir.getSymbolicLinkTarget
+
+-- | What a run said but for the lines of its builds, each up to the hash of a
+-- locked reference.
+told :: Ran -> [Text]
+told (_, _, err) = [T.takeWhile (/= '?') line | line <- err, not ("building '" `T.isPrefixOf` line)]
+
+ranWith :: Ran -> ExitCode
+ranWith (code, _, _) = code
+
+leftAsItWas :: Text
+leftAsItWas = "The profile is as it was."
+
+-- | What @profile upgrade@ makes of flakes that change on the disk.
+testFlakeUpgradeCLI :: IO [Bool]
+testFlakeUpgradeCLI = withTestShell $ \shell -> do
+  let made name outputs = madeBy shell name outputs "printf made > $out; if [ -n \\\"$dev\\\" ]; then printf dev > $dev; fi"
+      package name version = (name, made (name <> "-" <> version) ["out"])
+      two version = ("two", made ("two-" <> version) ["out", "dev"])
+      named settings version = flakeOf settings [package "steady" "1.0", two version]
+      other settings version = flakeOf settings [package "broken" version]
+  withFlakes
+    "flake-upgrade"
+    [ ("named", [("flake.nix", named "{ }" "1.0"), ("outputs.nix", outputsFile shell)]),
+      ("other", [("flake.nix", other "{ }" "1.0")]),
+      ("clash", [("flake.nix", clashing shell "left" "right" "1.0")])
+    ]
+    $ \root run -> do
+      links <- symlinksAvailable
+      let profile = root </> "profile"
+          command verb args = run "named" "" (["profile", verb, "--profile", profile] ++ args)
+          add = command "add"
+          upgrade = command "upgrade"
+          generation = profileGeneration profile
+          write directory = BS.writeFile (root </> directory </> "flake.nix") . TE.encodeUtf8
+          attribute name = "packages." <> currentSystemStr <> "." <> name
+          flakeUrl directory = "path:" <> urlPathOf (root </> directory)
+          upgrading directory name = "upgrading '" <> attribute name <> "' from flake '" <> flakeUrl directory
+          versions (_, out, _) = case parseJson (T.concat out) of
+            Right (JsonObject packages) -> Map.map (\reported -> map (`jsonMember` reported) ["version", "newVersion"]) packages
+            _ -> Map.empty
+          unsourced = "warning: Found package 'two', but it was not added from a flake, so it can't be checked for upgrades!"
+          lastOf n lines' = drop (length lines' - n) lines'
+          trusting answers = createDirectoryIfMissing True (root </> "data") >> BS.writeFile (root </> "data" </> "trusted-settings.json") answers
+      if not links
+        then [True] <$ putStrLn "  SKIP  a profile is a symlink, which this account may not make"
+        else do
+          mapM_ add [[".#two^dev", "--priority", "3"], [".#steady"], [T.unpack (flakeUrl "other") <> "#broken"], ["--file", "outputs.nix", "two^out"]]
+          start <- generation
+          current <- upgrade ["--all"]
+          afterCurrent <- generation
+          write "named" (named "{ }" "2.0")
+          first <- upgrade ["--all", "--dry-run", "--json"]
+          second <- upgrade ["--all", "--dry-run"]
+          afterDry <- generation
+          upgraded <- upgrade ["--all"]
+          afterUpgrade <- generation
+          held <- profileElements profile
+          again <- upgrade ["--all"]
+          none <- upgrade ["absent"]
+          noneReported <- upgrade ["absent", "--dry-run", "--json"]
+          afterAgain <- generation
+          _ <- command "rollback" []
+          rolledBack <- profileElements profile
+          _ <- upgrade ["two"]
+          afterRollback <- generation
+          heldAfterRollback <- profileElements profile
+          -- The first flake that is built does not build.
+          write "named" (named "{ }" "3.0")
+          write "other" (flakeOf "{ }" [("broken", madeBy shell "broken-3.0" ["out"] "exit 1")])
+          failed <- upgrade ["--all"]
+          afterFailed <- generation
+          write "other" (other "{ allow-import-from-derivation = false; }" "3.0")
+          asking <- upgrade ["broken", "--dry-run"]
+          -- The user takes accept-flake-config of the first flake that is read.
+          write "other" (other "{ accept-flake-config = true; }" "3.0")
+          write "named" (named "{ allow-import-from-derivation = false; }" "3.0")
+          trusting "{\"accept-flake-config\":{\"true\":true}}"
+          accepting <- upgrade ["--all", "--dry-run"]
+          -- The user takes a setting of the first flake that would stop the
+          -- second one.
+          write "other" (other "{ allow-import-from-derivation = false; }" "3.0")
+          write "named" (flakeOf "{ }" [package "steady" "1.0", ("two", made ("two-${builtins.readFile (" <> made "version" ["out"] <> ")}") ["out", "dev"])])
+          trusting "{\"allow-import-from-derivation\":{\"false\":true}}"
+          importing <- upgrade ["--all", "--dry-run"]
+          besideSetting <- upgrade ["--all"]
+          heldBesideSetting <- profileElements profile
+          write "other" ("{ outputs = { self }: { " <> attribute "broken" <> " = builtins.toFile \"stored\" \"stored\"; }; }")
+          noPackage <- upgrade ["broken"]
+          write "other" "{ outputs = { self }: { }; }"
+          gone <- upgrade ["broken", "--dry-run"]
+          write "named" (named "{ }" "4.0")
+          Dir.removeDirectoryRecursive (root </> "other")
+          beforeUnfetched <- generation
+          unfetched <- upgrade ["--all"]
+          afterUnfetched <- generation
+          let clashes verb args = run "clash" "" (["profile", verb, "--profile", root </> "clashing"] ++ args)
+          _ <- clashes "add" [".#a"]
+          _ <- clashes "add" [".#b"]
+          beforeClash <- profileGeneration (root </> "clashing")
+          write "clash" (clashing shell "same" "same" "2.0")
+          clashed <- clashes "upgrade" ["--all"]
+          afterClash <- profileGeneration (root </> "clashing")
+          sequence
+            [ runTestM "where no flake has changed the profile is left, and only a package from no flake is warned of" . pure $
+                assertEqual "said" (ExitSuccess, [unsourced]) (ranWith current, told current) `andThen` assertEqual "generation" start afterCurrent,
+              runTestM "--dry-run says what there is to upgrade and leaves the profile, once and again" . pure $
+                assertEqual "said" (replicate 2 (ExitSuccess, [unsourced, upgrading "named" "steady", upgrading "named" "two"])) [(ranWith ran, told ran) | ran <- [first, second]]
+                  `andThen` assertEqual "generation" start afterDry,
+              runTestM "with --json it prints the packages whose store paths would change, and their versions" . pure $
+                assertEqual "report" (Map.singleton "two" [Just (JsonString "1.0"), Just (JsonString "2.0")]) (versions first),
+              runTestM "every package goes into one generation, under its name and priority, for the outputs it was added for" . pure $
+                assertEqual "status" ExitSuccess (ranWith upgraded)
+                  `andThen` assertEqual "generation" (nextOf start) afterUpgrade
+                  `andThen` assertEqual "paths" (Map.fromList [("broken", ["broken-1.0"]), ("steady", ["steady-1.0"]), ("two", ["two-2.0-dev"]), ("two-1", ["two"])]) (Map.map elementNames held)
+                  `andThen` assertEqual "recorded" (Just [Just (JsonInt 3), Just (JsonString (flakeUrl "named")), Just (JsonString (attribute "two"))]) ((\element -> map (`jsonMember` element) ["priority", "originalUrl", "attrPath"]) <$> Map.lookup "two" held),
+              runTestM "a second upgrade makes no generation, nor does one of a package that is not there" . pure $
+                assertEqual "said" [(ExitSuccess, [unsourced]), (ExitSuccess, ["warning: Package name 'absent' does not match any packages in the profile.", "warning: No packages to upgrade. Use 'nova-nix profile list' to see the current profile."])] [(ranWith ran, told ran) | ran <- [again, none]]
+                  `andThen` assertEqual "generation" afterUpgrade afterAgain,
+              runTestM "and its report is of none" . pure $
+                assertEqual "report" (ExitSuccess, ["{}"]) ((\(code, out, _) -> (code, out)) noneReported),
+              runTestM "a rollback brings back what was upgraded, and an upgrade after it is a generation of its own" . pure $
+                assertEqual "rolled back" (Just ["two-1.0-dev"]) (elementNames <$> Map.lookup "two" rolledBack)
+                  `andThen` assertEqual "upgraded" (Just ["two-2.0-dev"], Just ["steady-1.0"]) (elementNames <$> Map.lookup "two" heldAfterRollback, elementNames <$> Map.lookup "steady" heldAfterRollback)
+                  `andThen` assertEqual "generation" (nextOf afterUpgrade) afterRollback,
+              runTestM "one package that does not build stops them all, and those not built are named after why" . pure $
+                assertEqual "said" (["error: not built: 'broken', 'two'", leftAsItWas], True) (lastOf 2 (told failed), ranWith failed /= ExitSuccess)
+                  `andThen` assertEqual "generation" afterRollback afterFailed,
+              runTestM "a setting that is not used is warned of with the flake that asks for it" . pure $
+                assertEqual "warned" True (("warning: ignoring untrusted flake configuration setting 'allow-import-from-derivation' of flake '" <> flakeUrl "other" <> "'.") `elem` told asking),
+              runTestM "a flake that says to accept every flake's settings, and may, does not speak for the next, and each is settled before any is evaluated" . pure $
+                let settling = takeWhile (not . ("upgrading '" `T.isPrefixOf`)) (told accepting)
+                 in assertEqual "said" [True, True] [any (begins `T.isPrefixOf`) settling | begins <- ["Using saved setting for 'accept-flake-config = true'", "warning: ignoring untrusted flake configuration setting 'allow-import-from-derivation' of flake '" <> flakeUrl "named"]],
+              runTestM "--dry-run builds what an import needs" . pure $
+                assertEqual "said" (ExitSuccess, [upgrading "other" "broken", upgrading "named" "steady", upgrading "named" "two"]) (ranWith importing, filter ("upgrading '" `T.isPrefixOf`) (told importing)),
+              runTestM "a setting that one flake asks for does not hold for another" . pure $
+                assertEqual "upgraded" (ExitSuccess, Just ["broken-3.0"], Just ["two-made-dev"]) (ranWith besideSetting, elementNames <$> Map.lookup "broken" heldBesideSetting, elementNames <$> Map.lookup "two" heldBesideSetting),
+              runTestM "an attribute that is no package any more is refused with what it is, under the package's name" . pure $
+                assertEqual
+                  "refused"
+                  (ExitFailure 1, True, True, [leftAsItWas])
+                  ( ranWith noPackage,
+                    any ("while looking for an upgrade of 'broken'" `T.isSuffixOf`) (told noPackage),
+                    any (("error: the attribute '" <> attribute "broken" <> "' of flake '" <> flakeUrl "other" <> "' is no package any more, but the store path '/nix/store/") `T.isInfixOf`) (told noPackage),
+                    lastOf 1 (told noPackage)
+                  ),
+              runTestM "and so is one that is gone, by --dry-run too, which has no profile to speak of" . pure $
+                assertEqual "refused" (ExitFailure 1, True, True, False) (ranWith gone, any ("while looking for an upgrade of 'broken'" `T.isSuffixOf`) (told gone), any ("does not provide attribute" `T.isInfixOf`) (told gone), leftAsItWas `elem` told gone),
+              runTestM "a flake that cannot be fetched stops the others, before any is evaluated" . pure $
+                assertEqual "refused" (ExitFailure 1, True, False, [leftAsItWas]) (ranWith unfetched, any (("while fetching the input '" <> flakeUrl "other" <> "'") `T.isSuffixOf`) (told unfetched), any ("upgrading '" `T.isPrefixOf`) (told unfetched), lastOf 1 (told unfetched))
+                  `andThen` assertEqual "generation" beforeUnfetched afterUnfetched,
+              runTestM "two packages that come to hold one file are refused in the tree's words, with the profile left" . pure $
+                assertEqual "status" (ExitFailure 1) (ranWith clashed)
+                  `andThen` assertEqual "said" ("error: Unable to build profile. There is a conflict for the following files:", [["a-2.0", "bin", "same"], ["b-2.0", "bin", "same"]], leftAsItWas) (clashSaid (told clashed))
+                  `andThen` assertEqual "generation" beforeClash afterClash
+            ]
+  where
+    -- The name of the generation after one, of a profile called "profile".
+    nextOf name = case reads (drop (length ("profile-" :: String)) name) of
+      [(number, rest)] -> "profile-" <> show (number + 1 :: Int) <> rest
+      _ -> name
+    -- Two packages, each with one program of the name given.
+    clashing shell left right version = flakeOf "{ }" [(name, madeBy shell (name <> "-" <> version) ["out"] ("mkdir -p $out/bin && printf " <> name <> " > $out/bin/" <> program)) | (name, program) <- [("a", left), ("b", right)]]
+    -- What was said of a conflict: its first line, each file it quotes, below
+    -- the store and without the hash, and the last line.  The files are sorted,
+    -- since they come in the order of the hashes, which each system has its own of.
+    clashSaid said = case dropWhile (not . ("error: Unable" `T.isPrefixOf`)) said of
+      begins : more -> (begins, sort (map (belowStore . T.unpack) (mapMaybe quoted more)), T.concat (drop (length more - 1) more))
+      [] -> ("", [], "")
+    quoted line = T.stripPrefix "\"" (T.strip line) >>= T.stripSuffix "\""
+    belowStore path = case reverse (splitDirectories path) of
+      program : folder : stored : _ -> [drop 33 stored, folder, program]
+      parts -> parts
+
+-- | The settings that hold while the packages of two flakes are built, of which
+-- the first asks for one that the user takes.
+testFlakeUpgradeSettingsCLI :: IO [Bool]
+testFlakeUpgradeSettingsCLI = withTestShell $ \shell -> do
+  let flake name settings version = flakeOf settings [(name, madeBy shell (name <> "-" <> version) ["out"] "printf $NIX_BUILD_CORES > $out")]
+      asking = flake "asking" "{ cores = 3; }"
+      plain = flake "plain" "{ }"
+  withFlakes "flake-upgrade-settings" [("asking", [("flake.nix", asking "1.0")]), ("plain", [("flake.nix", plain "1.0")]), ("data", [("trusted-settings.json", "{\"cores\":{\"3\":true}}")])] $ \root run -> do
+    links <- symlinksAvailable
+    let profile = root </> "profile"
+        command args = run "plain" "cores = 2\n" (["profile"] ++ args ++ ["--profile", profile])
+        write directory = BS.writeFile (root </> directory </> "flake.nix") . TE.encodeUtf8
+    if not links
+      then [True] <$ putStrLn "  SKIP  a profile is a symlink, which this account may not make"
+      else do
+        _ <- command ["add", ".#plain"]
+        _ <- command ["add", T.unpack ("path:" <> urlPathOf (root </> "asking")) <> "#asking"]
+        write "asking" (asking "2.0")
+        write "plain" (plain "2.0")
+        upgraded <- command ["upgrade", "--all"]
+        held <- profileElements profile
+        made <- traverse (traverse (\name -> (,) (drop 33 name) <$> BS.readFile (root </> "store" </> name)) . elementPathNames) held
+        sequence
+          [ runTestM "the packages of a flake are built under the settings it asks for, and those of another are not" . pure $
+              assertEqual "built" (ExitSuccess, Map.fromList [("asking", [("asking-2.0", "3")]), ("plain", [("plain-2.0", "2")])]) (ranWith upgraded, made)
+          ]
+
+-- | How @profile upgrade@ locks a flake that has come to take an input since
+-- its package was added.
+testFlakeUpgradeLockCLI :: IO [Bool]
+testFlakeUpgradeLockCLI = withTestShell $ \shell -> do
+  let package version = madeBy shell ("taking-" <> version) ["out"] "printf made > $out"
+      leaf version = "{ outputs = { self }: { version = \"" <> version <> "\"; }; }"
+      taking input = "{ inputs.leaf.url = \"" <> input <> "\"; outputs = { self, leaf }: { packages." <> currentSystemStr <> ".taking = " <> package "${leaf.version}" <> "; }; }"
+  withFlakes "flake-upgrade-lock" [("taking", [("flake.nix", flakeOf "{ }" [("taking", package "1.0")])]), ("leaf", [("flake.nix", leaf "2.0")]), ("other", [("flake.nix", leaf "3.0")])] $ \root run -> do
+    links <- symlinksAvailable
+    let profile = root </> "profile"
+        pathTo name = "path:" <> urlPathOf (root </> name)
+        lockFile = root </> "taking" </> "flake.lock"
+        overriding = ["--override-input", "leaf", T.unpack (pathTo "other")]
+        command args = run "taking" "" (["profile"] ++ args ++ ["--profile", profile])
+        upgrade flags = (,) <$> command (["upgrade", "--all"] ++ flags) <*> doesFileExist lockFile
+    if not links
+      then [True] <$ putStrLn "  SKIP  a profile is a symlink, which this account may not make"
+      else do
+        _ <- command ["add", ".#taking"]
+        BS.writeFile (root </> "taking" </> "flake.nix") (TE.encodeUtf8 (taking (pathTo "leaf")))
+        (refused, afterRefused) <- upgrade ["--no-update-lock-file"]
+        (overridden, afterOverridden) <- upgrade (["--dry-run", "--json"] ++ overriding)
+        (dryRun, afterDryRun) <- upgrade ["--dry-run"]
+        Dir.removeFile lockFile
+        (upgraded, afterUpgraded) <- upgrade []
+        held <- profileElements profile
+        -- The lock file is in the tree now, which the package is made from next.
+        _ <- upgrade []
+        generation <- profileGeneration profile
+        (same, _) <- upgrade overriding
+        heldAfterSame <- profileElements profile
+        afterSame <- profileGeneration profile
+        sequence
+          [ runTestM "an upgrade locks an input that is not locked, and writes the lock file unless a flag says otherwise" . pure $
+              assertEqual
+                "refused"
+                (ExitFailure 1, True, [leftAsItWas], False)
+                (ranWith refused, any ("requires lock file changes but they're not allowed due to '--no-update-lock-file'" `T.isInfixOf`) (told refused), drop (length (told refused) - 1) (told refused), afterRefused)
+                `andThen` assertEqual "overridden" (ExitSuccess, True, False) (ranWith overridden, "\"newVersion\":\"3.0\"" `T.isInfixOf` printed overridden, afterOverridden)
+                `andThen` assertEqual "upgraded" (ExitSuccess, True, Just ["taking-2.0"]) (ranWith upgraded, afterUpgraded, elementNames <$> Map.lookup "taking" held),
+            runTestM "--dry-run writes the lock file too" . pure $
+              assertEqual "written" (ExitSuccess, True) (ranWith dryRun, afterDryRun),
+            runTestM "a package whose flake is the tree it was made from is left, whatever a flag gives an input" . pure $
+              assertEqual "said" (ExitSuccess, []) (ranWith same, told same)
+                `andThen` assertEqual "left" (generation, Just ["taking-2.0"]) (afterSame, elementNames <$> Map.lookup "taking" heldAfterSame)
+          ]
+  where
+    printed (_, out, _) = T.concat out
+
+-- | What @profile upgrade@ asks of the server a flake is downloaded from.
+testFlakeUpgradeDownloadsCLI :: IO [Bool]
+testFlakeUpgradeDownloadsCLI = withTestShell $ \shell -> withFlakes "flake-upgrade-downloads" [("work", [("nothing", "")])] $ \root run -> do
+  links <- symlinksAvailable
+  requests <- newIORef []
+  served <- newIORef "1.0"
+  let archive version = flakeArchive (flakeOf "{ }" [(name, madeBy shell (name <> "-" <> version) ["out"] "printf made > $out") | name <- ["steady", "two"]])
+      tag version = "\"" <> TE.encodeUtf8 version <> "\""
+      -- A copy that is current is not sent again.
+      answered request = do
+        version <- readIORef served
+        let current = lookup "if-none-match" (frHeaders request) == Just (tag version)
+        modifyIORef' requests ((frTarget request, current) :)
+        pure . Send $ if current then httpResponseWith "304 Not Modified" [("ETag", tag version)] "" else httpResponseWith "200 OK" [("ETag", tag version)] (archive version)
+      asked = atomicModifyIORef' requests (\seen -> ([], reverse seen))
+      command args = run "work" "" (["profile"] ++ args ++ ["--profile", root </> "profile"])
+      dryRun = command ["upgrade", "--all", "--dry-run"]
+      upgradesIn (code, _, err) = (code, length (filter ("upgrading '" `T.isPrefixOf`) err))
+  if not links
+    then [True] <$ putStrLn "  SKIP  a profile is a symlink, which this account may not make"
+    else withRequestServer answered $ \base -> do
+      _ <- command ["add", T.unpack base <> "/tool.tar#two"]
+      _ <- command ["add", T.unpack base <> "/tool.tar#steady"]
+      _ <- asked
+      unchanged <- dryRun
+      askedUnchanged <- asked
+      writeIORef served "2.0"
+      first <- dryRun
+      askedFirst <- asked
+      second <- dryRun
+      askedSecond <- asked
+      sequence
+        [ runTestM "a flake that several packages are from is asked for once, and one that is still current is not sent again" . pure $
+            assertEqual "asked" ((ExitSuccess, 0), [("/tool.tar", True)]) (upgradesIn unchanged, askedUnchanged),
+          runTestM "one that has changed is downloaded by the first --dry-run, and by none after it" . pure $
+            assertEqual "asked" [((ExitSuccess, 2), [("/tool.tar", False)]), ((ExitSuccess, 2), [("/tool.tar", True)])] [(upgradesIn first, askedFirst), (upgradesIn second, askedSecond)]
+        ]
+
+-- | An archive with a flake in it, given its @flake.nix@.
+flakeArchive :: Text -> BS.ByteString
+flakeArchive flake = BL.toStrict (Tar.write [tarDir "tool", tarFile "tool/flake.nix" (BL.fromStrict (TE.encodeUtf8 flake))])
+
+-- | What another command does to the store and the profile while an upgrade
+-- runs: it is run as the server is asked for something, which is when the
+-- second of two flakes is fetched, when its package is evaluated, which imports
+-- a download, and when that is built, which is another.
+testFlakeUpgradeMeanwhileCLI :: IO [Bool]
+testFlakeUpgradeMeanwhileCLI = withTestShell $ \shell -> withFlakeProgram "flake-upgrade-meanwhile" [("first", [("flake.nix", firstFlake shell "1.0")])] $ \root program -> do
+  links <- symlinksAvailable
+  meanwhile <- newIORef (\_ -> pure ())
+  served <- newIORef "1.0"
+  collections <- newIORef []
+  let answered request = do
+        readIORef meanwhile >>= ($ frTarget request)
+        version <- readIORef served
+        let base = "http://" <> maybe "" bytesText (lookup "host" (frHeaders request))
+        pure . Send . httpResponse "200 OK" $ if frTarget request == "/second.tar" then flakeArchive (secondFlake base version) else download version
+      profile = root </> "profile"
+      command args = ranWithin runLimit (program "first" "" (["profile"] ++ args ++ ["--profile", profile]))
+      moveTo version = writeIORef served version >> BS.writeFile (root </> "first" </> "flake.nix") (TE.encodeUtf8 (firstFlake shell version))
+      -- Start a collection, and wait until it has ended or says that it
+      -- waits for the store.
+      collect = do
+        before <- length <$> readIORef collections
+        let said = root </> ("collection-" <> show before)
+            waits = ("waiting for the big garbage collector lock" `BS.isInfixOf`) <$> BS.readFile said
+        process <- withBinaryFile said WriteMode $ \file ->
+          (\(_, _, _, started) -> started) <$> Proc.createProcess (program "first" "" ["store", "gc"]) {Proc.std_out = Proc.UseHandle file, Proc.std_err = Proc.UseHandle file}
+        _ <- waitUntilWithin runLimit ((||) . isJust <$> Proc.getProcessExitCode process <*> waits)
+        waited <- waits
+        modifyIORef' collections ((process, waited) :)
+      ended (process, waited) = do
+        done <- waitUntilWithin runLimit (isJust <$> Proc.getProcessExitCode process)
+        unless done (Proc.terminateProcess process)
+        (,) waited <$> Proc.waitForProcess process
+  if not links
+    then [True] <$ putStrLn "  SKIP  a profile is a symlink, which this account may not make"
+    else withRequestServer answered $ \base -> do
+      _ <- command ["add", ".#alpha"]
+      _ <- command ["add", T.unpack base <> "/second.tar#omega"]
+      moveTo "2.0"
+      writeIORef meanwhile (\target -> unless (target == "/second.tar") collect)
+      upgraded <- command ["upgrade", "--all"]
+      writeIORef meanwhile (\_ -> pure ())
+      collected <- readIORef collections >>= traverse ended
+      held <- profileElements profile
+      there <- traverse (\name -> Dir.doesPathExist (root </> "store" </> name)) (concatMap elementPathNames (Map.elems held))
+      moveTo "3.0"
+      writeIORef meanwhile (\_ -> writeIORef meanwhile (\_ -> pure ()) >> void (command ["remove", "alpha"]))
+      beside <- command ["upgrade", "--all"]
+      left <- profileElements profile
+      sequence
+        [ runTestM "a collection that starts while the second flake is evaluated, or built, waits for the upgrade and takes nothing of it" . pure $
+            assertEqual "upgraded" (ExitSuccess, Map.fromList [("alpha", ["alpha-2.0"]), ("omega", ["omega-2.0"])]) (ranWith upgraded, Map.map elementNames held)
+              `andThen` assertEqual "collections" (replicate 2 (True, ExitSuccess)) collected
+              `andThen` assertEqual "there" [True, True] there,
+          runTestM "a package that another command changes meanwhile is told of and left" . pure $
+            assertEqual "upgraded" (ExitSuccess, True, Map.singleton "omega" ["omega-3.0"]) (ranWith beside, "warning: 'alpha' was changed meanwhile and is left as it is" `elem` told beside, Map.map elementNames left)
+        ]
+  where
+    firstFlake shell version = flakeOf "{ }" [("alpha", madeBy shell ("alpha-" <> version) ["out"] "printf made > $out")]
+    secondFlake base version =
+      let downloaded name = "derivation { name = \"" <> name <> "\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"" <> base <> "/" <> name <> "\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"" <> bytesToHexText (sha256Digest (download version)) <> "\"; }"
+       in flakeOf "{ }" [("omega", "assert builtins.readFile (" <> downloaded ("import-" <> version) <> ") != \"\"; " <> downloaded ("omega-" <> version))]
+    download version = "download " <> TE.encodeUtf8 version <> "\n"
+    -- A minute, for a run that takes seconds.
+    runLimit = 60000000

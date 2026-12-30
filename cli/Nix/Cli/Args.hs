@@ -42,6 +42,7 @@ module Nix.Cli.Args
     ProfileSelection (..),
     PackageSelection (..),
     PackageMatcher (..),
+    UpgradeUse (..),
     ListFormat (..),
     JsonLayout (..),
     parseArgs,
@@ -251,6 +252,10 @@ data Command
     CmdProfileAdd !Target !ProfileSelection !(Maybe String)
   | -- | @profile remove@: take what the selection selects off a profile.
     CmdProfileRemove !ProfileSelection !PackageSelection
+  | -- | @profile upgrade@: look for what the selection selects in the flakes
+    -- it was added from, as they are now, and do with what there is to
+    -- upgrade what is said.
+    CmdProfileUpgrade !ProfileSelection !PackageSelection !UpgradeUse
   | -- | @profile list@: print what a profile holds.
     CmdProfileList !ProfileSelection !ListFormat
   | -- | @profile history@: print a profile's generations and what
@@ -396,6 +401,7 @@ storeFlagOf (CmdFlake {}) = SettingFlag
 storeFlagOf (CmdStoreAdd {}) = SettingFlag
 storeFlagOf (CmdProfileAdd {}) = SettingFlag
 storeFlagOf (CmdProfileRemove {}) = SettingFlag
+storeFlagOf (CmdProfileUpgrade {}) = SettingFlag
 storeFlagOf (CmdEval {}) = ValueFlag
 storeFlagOf (CmdInstantiate {}) = ValueFlag
 storeFlagOf (CmdBuild {}) = ValueFlag
@@ -591,6 +597,7 @@ evaluatesPurelyByDefault asked = case (commandTarget asked, asked) of
   (Just (FromFlake _), _) -> True
   (_, CmdFlake command) -> evaluatesOutputs command
   (Just (FromSource (TargetExpr _) _), CmdDerivationShow {}) -> True
+  (_, CmdProfileUpgrade {}) -> True
   _ -> False
 
 -- | What a command evaluates, for one that evaluates a target.
@@ -703,6 +710,15 @@ data PackageMatcher
     PackagesMatching !String
   deriving (Eq, Show)
 
+-- | What @profile upgrade@ does with the upgrades it finds.
+data UpgradeUse
+  = MakeUpgrades
+  | -- | @--dry-run@: say what there is to upgrade.
+    TellUpgrades
+  | -- | @--dry-run --json@: print it as JSON too, laid out so.
+    ReportUpgrades !JsonLayout
+  deriving (Eq, Show)
+
 -- | How @profile list@ prints.
 data ListFormat
   = -- | Upstream's lines for each element.
@@ -711,8 +727,19 @@ data ListFormat
     ListJson !JsonLayout
   deriving (Eq, Show)
 
--- | What @profile list@ is printing while its line is parsed.
+-- | What a command on a profile prints while its line is parsed.
 data ListOutput = TextOutput | JsonOutput
+
+-- | What @profile upgrade@ is given while its line is parsed.
+data UpgradeArgs = UpgradeArgs
+  { uaProfile :: !ProfileSelection,
+    -- | What the flags select, and what the arguments do.
+    uaFlagged :: ![Selected],
+    uaNamed :: ![String],
+    uaChanges :: !Changes,
+    uaOutput :: !ListOutput,
+    uaLayout :: !JsonLayout
+  }
 
 -- | A selector of a profile's packages while its line is parsed.
 data Selected = SelectedAll | Selected !PackageMatcher
@@ -1566,12 +1593,13 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goProfile opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goProfile opts ("add" : rest) = goTarget AddsToProfile opts emptyBuildArgs rest
     goProfile opts ("remove" : rest) = goProfileRemove opts DefaultProfile [] [] rest
+    goProfile opts ("upgrade" : rest) = goProfileUpgrade opts (UpgradeArgs DefaultProfile [] [] MakeChanges TextOutput IndentedOnTerminal) rest
     goProfile opts ("list" : rest) = goProfileList opts DefaultProfile TextOutput IndentedOnTerminal rest
     goProfile opts ("history" : rest) = goProfileHistory opts DefaultProfile rest
     goProfile opts ("rollback" : rest) = goGenerations RollsBack opts DefaultProfile [] MakeChanges rest
     goProfile opts ("wipe-history" : rest) = goGenerations WipesHistory opts DefaultProfile [] MakeChanges rest
     goProfile _ (sub : _) = Left ("unknown profile subcommand: " ++ sub ++ " (expected: " ++ profileVerbs ++ ")")
-    profileVerbs = "add, remove, list, history, rollback, wipe-history"
+    profileVerbs = "add, remove, upgrade, list, history, rollback, wipe-history"
     -- The flags' matchers come before the arguments', each in the order
     -- given, as upstream runs a flag's handler as it reads the flag and
     -- the arguments' once the line is read.
@@ -1591,6 +1619,39 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goProfileRemove _ _ _ _ (arg@('-' : _) : _) = Left ("unknown profile remove flag: " ++ arg)
     goProfileRemove opts profile flagged named (element : rest) =
       goProfileRemove opts profile flagged (named ++ [element]) rest
+    -- An upgrade evaluates flakes and builds what they hold, so it takes the
+    -- flags of both beside its own.
+    goProfileUpgrade opts given [] = do
+      packages <- packageSelection "profile upgrade" (uaFlagged given ++ map (Selected . PackageNamed) (uaNamed given))
+      use <- case (uaChanges given, uaOutput given) of
+        (MakeChanges, TextOutput) -> Right MakeUpgrades
+        (MakeChanges, JsonOutput) -> Left "profile upgrade: --json prints what there is to upgrade, and needs --dry-run"
+        (DryRun, TextOutput) -> Right TellUpgrades
+        (DryRun, JsonOutput) -> Right (ReportUpgrades (uaLayout given))
+      Right opts {optCommand = CmdProfileUpgrade (uaProfile given) packages use}
+    goProfileUpgrade opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goProfileUpgrade opts given ("--store" : dir : rest) = goProfileUpgrade (opts {optStore = Just dir}) given rest
+    goProfileUpgrade opts given args
+      | Just (change, rest) <- evaluationFlag args <|> builderFlag args = change opts >>= \changed -> goProfileUpgrade changed given rest
+      | Just (apply, rest) <- lookupPathFlag args = goProfileUpgrade (apply opts) given rest
+      | Just taken <- registryFlag args =
+          taken >>= \(flag, rest) -> goProfileUpgrade (withRegistryFlag flag opts) given rest
+      | Just taken <- lockFlag UsesFlake args =
+          taken >>= \(flag, rest) -> goProfileUpgrade (opts {optLockFlags = optLockFlags opts ++ [flag]}) given rest
+    goProfileUpgrade opts given (flag : features : rest)
+      | flag == extraFeaturesFlag = goProfileUpgrade (withFeatures features opts) given rest
+    goProfileUpgrade opts given ("--exec-wrapper" : spec : rest) = goProfileUpgrade (opts {optExecWrappers = optExecWrappers opts ++ [spec]}) given rest
+    goProfileUpgrade opts given ("--profile" : path : rest) = goProfileUpgrade opts given {uaProfile = ProfileAt path} rest
+    goProfileUpgrade opts given ("--regex" : regex : rest) = goProfileUpgrade opts given {uaFlagged = uaFlagged given ++ [Selected (PackagesMatching regex)]} rest
+    goProfileUpgrade opts given ("--all" : rest) = goProfileUpgrade opts given {uaFlagged = uaFlagged given ++ [SelectedAll]} rest
+    goProfileUpgrade opts given ("--dry-run" : rest) = goProfileUpgrade opts given {uaChanges = DryRun} rest
+    goProfileUpgrade opts given ("--json" : rest) = goProfileUpgrade opts given {uaOutput = JsonOutput} rest
+    goProfileUpgrade opts given (flag : rest)
+      | Just layout <- layoutFlag flag = goProfileUpgrade opts given {uaLayout = layout} rest
+    goProfileUpgrade _ _ [flag]
+      | flag `elem` valueFlags = Left (flag ++ " requires a value")
+    goProfileUpgrade _ _ (arg@('-' : _) : _) = Left ("unknown profile upgrade flag: " ++ arg)
+    goProfileUpgrade opts given (package : rest) = goProfileUpgrade opts given {uaNamed = uaNamed given ++ [package]} rest
     goProfileList opts profile output layout [] = Right opts {optCommand = CmdProfileList profile (listFormat output layout)}
     goProfileList opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goProfileList opts profile output layout ("--store" : dir : rest) =
