@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Lock.Write` finds the place of a flake's lock file on this machine and writes it there, with `git add --intent-to-add` in a Git work tree and a commit of its own where one is asked for. The new `Nix.Flake.WorkTree` runs `git` in a work tree of the user's. `Nix.Eval` exports `repositoryVariables`, and `Nix.Eval.IO` `foldHostProgram`.

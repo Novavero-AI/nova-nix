@@ -24,6 +24,7 @@ module Nix.Eval.IO
     runEvalIOTraced,
     failureRaised,
     refusingImports,
+    foldHostProgram,
 
     -- * What a session fetched
     SessionFetches,
@@ -2005,40 +2006,7 @@ instance MonadEval EvalIO where
   -- read here; a program that ends before it has read all its input
   -- leaves the rest unwritten.  A standard input or error the run gives
   -- the program as this process's own is left as it is ("Nix.Process").
-  foldProgramOutput run start step = wrapIO $ do
-    inherited <- getEnvironment
-    let cp =
-          (Proc.proc (T.unpack (runName run)) (map T.unpack (runArguments run)))
-            { Proc.std_in = case runInput run of
-                WrittenInput _ -> Proc.CreatePipe
-                InheritedInput -> Proc.Inherit,
-              Proc.std_out = Proc.CreatePipe,
-              Proc.std_err = case runErrors run of
-                CapturedErrors -> Proc.CreatePipe
-                InheritedErrors -> Proc.Inherit,
-              Proc.env = Just (programEnvironment currentHost inherited run)
-            }
-    Process.withCreateProcess cp $ \inputEnd outputEnd errorsEnd process -> do
-      traverse_ (`hSetBinaryMode` True) (catMaybes [inputEnd, outputEnd, errorsEnd])
-      -- The close flushes what the write left, and fails as the write
-      -- does once the program has stopped reading.
-      let writeInput = case (runInput run, inputEnd) of
-            (WrittenInput bytes, Just handle) -> (BS.hPut handle bytes `catch` endedEarly) `finally` (hClose handle `catch` endedEarly)
-            _ -> pure ()
-          readErrors = maybe (pure BS.empty) BS.hGetContents
-          foldOutput = maybe (pure start) (foldPieces start)
-          foldPieces !state handle = do
-            piece <- BS.hGetSome handle 32768
-            if BS.null piece then pure state else foldPieces (step state piece) handle
-      (_, (errors, output)) <- overlapped writeInput (overlapped (readErrors errorsEnd) (foldOutput outputEnd))
-      exitCode <- Proc.waitForProcess process
-      let code = case exitCode of
-            ExitSuccess -> 0
-            ExitFailure n -> n
-      pure (ProgramResult code output errors)
-    where
-      endedEarly :: IOException -> IO ()
-      endedEarly err = if isResourceVanishedError err then pure () else throwIO err
+  foldProgramOutput run start = wrapIO . foldHostProgram run start
 
   createScratchDir prefix = do
     dir <- T.pack <$> wrapIO (newScratchDirectory prefix)
@@ -3426,6 +3394,45 @@ listingOf entries path = do
   sourceWalked StatPath walked statSource
   shown <- allowedEntry path
   sourceWalked ReadDirectory walked (fmap (map (first T.pack)) . entries shown)
+
+-- | Run a program under this process's environment as a run says, and fold
+-- over its output as it is written.  A start that fails is an
+-- t'IOException'.
+foldHostProgram :: ProgramRun -> r -> (r -> BS.ByteString -> r) -> IO (ProgramResult r)
+foldHostProgram run start step = do
+  inherited <- getEnvironment
+  let cp =
+        (Proc.proc (T.unpack (runName run)) (map T.unpack (runArguments run)))
+          { Proc.std_in = case runInput run of
+              WrittenInput _ -> Proc.CreatePipe
+              InheritedInput -> Proc.Inherit,
+            Proc.std_out = Proc.CreatePipe,
+            Proc.std_err = case runErrors run of
+              CapturedErrors -> Proc.CreatePipe
+              InheritedErrors -> Proc.Inherit,
+            Proc.env = Just (programEnvironment currentHost inherited run)
+          }
+  Process.withCreateProcess cp $ \inputEnd outputEnd errorsEnd process -> do
+    traverse_ (`hSetBinaryMode` True) (catMaybes [inputEnd, outputEnd, errorsEnd])
+    -- The close flushes what the write left, and fails as the write
+    -- does once the program has stopped reading.
+    let writeInput = case (runInput run, inputEnd) of
+          (WrittenInput bytes, Just handle) -> (BS.hPut handle bytes `catch` endedEarly) `finally` (hClose handle `catch` endedEarly)
+          _ -> pure ()
+        readErrors = maybe (pure BS.empty) BS.hGetContents
+        foldOutput = maybe (pure start) (foldPieces start)
+        foldPieces !state handle = do
+          piece <- BS.hGetSome handle 32768
+          if BS.null piece then pure state else foldPieces (step state piece) handle
+    (_, (errors, output)) <- overlapped writeInput (overlapped (readErrors errorsEnd) (foldOutput outputEnd))
+    exitCode <- Proc.waitForProcess process
+    let code = case exitCode of
+          ExitSuccess -> 0
+          ExitFailure n -> n
+    pure (ProgramResult code output errors)
+  where
+    endedEarly :: IOException -> IO ()
+    endedEarly err = if isResourceVanishedError err then pure () else throwIO err
 
 -- | Convert IO exceptions to eval errors.
 -- Guards against double-wrapping: if the exception is already a

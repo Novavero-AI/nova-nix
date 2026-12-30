@@ -14,6 +14,7 @@ module Nix.Flake.Lock.Plan
     -- * Where the lock file is
     LockedFlake (..),
     LockPlace (..),
+    LockTree (..),
     LockPresence (..),
 
     -- * The plan
@@ -24,6 +25,8 @@ module Nix.Flake.Lock.Plan
 where
 
 import Control.Applicative ((<|>))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -68,7 +71,7 @@ data UnlockedLock = RefusesUnlocked | WarnsOfUnlocked | SilentOfUnlocked
 
 -- | Whether the flake's lock file is committed once it is written, and the
 -- summary of the commit, empty for one that says what was done.
-data LockCommit = LeavesUncommitted | CommitsLock !Text
+data LockCommit = LeavesUncommitted | CommitsLock !ByteString
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
@@ -88,10 +91,19 @@ data LockedFlake = LockedFlake
 -- | A lock file's place on disk.
 data LockPlace = LockPlace
   { lpPath :: !OsPath,
-    -- | Its path in the tree that is committed.
+    lpTree :: !LockTree,
+    -- | Its path in that tree, as Git writes one.
     lpInTree :: !Text,
     lpPresence :: !LockPresence
   }
+  deriving (Eq, Show)
+
+-- | The tree on disk that a flake is in.
+data LockTree
+  = -- | A directory.
+    PlainTree
+  | -- | The Git work tree at a path, whose files count once Git tracks them.
+    GitWorkTree !OsPath
   deriving (Eq, Show)
 
 -- | Whether a file is there.
@@ -116,7 +128,7 @@ data LockPlan
     WriteOutput !OsPath
   | -- | It is written to the flake's directory, once what changed has been
     -- warned of, and committed with a message where that was asked for.
-    WriteLock !OsPath !Text !(Maybe Text)
+    WriteLock !LockPlace !Text !(Maybe ByteString)
   deriving (Eq, Show)
 
 -- | What is to become of the lock file a flake's inputs came to, given the
@@ -169,11 +181,11 @@ writtenTo use flake = (ToOutput <$> luOutput use) <|> (ToFlake <$> lfPlace flake
 
 -- | The writing of a flake's lock file, given what changed in it.
 writeLock :: LockPlace -> LockCommit -> Text -> LockPlan
-writeLock (LockPlace path inTree presence) commit changes = WriteLock path warning message
+writeLock place commit changes = WriteLock place warning message
   where
-    shownPath = "\"" <> hostPathText path <> "\""
+    shownPath = "\"" <> hostPathText (lpPath place) <> "\""
     listed = T.stripEnd changes
-    (warning, done) = case presence of
+    (warning, done) = case lpPresence place of
       LockIsMissing -> ("creating lock file " <> shownPath <> ": \n" <> listed, "Add")
       LockIsThere
         | T.null listed -> ("updating lock file " <> shownPath, "Update")
@@ -181,5 +193,5 @@ writeLock (LockPlace path inTree presence) commit changes = WriteLock path warni
     message = case commit of
       LeavesUncommitted -> Nothing
       CommitsLock summary ->
-        Just ((if T.null summary then inTree <> ": " <> done else summary) <> "\n\nFlake lock file updates:\n\n" <> uncoloured changes)
-    uncoloured = TE.decodeUtf8Lenient . filterLogLine DropEscapes . TE.encodeUtf8
+        Just ((if BS.null summary then TE.encodeUtf8 (lpInTree place <> ": " <> done) else summary) <> "\n\nFlake lock file updates:\n\n" <> uncoloured changes)
+    uncoloured = filterLogLine DropEscapes . TE.encodeUtf8

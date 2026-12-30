@@ -116,6 +116,7 @@ module Nix.Eval
     GitRemote (..),
     workTreeIsDirty,
     gitRemoteText,
+    repositoryVariables,
     gitFetchUrl,
     lsRemoteHead,
 
@@ -5841,9 +5842,10 @@ commitTime site commit = gitDecimal site ["show", "-s", "--no-show-signature", "
 -- ('configurationVariables'), which git keeps there; the namespace its
 -- refs are read under; the tree it would read attributes from in place
 -- of the work tree; the quarantine git gives a hook that receives a
--- push, under which git refuses to write any ref; and the template a
--- repository git makes is made from, which outranks the one a command
--- line names in its configuration.
+-- push, under which git refuses to write any ref; the store of refs that
+-- a newer git takes from its environment; and the template a repository
+-- git makes is made from, which outranks the one a command line names in
+-- its configuration.
 repositoryVariables :: [Text]
 repositoryVariables =
   [ "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -5858,6 +5860,7 @@ repositoryVariables =
     "GIT_REPLACE_REF_BASE",
     "GIT_PREFIX",
     "GIT_SHALLOW_FILE",
+    "GIT_REFERENCE_BACKEND",
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
     "GIT_ATTR_SOURCE",
