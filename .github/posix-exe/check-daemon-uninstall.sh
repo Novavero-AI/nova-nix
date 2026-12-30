@@ -237,7 +237,7 @@ echo notices >"$work/from/$stem/THIRD-PARTY-NOTICES.txt"
 chmod +x "$work/from/$stem/bin/"*
 tar -C "$work/from" -czf "$work/from/$stem.tar.gz" "$stem"
 (cd "$work/from" && shasum -a 256 "$stem.tar.gz" >SHA256SUMS)
-curl -fsSL --retry 3 -o "$work/install.sh" "$installer_url"
+curl -fsSL --retry 3 --retry-all-errors -o "$work/install.sh" "$installer_url"
 
 export HOME="$work/home"
 unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_STATE_HOME NIX_CACHE_HOME NIX_STATE_HOME ZDOTDIR

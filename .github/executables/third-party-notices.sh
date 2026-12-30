@@ -115,7 +115,7 @@ sha256() {
 # status URL FILE: the file at the URL is FILE, and the HTTP status is
 # printed.
 status() {
-  curl --silent --show-error --location --retry 8 --output "$2" --write-out '%{http_code}' "$1"
+  curl --silent --show-error --location --retry 8 --retry-all-errors --output "$2" --write-out '%{http_code}' "$1"
 }
 
 # unpack NAME VERSION KIND HASH: the package's sources, in
