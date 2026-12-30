@@ -38,7 +38,7 @@ import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Cli.Exchange (binFolder, lockName, nextName, posixDaemonFolder, posixDaemonRecord, posixDaemonUnit)
+import Nix.Cli.Exchange (binFolder, darwinDaemonPlist, lockName, nextName, posixDaemonFolder, posixDaemonRecord, posixDaemonUnit)
 import Nix.Cli.Self.Plan (Consent (..), Place (..), SelfPlan (..), StoreFate (..), homeOfAnotherText, posixEveryUserText, posixScriptUninstall, refusedWith)
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..))
 import System.FilePath.Posix (splitDirectories, takeDirectory)
@@ -50,7 +50,7 @@ import System.FilePath.Posix (splitDirectories, takeDirectory)
 -- | What an install for every user leaves on a POSIX machine: the unit file of
 -- Linux or the job of macOS, its folder and its record.
 everyUserMarks :: [FilePath]
-everyUserMarks = [posixDaemonUnit, "/Library/LaunchDaemons/ai.novavero.nova-nix.daemon.plist", posixDaemonFolder, posixDaemonRecord]
+everyUserMarks = [posixDaemonUnit, darwinDaemonPlist, posixDaemonFolder, posixDaemonRecord]
 
 -- | What is in the folder of an install, given the names in it, whether it has
 -- the program, and whether @bin@ is missing or an empty folder.  A folder with

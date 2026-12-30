@@ -14,6 +14,7 @@ module Nix.Cli.Self.Posix.VolumePlan
     bootLabel,
     supportFolder,
     passwordName,
+    systemFolders,
 
     -- * What the programs print
     DiskInfo (..),

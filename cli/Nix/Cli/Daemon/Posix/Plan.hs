@@ -1,6 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | What @nova-nix daemon uninstall@ does on Linux, given what it found, and
+-- | What @nova-nix daemon uninstall@ does on Linux and macOS, given what it found, and
 -- what it shares with @daemon install@ ("Nix.Cli.Daemon.Posix.InstallPlan"):
 -- the accounts, the paths, the rules a walk of the store goes by, the steps,
 -- the reasons to refuse and the words for them.  Nothing here touches a
@@ -13,6 +13,7 @@ module Nix.Cli.Daemon.Posix.Plan
     -- * What the systems differ by
     Convention (..),
     linuxConvention,
+    macConvention,
 
     -- * The build users
     buildGroupName,
@@ -51,6 +52,7 @@ module Nix.Cli.Daemon.Posix.Plan
     buildsIn,
     sharedStoreMode,
     faultOf,
+    installTraces,
     entered,
 
     -- * What was found
@@ -80,7 +82,7 @@ module Nix.Cli.Daemon.Posix.Plan
 where
 
 import Data.Bits (complement, (.&.))
-import Data.List (nub)
+import Data.List (nub, partition, sort)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
@@ -135,19 +137,23 @@ ownerAsked verb caller changes named
 -- What the systems differ by
 -- ---------------------------------------------------------------------------
 
--- | What the plans of one system differ by from another's.
+-- | What the plans of Linux and macOS differ by.
 data Convention = Convention
   { -- | What the name of a build user begins with.
     conventionUserPrefix :: !Text,
     -- | The id of the build users' group, which their ids follow.
     conventionGroupId :: !Word32,
     -- | What starts the daemon with the machine.
-    conventionManager :: !Text
+    conventionManager :: !Text,
+    -- | Whether the build users are made before the folder of the store is
+    -- taken, so that a system that refuses to make them leaves it as it was.
+    conventionAccountsFirst :: !Bool
   }
   deriving (Eq, Show)
 
-linuxConvention :: Convention
-linuxConvention = Convention "nixbld" 30000 "systemd"
+linuxConvention, macConvention :: Convention
+linuxConvention = Convention "nixbld" 30000 "systemd" False
+macConvention = Convention "_nixbld" 350 "launchd" True
 
 -- ---------------------------------------------------------------------------
 -- The build users
@@ -265,7 +271,9 @@ data Node = Node
 data Should = Should
   { shouldOwner :: !Owner,
     shouldMode :: !Word32,
-    -- | Whether its extended attributes, ACLs among them, are removed.
+    -- | Whether what the node carries beside its mode is removed: on Linux
+    -- its extended attributes, ACLs among them.  macOS removes an ACL from
+    -- every node it changes and keeps the attributes.
     shouldStrip :: !Bool
   }
   deriving (Eq, Show)
@@ -298,6 +306,8 @@ data Fault
   | -- | A file that has a name outside the store too.
     LinkedOutside
   | DeviceNode
+  | -- | A socket that cannot be held open, as on macOS.
+    SocketNode
   | -- | A folder on another device than the store, which a walk does not
     -- enter.
     OtherDevice
@@ -315,10 +325,10 @@ data Fault
 --
 -- An account can move a file that is not its own into a folder that is, one
 -- of root's among them, and giving that away would give away whatever it is.
--- So a folder that is not root's is to hold its owner's nodes alone, which
--- is all that a build leaves in one, and all that an uninstall cut short
--- does, since a folder changes hands after what it holds.  Where root is the
--- owner nothing is given away.
+-- So a folder that is not root's is to hold its owner's nodes, which is all
+-- that a build leaves in one, and those that are the new owner's already, as
+-- an uninstall cut short leaves them, since a folder changes hands after what
+-- it holds.  Where root is the owner nothing is given away.
 handBackRule :: Owner -> Word32 -> [Word32] -> Word64 -> Rule
 handBackRule owner rootUser builders device =
   Rule (Set.fromList (ownerUser owner : rootUser : builders)) device [] should strayed FolderLast
@@ -327,7 +337,7 @@ handBackRule owner rootUser builders device =
     strayed _ folder node
       | ownerUser owner /= rootUser,
         nodeUser folder /= rootUser,
-        nodeUser node /= nodeUser folder =
+        nodeUser node `notElem` [nodeUser folder, ownerUser owner] =
           Just Strayed
       | otherwise = Nothing
     closedBits = 0o6022
@@ -338,8 +348,9 @@ handBackStore owner = Should owner 0o755 False
 
 -- | The rules of an install, which takes the folder of the store for root
 -- from whoever's it is: the owner given, or root.  Everything goes to root
--- with no write access for the group or others, no set-id bit and no extended
--- attribute, and each folder changes hands before what it holds is read.
+-- with no write access for the group or others and no set-id bit, on Linux
+-- with no extended attribute and on macOS with no ACL, and each folder changes
+-- hands before what it holds is read.
 -- What everyone can change is refused.
 --
 -- Outside the store is what the daemon reads and runs as root, so there
@@ -471,9 +482,15 @@ data Found = Found
     foundRecord :: !Record,
     -- | The accounts that have a build user's name, with its number.
     foundUsers :: ![(Word32, Account)],
+    -- | The numbers of the build users that an install left unfinished: they
+    -- have its note, and no id or no group.
+    foundUnfinished :: ![Word32],
     foundGroup :: !(Maybe Group),
     -- | 'Nothing' where there is no folder of the store.
     foundNix :: !(Maybe NixDir),
+    -- | Whether the folder of the store is the empty one that its volume is
+    -- mounted on, the volume not being mounted.
+    foundUnmounted :: !Bool,
     -- | Which of the folder and the store is a link or no folder.
     foundLinks :: ![FilePath],
     -- | Upstream Nix's database for the store, where it is there.
@@ -590,20 +607,34 @@ data Refusal
     ConfigOpen !FilePath !(NonEmpty FilePath)
   deriving (Eq, Show)
 
+-- | Whether anything of an install for every user is there: its service, its
+-- record, a build user, or the build users' group with no one in it.
+installTraces :: Found -> Bool
+installTraces found =
+  foundService found
+    || foundRecord found /= NoRecord
+    || any (uncurry (isOurAccount convention)) (foundUsers found)
+    || not (null (foundUnfinished found))
+    || any (\group -> groupId group == conventionGroupId convention && null (groupMembers group)) (foundGroup found)
+  where
+    convention = foundConvention found
+
 -- | The plan of an uninstall, or every reason there is to refuse it.  Where
--- there is no unit, record or build user of an install, there is nothing to
+-- there is nothing of an install, there is nothing to
 -- do, and nothing to refuse.
 uninstallPlan :: Found -> Either (NonEmpty Refusal) Plan
 uninstallPlan found
-  | not installed = Right (Plan [] [] False)
+  | not installed = Right (Plan [] ["The volume of " <> T.pack nix <> " is not mounted, so what is on it was not looked at." | foundUnmounted found] False)
   | otherwise = maybe (Right (Plan steps notes True)) Left (nonEmpty refusals)
   where
     nix = foundNixPath found
     convention = foundConvention found
     userName = buildUserName convention
-    ours = [userName number | (number, account) <- foundUsers found, isOurAccount convention number account]
-    others = [userName number | (number, account) <- foundUsers found, not (isOurAccount convention number account)]
-    installed = foundService found || foundRecord found /= NoRecord || not (null ours)
+    (mine, another) = partition (uncurry (isOurAccount convention)) (foundUsers found)
+    removed = sort (map fst mine <> foundUnfinished found)
+    ours = map userName removed
+    others = map (userName . fst) another
+    installed = installTraces found
     refusals =
       map NotAFolder (foundLinks found)
         <> catMaybes
@@ -637,7 +668,7 @@ uninstallPlan found
         [MarkRemoving (recordIn nix) | isJust (foundNix found), foundRecord found /= RecordedRemoving]
           <> [RemoveService | foundService found]
           <> [GiveStore (storeIn nix) owner | surveyToGive (foundSurvey found)]
-          <> foldMap (pure . RemoveUsers) (nonEmpty [number | (number, account) <- foundUsers found, isOurAccount convention number account])
+          <> foldMap (pure . RemoveUsers) (nonEmpty removed)
           <> [RemoveGroup | removesGroup]
           <> map RemoveDaemonDir (foundDaemonDirs found)
           <> [RemoveEmptyDir (stateDirIn nix) | removesState]
@@ -669,6 +700,9 @@ uninstallPlan found
         ownerUser owner /= foundRootUser found
       ]
         <> programNotes
+        <> [ "The store on the volume at " <> T.pack nix <> " stays root's until the volume is mounted and this command is run again."
+           | foundUnmounted found
+           ]
         <> [left (T.pack folder) "it is a mount of its own" | folder <- foundOwnMounts found]
         <> [left ("the user " <> name) "nova-nix did not make it" | name <- others]
         <> [ left ("the group " <> buildGroupName) why
@@ -737,6 +771,7 @@ refusalText = \case
   Unfit Foreign path -> T.pack path <> " is neither root's, the owner's nor a build user's"
   Unfit LinkedOutside path -> T.pack path <> " also has a name elsewhere, so changing its owner or mode would change that file there too"
   Unfit DeviceNode path -> T.pack path <> " is a device, which its owner could open"
+  Unfit SocketNode path -> T.pack path <> " is a socket, which this system cannot open to hold it while it changes hands; stop what uses it and remove it"
   Unfit OtherDevice path -> T.pack path <> " is on another device than the store, as a mount or a subvolume is"
   Unfit Strayed path -> T.pack path <> " belongs to another account than the folder it is in, so it may have been moved there; remove it, or give it to the folder's owner, first"
   Mounted path -> "there is a mount at " <> T.pack path <> ", which has to be unmounted first"

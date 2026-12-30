@@ -1,8 +1,9 @@
 {-# LANGUAGE LambdaCase #-}
 
 -- | What @daemon install@ and @daemon uninstall@ ask a POSIX system
--- ("Nix.Cli.Daemon.Posix"): where the parts of an install are, and what a
--- system does its own way, as "Nix.Cli.Daemon.Posix.Linux" does.
+-- ("Nix.Cli.Daemon.Posix"): where the parts of an install are, and what
+-- Linux ("Nix.Cli.Daemon.Posix.Linux") and macOS
+-- ("Nix.Cli.Daemon.Posix.Darwin") each do their own way.
 module Nix.Cli.Daemon.Posix.Host
   ( Places (..),
     Accounts (..),
@@ -32,6 +33,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError)
 import qualified System.Posix.Files as Posix
+import System.Posix.Types (Fd)
 import qualified System.Posix.User as User
 import qualified System.Process as Process
 
@@ -75,29 +77,51 @@ data Places = Places
     placeHost :: !Host
   }
 
--- | What a system does its own way.
+-- | What Linux and macOS each do their own way.
 data Host = Host
   { hostConvention :: !Convention,
     hostPlatform :: !(Places -> Bool -> IO Platform),
+    -- | Whether every build runs through the sandbox helper.
+    hostNeedsHelper :: !Bool,
+    -- | The folders the system keeps in a volume, which are no part of a
+    -- store.
+    hostSystemNames :: ![FilePath],
+    -- | Whether the folder of the store is a volume of its own, which may not
+    -- be mounted.
+    hostStoreVolume :: !Bool,
+    -- | How the folder of the store comes to be, for the user with this id,
+    -- where it has not: each step with what it is and how it is done, or why
+    -- none is.
+    hostMakeNix :: !(Word32 -> IO (Either Text [(Text, IO (Either Text ()))])),
     -- | The files of a service that runs the program given.
     hostServiceFiles :: !(Places -> FilePath -> NonEmpty ServiceFile),
+    -- | What a service leaves, in the order it is removed in.
+    hostServicePaths :: !(Places -> [FilePath]),
+    -- | What of the service root runs or is run by, which no other account may
+    -- be able to change.
+    hostServiceJudged :: !(Places -> [FilePath]),
     hostServiceRuns :: !(Places -> IO Bool),
     -- | Of a service whose file is there: whether its manager has it as the
     -- file is and starts it with the machine.
     hostServiceEnabled :: !(Places -> IO Bool),
     hostEnableService, hostRemoveService :: !(Places -> IO ()),
     -- | What an install says of starting the daemon.
-    hostStartText :: !Text,
-    -- | The build users there are.
-    hostBuildUsers :: !(Places -> IO [(Word32, Account)]),
+    hostStartText :: !(Places -> IO Text),
+    -- | The build users there are, and the numbers of those left unfinished.
+    hostBuildUsers :: !(Places -> IO ([(Word32, Account)], [Word32])),
     hostMakeGroup, hostRemoveGroup :: !(Places -> IO ()),
     -- | Make the build user with this number, in the group; list one that is
     -- there in it; and remove one.
     hostMakeUser, hostJoinGroup, hostRemoveUser :: !(Places -> Word32 -> IO ()),
     -- | Whether a node the walk holds has attributes a change of it removes,
-    -- given a path that names it.
-    hostHasAttributes :: !(Should -> IO FilePath -> IO Bool),
-    hostStripAttributes :: !(Should -> IO FilePath -> IO ())
+    -- given its descriptor and a path that names it.
+    hostHasAttributes :: !(Should -> Fd -> IO FilePath -> IO Bool),
+    hostStripAttributes :: !(Should -> Fd -> IO FilePath -> IO ()),
+    -- | Whether an access control list of the node at a path, a link as
+    -- itself, allows something that its owner and mode do not tell.
+    hostAclAllows :: !(FilePath -> IO Bool),
+    -- | Clear the flags that keep a node held open from being changed.
+    hostClearFlags :: !(Fd -> IO ())
   }
 
 -- | The startup files of the system that an install adds its @PATH@ lines to.

@@ -1,11 +1,16 @@
--- | What @nova-nix daemon install@ does on Linux, given what it found: the
--- reasons to refuse, the steps still to be done, and the files of the
--- service.
+{-# LANGUAGE LambdaCase #-}
+
+-- | What @nova-nix daemon install@ does on Linux and macOS, given what it
+-- found: the reasons to refuse, the steps still to be done, and the files of
+-- the service.
 module Nix.Cli.Daemon.Posix.InstallPlan
   ( InstallFound (..),
     Platform (..),
     installPlan,
+    stepsAfterMaking,
     unitText,
+    darwinPlist,
+    darwinScript,
   )
 where
 
@@ -60,8 +65,9 @@ data InstallFound = InstallFound
     -- | The sandbox helper beside the program, where every build runs through
     -- it and it is missing.
     installNoHelper :: !(Maybe FilePath),
-    -- | Each file of the service as it is to be, with what is there.
-    installService :: ![(ServiceFile, Maybe Text)],
+    -- | Each file of the service as it is to be, with the mode and text of
+    -- what is there.
+    installService :: ![(ServiceFile, Maybe (Word32, Text))],
     -- | Whether the service's manager has it as its files are and starts it
     -- at boot.
     installServiceEnabled :: !Bool,
@@ -111,7 +117,8 @@ installPlan found = maybe (Right steps) Left (nonEmpty refusals)
              any (`notElem` ["lost+found", takeFileName (recordIn nix) <> ".new"]) (installNixNames found),
              foundRecord seen == NoRecord,
              not (foundService seen),
-             null ours
+             null ours,
+             null (foundUnfinished seen)
            ]
         <> [ForeignUser (userName number) | (number, account) <- foundUsers seen, not (isOurAccount convention number account)]
         <> [UserIdTaken (buildUserId convention number) (userName number) name | (number, name) <- installUserIdHolders found, number `notElem` named]
@@ -144,14 +151,17 @@ installPlan found = maybe (Right steps) Left (nonEmpty refusals)
     marks = foundRecord seen /= RecordedInstalled || takes
     shared = lookup store (installFolders found) == Just (NixDir rootUser gid 0o1775)
     listed = maybe [] groupListed (foundGroup seen)
-    unwritten = [file | (file, there) <- installService found, there /= Just (serviceFileText file)]
-    steps =
-      [MakeNixDir nix | isNothing (foundNix seen)]
-        <> [MarkConverting (recordIn nix) | marks, foundRecord seen /= RecordedConverting]
-        <> [TakeNix nix owner | takes, Just owner <- [foundOwner seen]]
-        <> [MakeGroup | isNothing (foundGroup seen)]
+    unwritten = [file | (file, there) <- installService found, there /= Just (serviceFileMode file, serviceFileText file)]
+    accounts =
+      [MakeGroup | isNothing (foundGroup seen)]
         <> each MakeUsers [new | new <- buildUserNumbers, new `notElem` named]
         <> each JoinGroup [old | old <- ours, userName old `notElem` listed]
+    taking =
+      [MarkConverting (recordIn nix) | marks, foundRecord seen /= RecordedConverting]
+        <> [TakeNix nix owner | takes, Just owner <- [foundOwner seen]]
+    steps =
+      [MakeNixDir nix | isNothing (foundNix seen)]
+        <> (if conventionAccountsFirst convention then accounts <> taking else taking <> accounts)
         <> [ShareStore store | not shared]
         <> [ MakeDaemonDir folder
            | folder <- [varDirIn nix, stateDirIn nix, socketDirIn nix, poolDirIn nix],
@@ -163,6 +173,17 @@ installPlan found = maybe (Right steps) Left (nonEmpty refusals)
     each step = foldMap (pure . step) . nonEmpty
     -- What systemd reads as something else in a unit, or not at all.
     unnameable c = isSpace c || isControl c || c `elem` ("\"'\\%$" :: String)
+
+-- | The daemon's steps still to be done once the steps given have made the
+-- folder of the store, which none of them then makes again.
+stepsAfterMaking :: [making] -> [Step] -> [Step]
+stepsAfterMaking making steps
+  | null making = steps
+  | otherwise = [step | step <- steps, not (makesNix step)]
+  where
+    makesNix = \case
+      MakeNixDir _ -> True
+      _ -> False
 
 -- | The unit of the daemon's service, which runs the program given.  A
 -- program with a path systemd would read otherwise is refused before this.
@@ -188,4 +209,48 @@ unitText nix program =
       "",
       "[Install]",
       "WantedBy=multi-user.target"
+    ]
+
+-- | The script the daemon's job runs on macOS, under a name of nova-nix's,
+-- which is what macOS lists among the login items, given the program, whose
+-- path holds no quote.  It waits for the volume the program is on.
+darwinScript :: FilePath -> Text
+darwinScript program =
+  T.unlines
+    [ "#!/bin/sh",
+      "# Runs the nova-nix daemon.",
+      "/bin/wait4path " <> quoted <> " && exec " <> quoted <> " daemon"
+    ]
+  where
+    quoted = "'" <> T.pack program <> "'"
+
+-- | The property list of the daemon's job on macOS, given its label, the
+-- script and the file it logs to, none of which holds anything XML would
+-- read.
+darwinPlist :: Text -> FilePath -> FilePath -> Text
+darwinPlist label script logFile =
+  T.unlines
+    [ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+      "<plist version=\"1.0\">",
+      "<dict>",
+      "  <key>Label</key>",
+      "  <string>" <> label <> "</string>",
+      "  <key>RunAtLoad</key>",
+      "  <true/>",
+      "  <key>KeepAlive</key>",
+      "  <true/>",
+      "  <key>ProgramArguments</key>",
+      "  <array>",
+      "    <string>" <> T.pack script <> "</string>",
+      "  </array>",
+      "  <key>StandardErrorPath</key>",
+      "  <string>" <> T.pack logFile <> "</string>",
+      "  <key>SoftResourceLimits</key>",
+      "  <dict>",
+      "    <key>NumberOfFiles</key>",
+      "    <integer>1048576</integer>",
+      "  </dict>",
+      "</dict>",
+      "</plist>"
     ]

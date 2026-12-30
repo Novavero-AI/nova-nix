@@ -1,7 +1,8 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE LambdaCase #-}
 
 -- | @nova-nix daemon install@ and @daemon uninstall@ on a POSIX system, where
--- only Linux is served.  Windows has its own, in the library.
+-- Linux and macOS are served.  Windows has its own, in the library.
 module Nix.Cli.Daemon.Command
   ( Output (..),
     posixInstall,
@@ -69,22 +70,36 @@ posixUninstall = Just uninstall
 
 install :: Maybe Word32 -> Changes -> IO (Either Text (Maybe Text, [FilePath])) -> Output -> IO (Either Text ())
 install named changes readSettings output
-  | os /= "linux" = pure (Left "this system is not served yet")
+  | os `notElem` servedSystems = pure (Left "this system is not served yet")
   | otherwise = asked "install" named changes $ \owner -> do
       program <- getExecutablePath >>= Dir.canonicalizePath
       asTheService
       settings <- readSettings
-      found <- Posix.lookToInstall machine owner program settings
-      case first (refusedWith refusalText) (installPlan found) of
+      let planned = do
+            found <- Posix.lookToInstall machine owner program settings
+            pure (first (refusedWith refusalText) (installPlan found))
+      start <- hostStartText host machine
+      -- How the folder of the store comes to be is planned first, and both
+      -- are refused before either changes anything.
+      hostMakeNix host owner >>= \case
         Left why -> pure (Left why)
-        Right [] -> Right <$> say ["nova-nix is installed for every user already; nothing was changed.", hostStartText host]
-        Right steps
-          | changes == DryRun -> Right <$> outputDryRun output (map (describe machine) steps)
-          | otherwise -> carryOut machine output steps ["nova-nix's daemon is installed.", hostStartText host]
+        Right making ->
+          planned >>= \case
+            Left why -> pure (Left why)
+            Right steps
+              | null making, null steps -> Right <$> say ["nova-nix is installed for every user already; nothing was changed.", start]
+              | changes == DryRun -> Right <$> outputDryRun output (map fst making <> map (describe machine) (stepsAfterMaking making steps))
+              | null making -> installed start steps
+              | otherwise ->
+                  -- What is at the folder is another thing once it is made.
+                  doAll output fst snd making >>= \case
+                    Left why -> pure (Left why)
+                    Right () -> planned >>= either (pure . Left) (installed start)
   where
-    machine = Posix.thisMachine
+    machine = Posix.thisMachine (outputSay output)
     host = placeHost machine
     say = mapM_ (outputSay output)
+    installed start steps = carryOut machine output steps ["nova-nix's daemon is installed.", start]
 
 -- | Read the configuration as the daemon's service does from here on: with
 -- none of the variables of the caller's that move the files or add to them,
@@ -95,20 +110,20 @@ asTheService =
 
 uninstall :: Maybe Word32 -> Changes -> Output -> IO (Either Text ())
 uninstall named changes output
-  | os /= "linux" = pure (Left ("this system is not served yet; run " <> posixScriptUninstall <> " --daemon"))
+  | os `notElem` servedSystems = pure (Left ("this system is not served yet; run " <> posixScriptUninstall <> " --daemon"))
   | otherwise = asked "uninstall" named changes $ \owner -> do
       found <- Posix.lookAt machine owner
       case first (refusedWith refusalText) (uninstallPlan found) of
         Left why -> pure (Left why)
         Right plan
           | not (planInstalled plan) ->
-              Right <$> say ["nova-nix is not installed for every user on this machine; nothing was changed."]
+              Right <$> say ("nova-nix is not installed for every user on this machine; nothing was changed." : planNotes plan)
           | changes == DryRun -> do
               outputDryRun output (map (describe machine) (planSteps plan))
               Right <$> say (planNotes plan)
           | otherwise -> carryOut machine output (planSteps plan) (done plan : planNotes plan)
   where
-    machine = Posix.thisMachine
+    machine = Posix.thisMachine (outputSay output)
     say = mapM_ (outputSay output)
     done plan
       | null (planSteps plan) = "Nothing was changed."
@@ -125,18 +140,29 @@ asked verb named changes go = do
 
 -- | Do the steps, saying each, and then what is given.
 carryOut :: Places -> Output -> [Step] -> [Text] -> IO (Either Text ())
-carryOut machine output steps said = do
-  ended <- runSteps perform steps
-  case ended of
-    Finished -> Right <$> mapM_ (outputSay output) said
-    Stopped {} -> pure (Left (T.intercalate "\n" (stoppedWith (describe machine) ended <> [carryOnText])))
+carryOut machine output steps said =
+  doAll output (describe machine) perform steps >>= either (pure . Left) (const (Right <$> mapM_ (outputSay output) said))
   where
-    perform one = do
-      outputSay output (describe machine one <> ".")
-      first (T.pack . removalFailureMessage) <$> try (Posix.perform machine one)
+    perform one = first (T.pack . removalFailureMessage) <$> try (Posix.perform machine one)
+
+-- | Do the steps, saying each, given what each is and how it is done.
+doAll :: Output -> (step -> Text) -> (step -> IO (Either Text ())) -> [step] -> IO (Either Text ())
+doAll output describing perform steps = do
+  ended <- runSteps one steps
+  pure $ case ended of
+    Finished -> Right ()
+    Stopped {} -> Left (T.intercalate "\n" (stoppedWith describing ended <> [carryOnText]))
+  where
+    one step = do
+      outputSay output (describing step <> ".")
+      perform step
 
 -- | A step of the daemon's, as the system of the machine says it.
 describe :: Places -> Step -> Text
 describe = describeStep . hostConvention . placeHost
+
+-- | The systems the @daemon@ commands serve, as 'os' names them.
+servedSystems :: [String]
+servedSystems = ["linux", "darwin"]
 
 #endif

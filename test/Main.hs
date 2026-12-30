@@ -192,6 +192,7 @@ import Test.Daemon
     testDaemonWire,
   )
 import Test.DaemonClient (testDaemonClient, testDaemonClientIO)
+import Test.DaemonDarwin (testDaemonDarwin, testDaemonDarwinIO)
 import Test.DaemonInstallPosix (testDaemonInstallPosix, testDaemonInstallPosixIO)
 import Test.DaemonPipe
   ( daemonPipeAccounts,
@@ -1007,6 +1008,7 @@ runSuite = do
           testSelfVolume,
           testDaemonUninstallPosix,
           testDaemonInstallPosix,
+          testDaemonDarwin,
           testSelfInstallIO,
           testSelfInstallPosixIO,
           testSelfUninstallIO,
@@ -1014,6 +1016,7 @@ runSuite = do
           testSelfVolumeIO,
           testDaemonUninstallPosixIO,
           testDaemonInstallPosixIO,
+          testDaemonDarwinIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

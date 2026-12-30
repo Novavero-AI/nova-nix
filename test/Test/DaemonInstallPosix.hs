@@ -1,5 +1,6 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | @nova-nix daemon install@ on Linux: the plans
 -- ("Nix.Cli.Daemon.Posix.InstallPlan"), and on POSIX the look and the steps
@@ -8,6 +9,11 @@
 module Test.DaemonInstallPosix
   ( testDaemonInstallPosix,
     testDaemonInstallPosixIO,
+
+    -- * What the tests of macOS use too
+    cleanPlatform,
+    fresh,
+    oneUser,
   )
 where
 
@@ -26,14 +32,19 @@ import Test.DaemonUninstallPosix (bare, ourAccount)
 import Test.Harness (allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
+import Control.Exception (IOException, bracket, try)
+import Control.Monad (when)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
-import Data.List (isPrefixOf, sortOn)
+import Data.List (isInfixOf, isPrefixOf, sortOn)
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
 import System.Info (os)
 import System.Process (readProcess)
 import Nix.Cli.Daemon.Posix (Accounts (..), Places (..), lookToInstall, perform)
+import Nix.Cli.Daemon.Posix.Host (Host (..))
+import qualified Network.Socket as Socket
+import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, (</>))
 import qualified System.Posix.Files as Posix
@@ -55,7 +66,7 @@ unitFile :: ServiceFile
 unitFile = ServiceFile unitPath 0o644 (unitText "/nix" program)
 
 holding :: Text -> InstallFound -> InstallFound
-holding text found = found {installService = [(unitFile, Just text)]}
+holding text found = found {installService = [(unitFile, Just (serviceFileMode unitFile, text))]}
 
 -- | A machine with no @\/nix@.
 fresh :: InstallFound
@@ -172,6 +183,10 @@ plans =
       holding "another" made,
       Right [WriteUnit unitFile, EnableUnit]
     ),
+    ( "a file of the service with another mode is written again",
+      made {installService = [(unitFile, Just (0o600, serviceFileText unitFile))]},
+      Right [WriteUnit unitFile, EnableUnit]
+    ),
     ( "a daemon folder that not every user reaches is made so",
       folderNow "/nix/var" (NixDir 0 0 0o700) made,
       Right [MakeDaemonDir "/nix/var"]
@@ -267,6 +282,9 @@ testDaemonInstallPosix = do
       runTest "plans" $ allFailures [assertEqual label expected (stepsOf found) | (label, found, expected) <- plans],
       runTest "what is refused" $ allFailures [assertEqual label (Left expected) (stepsOf found) | (label, found, expected) <- refusals],
       runTestM "a run cut short and run again does the rest" (quickly prop_runAgainDoesTheRest),
+      runTest "the folder of the store is not made again once what comes before has made it" $
+        assertEqual "after making" [MakeGroup] (stepsAfterMaking [()] [MakeNixDir "/nix", MakeGroup])
+          `andThen` assertEqual "with nothing to make" [MakeNixDir "/nix"] (stepsAfterMaking ([] :: [()]) [MakeNixDir "/nix"]),
       runTest "the unit" $
         assertEqual
           "unit"
@@ -331,6 +349,16 @@ installPlaces base = do
   for_ ["useradd", "groupadd"] $ \name -> writeNode (base </> "programs" </> name) 0o755
   pure (places {placeRootGroup = given}, user, given)
 
+-- | The places given, where the action runs once the walk has come to remove
+-- what the node at the path carries.
+whileStripped :: FilePath -> IO () -> Places -> IO Places
+whileStripped path action places = do
+  node <- Posix.fileID <$> Posix.getSymbolicLinkStatus path
+  let strip _ fd _ = do
+        status <- Posix.getFdStatus fd
+        when (Posix.fileID status == node) action
+  pure places {placeHost = (placeHost places) {hostStripAttributes = strip}}
+
 testDaemonInstallPosixIO :: IO [Bool]
 testDaemonInstallPosixIO = do
   putStrLn "daemon install on a tree:"
@@ -386,6 +414,46 @@ testDaemonInstallPosixIO = do
         pure $
           assertEqual "survey" cleanSurvey (foundSurvey (installSeen found))
             `andThen` assertEqual "unchanged" before after,
+      runTestM "a node that changes hands before its attributes are gone is a failure that names it" $ onFolder $ \base -> do
+        let nix = base </> "nix"
+            -- A time of change that stands for another owner.
+            stolen = 1
+        outcomes <- for ["store/a-x", "store/a-x/data"] $ \name -> do
+          removeTree nix
+          oneUserTree base
+          (places, user, _) <- installPlaces base
+          own <- fromIntegral <$> User.getEffectiveGroupID
+          changed <- whileStripped (nix </> name) (Posix.setFileTimes (nix </> name) stolen stolen) places
+          let taking = changed {placeUserOf = \status -> if Posix.modificationTime status == stolen then user + 1 else user}
+          ended <- try (perform taking (TakeNix nix (Owner user own)))
+          pure (either (\(failure :: IOException) -> (nix </> name) `isInfixOf` show failure) (const False) ended)
+        pure (assertEqual "failed" [True, True] outcomes),
+      runTestM "the mode a take sets is told from what the node is once its attributes are gone" $ onFolder $ \base -> do
+        let nix = base </> "nix"
+        modes <- for ["store/a-x", "store/a-x/data"] $ \name -> do
+          removeTree nix
+          oneUserTree base
+          (places, user, _) <- installPlaces base
+          own <- fromIntegral <$> User.getEffectiveGroupID
+          changed <- whileStripped (nix </> name) (Posix.setFileMode (nix </> name) 0o4775) places
+          perform changed (TakeNix nix (Owner user own))
+          fst <$> nodeAt (nix </> name)
+        pure (assertEqual "modes" [0o755, 0o755] modes),
+      runTestM "a socket in the store is taken on Linux, and is a fault that names it on macOS, which cannot hold one open" $ onFolder $ \base -> do
+        oneUserTree base
+        let nix = base </> "nix"
+            path = nix </> "store/s"
+        (places, user, _) <- installPlaces base
+        own <- fromIntegral <$> User.getEffectiveGroupID
+        bracket (Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol) Socket.close $ \socket -> do
+          Socket.bind socket (Socket.SockAddrUnix path)
+          Posix.setFileMode path 0o755
+          found <- lookToInstall places user (nix </> "bin/nova-nix") (Right (Nothing, []))
+          ended <- try (perform places (TakeNix nix (Owner user own)))
+          let held = os == "linux"
+          pure $
+            assertEqual "refused" [Unfit SocketNode path | not held] (surveyRefusals (foundSurvey (installSeen found)))
+              `andThen` assertEqual "taken" (if held then Right () else Left True) (either (\(failure :: IOException) -> Left (path `isInfixOf` show failure)) Right ended),
       runTestM "a take closes a set-user-id file and a folder the owner's group can write" $ onFolder $ \base -> do
         oneUserTree base
         let nix = base </> "nix"
