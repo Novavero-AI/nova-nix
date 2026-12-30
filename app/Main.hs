@@ -10,6 +10,7 @@
 -- reference's 'helpLines'.
 module Main (main) where
 
+import Command.Flake (flakeCommand)
 import Command.Session
   ( BuildCommandStop (..),
     CommandStore (..),
@@ -674,6 +675,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdPrintDevEnv target format layout -> readTarget config opts WantedShell target >>= \given -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir given format layout
     CmdTrust target format layout -> readTarget config opts WantedPackage target >>= \given -> chosenStore >>= \store -> trustCommand config opts store openings dataDir given format layout
     CmdDerivationShow target shown layout -> readTarget config opts WantedPackage target >>= \given -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir given shown layout
+    CmdFlake asked -> flakeCommand config opts chosenStore openings dataDir asked
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config store pushArgs
     CmdStoreAdd (Left refusal) -> failError (refusalText (ncExperimentalFeatures config) refusal)
     CmdStoreAdd (Right addArgs) -> chosenStore >>= \store -> storeAddCommand config opts store addArgs

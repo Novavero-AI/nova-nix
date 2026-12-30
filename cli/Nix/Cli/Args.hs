@@ -22,6 +22,7 @@ module Nix.Cli.Args
     namesFlake,
     commandTarget,
     PurityFlag (..),
+    flakeByDefault,
     evaluatesPurelyByDefault,
     AutoArg (..),
     OutLink (..),
@@ -62,6 +63,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
+import Nix.Cli.Flake (FlakeCommand, flakeArgument, flakeCommands, flakeLocker)
+import Nix.Cli.Locking (LockFlag, lockFlag)
 import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), DaemonPart (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
@@ -123,6 +126,8 @@ data CliOpts = CliOpts
     -- | @--accept-flake-config@ or @--no-accept-flake-config@, the last
     -- given: upstream's @accept-flake-config@ on this run.
     optAcceptFlakeConfig :: !(Maybe Bool),
+    -- | The flags that say how a flake is locked, in the order given.
+    optLockFlags :: ![LockFlag],
     -- | @--trace-verbose@: upstream's trace-verbose, turned on for this run.
     optTraceVerbose :: !Bool,
     -- | @--no-allow-import-from-derivation@: upstream's
@@ -210,6 +215,8 @@ data Command
   | -- | @derivation show@: print the derivations the selection names, for
     -- the target's derivation, as JSON laid out as the layout says.
     CmdDerivationShow !Target !ShownDerivations !JsonLayout
+  | -- | @flake@: what is asked of a flake itself.
+    CmdFlake !FlakeCommand
   | CmdPush !PushArgs
   | -- | @store add@: add the file system object at a path to the store, as
     -- the arguments say, or the refusal of the first flag value that is
@@ -354,6 +361,7 @@ storeFlagOf :: Command -> StoreFlag
 storeFlagOf (CmdDevelop {}) = SettingFlag
 storeFlagOf (CmdPrintDevEnv {}) = SettingFlag
 storeFlagOf (CmdDerivationShow {}) = SettingFlag
+storeFlagOf (CmdFlake {}) = SettingFlag
 storeFlagOf (CmdStoreAdd {}) = SettingFlag
 storeFlagOf (CmdProfileAdd {}) = SettingFlag
 storeFlagOf (CmdProfileRemove {}) = SettingFlag
@@ -991,7 +999,7 @@ parseArgs = parseArgsMatching (nameMatchingFor currentHost)
 -- are one variable as the matching says: the shell's environment holds one
 -- variable for each, so the refusals are made for the names it would join.
 parseArgsMatching :: NameMatching -> [String] -> Either String CliOpts
-parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged Nothing False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
+parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged Nothing [] False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -1053,6 +1061,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
         ("print-dev-env", \opts -> goTarget PrintsDevEnv opts emptyBuildArgs),
         ("trust", \opts -> goTarget TrustsTarget opts emptyBuildArgs),
         ("derivation", goDerivation),
+        ("flake", goFlake),
         ("push", (`goPush` emptyPushArgs)),
         ("store", goStore),
         ("profile", goProfile),
@@ -1231,6 +1240,28 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goDerivation opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goDerivation opts ("show" : rest) = goTarget ShowsDerivation opts emptyBuildArgs rest
     goDerivation _ (sub : _) = Left ("unknown derivation subcommand: " ++ sub ++ " (expected: show)")
+    -- Sub-parser for the commands under flake: the flags they share with
+    -- others, and what each reads itself ('flakeArgument').
+    goFlake _ [] = Left "flake: expected a subcommand (lock or update)"
+    goFlake opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goFlake opts (sub : rest) = case lookup sub flakeCommands of
+      Just command -> goFlakeCommand command opts rest
+      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: lock or update)")
+    goFlakeCommand command opts [] = Right opts {optCommand = CmdFlake command}
+    goFlakeCommand _ opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goFlakeCommand command opts ("--store" : dir : rest) =
+      goFlakeCommand command (opts {optStore = Just dir}) rest
+    goFlakeCommand command opts (flag : features : rest)
+      | flag == extraFeaturesFlag = goFlakeCommand command (withFeatures features opts) rest
+    goFlakeCommand command opts (flag : rest)
+      | Just accepts <- acceptFlakeConfigFlag flag = goFlakeCommand command (opts {optAcceptFlakeConfig = Just accepts}) rest
+    goFlakeCommand command opts args
+      | Just given <- lockFlag (flakeLocker command) args =
+          given >>= \(flag, rest) -> goFlakeCommand command (opts {optLockFlags = optLockFlags opts ++ [flag]}) rest
+    goFlakeCommand _ _ [flag]
+      | flag `elem` valueFlags = Left (flag ++ " requires a value")
+    goFlakeCommand command opts (argument : rest) =
+      flakeArgument command argument rest >>= \(next, after) -> goFlakeCommand next opts after
     -- Sub-parser for push: flags and explicit store paths in any order.
     -- The paths are gathered with the last first.
     goPush opts pushArgs [] = Right opts {optCommand = CmdPush pushArgs {paPaths = reverse (paPaths pushArgs)}}

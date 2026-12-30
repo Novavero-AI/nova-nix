@@ -100,6 +100,8 @@ data CommandName
   | PrintDevEnvCommand
   | TrustCommand
   | DerivationShowCommand
+  | FlakeLockCommand
+  | FlakeUpdateCommand
   | PushCommand
   | StoreAddCommand
   | StoreAddFixedCommand
@@ -201,6 +203,8 @@ commandWords name = case name of
   PrintDevEnvCommand -> ["print-dev-env"]
   TrustCommand -> ["trust"]
   DerivationShowCommand -> ["derivation", "show"]
+  FlakeLockCommand -> ["flake", "lock"]
+  FlakeUpdateCommand -> ["flake", "update"]
   PushCommand -> ["push"]
   StoreAddCommand -> ["store", "add"]
   StoreAddFixedCommand -> ["store", "add-fixed"]
@@ -580,6 +584,38 @@ command name = case name of
                    "Print GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
                    ("derivation" :| ["show", "-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
                    []
+               ]
+      }
+  FlakeLockCommand ->
+    CommandEntry
+      { commandForms =
+          Form "FLAKE" "Lock the inputs of a flake that its lock file does not lock"
+            :| [Form "" "Lock those of the working directory's flake"],
+        commandDescription =
+          "Writes the `flake.lock` of the flake `FLAKE` refers to, as `nix flake lock` does. An input that the file locks to what `flake.nix` still asks for stays as it is; one that it does not is locked to what its reference names now, and one that `flake.nix` has no more is dropped. What changes is said on stderr, and a file that has nothing to change is not touched. "
+            <> flakeLockPlace
+            <> " An input that is not locked, such as a Git work tree with changes, is refused unless `--allow-dirty-locks` is given."
+              :| [flakeLockSettings],
+        commandExamples =
+          Example "Lock what the working directory's flake.lock lacks." ("flake" :| ["lock"]) []
+            :| [ Example "Lock the input `nixpkgs` to another branch than `flake.nix` names, until `flake update` is run." ("flake" :| ["lock", "--override-input", "nixpkgs", "github:NixOS/nixpkgs/nixos-unstable"]) [],
+                 Example "Lock a flake and commit its lock file." ("flake" :| ["lock", "./project", "--commit-lock-file"]) []
+               ]
+      }
+  FlakeUpdateCommand ->
+    CommandEntry
+      { commandForms =
+          Form "INPUT..." "Lock the inputs named to what their references name now"
+            :| [Form "" "Lock every input so"],
+        commandDescription =
+          "Writes the `flake.lock` of the flake `--flake` refers to, or else of the working directory's, as `nix flake update` does. Each `INPUT` is the name of an input, or a path of names such as `home-manager/nixpkgs` for an input of an input, and is locked to what its reference names now; the others stay as they are. With none, every input is. What changes is said on stderr. "
+            <> flakeLockPlace
+            <> " A lock file with an input that is not locked, such as a Git work tree with changes, is not written, with a warning, unless `--allow-dirty-locks` is given."
+              :| [flakeLockSettings],
+        commandExamples =
+          Example "Update every input of the working directory's flake." ("flake" :| ["update"]) []
+            :| [ Example "Update `nixpkgs` alone." ("flake" :| ["update", "nixpkgs"]) [],
+                 Example "Update the inputs of another flake and commit its lock file." ("flake" :| ["update", "--flake", "./project", "--commit-lock-file"]) []
                ]
       }
   PushCommand ->
@@ -1011,6 +1047,14 @@ stylingRule = "Stdout takes colour when it is a terminal and `TERM` is set to so
 targetSource :: Text
 targetSource = "the file that `PATH` or `--file` names, or its `default.nix` when that is a directory, the file the search path finds for `<NAME>`, the expression read from standard input for `-`, or the expression `--expr` gives"
 
+-- | Where the commands that lock a flake write.
+flakeLockPlace :: Text
+flakeLockPlace = "The file is written beside `flake.nix` in the flake's directory, or in the work tree of its Git repository, where it is also made known to Git with `git add --intent-to-add` unless Git ignores it. A flake in the store, or one that is not on this machine, has no such place, and needs `--output-lock-file`."
+
+-- | What the commands that lock a flake take of the configuration.
+flakeLockSettings :: Text
+flakeLockSettings = "The experimental feature `flakes` has to be on. The settings the flake asks for in its `nixConfig` are used as for a target that is a flake's output, and what was downloaded before is asked for again whatever `tarball-ttl` says."
+
 -- | How a command reads a target that names an output of a flake, for one that
 -- wants a package.
 flakeTargets :: [Text]
@@ -1026,7 +1070,7 @@ flakeNames = "An output of a flake is named by the flake's reference, a `#` and 
 
 -- | How a flake named as a target is evaluated.
 flakeEvaluation :: Text
-flakeEvaluation = "The flake is evaluated purely unless `--impure` is given, with its inputs as its `flake.lock` locks them. One whose `flake.lock` does not lock every input is refused, since nova-nix does not write one. `--arg`, `--argstr` and `-A` are refused beside a flake. The settings that the flake asks for in its `nixConfig` are used as `accept-flake-config` says, and a path among them is copied to the store once its setting is allowed."
+flakeEvaluation = "The flake is evaluated purely unless `--impure` is given, with its inputs as its `flake.lock` locks them. One whose `flake.lock` does not lock every input is refused, and `flake lock` writes one that does. `--arg`, `--argstr` and `-A` are refused beside a flake. The settings that the flake asks for in its `nixConfig` are used as `accept-flake-config` says, and a path among them is copied to the store once its setting is allowed."
 
 -- | How @develop@ and @print-dev-env@ capture a build environment, as
 -- upstream's @nix develop@ does.
@@ -1100,6 +1144,14 @@ data FlagName
   | ImpureFlag
   | AcceptFlakeConfigFlag
   | NoAcceptFlakeConfigFlag
+  | FlakeFlag
+  | OverrideInputFlag
+  | ReferenceLockFileFlag
+  | OutputLockFileFlag
+  | NoUpdateLockFileFlag
+  | CommitLockFileFlag
+  | AllowDirtyLocksFlag
+  | NoAllowDirtyLocksFlag
   | TraceVerboseFlag
   | NoAllowImportFromDerivationFlag
   | ExtraExperimentalFeaturesFlag
@@ -1265,15 +1317,31 @@ flag name = case name of
   ImpureFlag ->
     long "impure" Nothing "Turn pure evaluation off, which `pure-eval` may have on, and which `derivation show` has on for `--expr` whatever that says, as `nix derivation show` does; a later `--pure-eval` turns it on again" evaluating
   AcceptFlakeConfigFlag ->
-    long "accept-flake-config" Nothing "Use the settings a flake asks for in its `nixConfig` without asking, as `accept-flake-config = true` does" evaluating
+    long "accept-flake-config" Nothing "Use the settings a flake asks for in its `nixConfig` without asking, as `accept-flake-config = true` does" takingFlakes
   NoAcceptFlakeConfigFlag ->
-    long "no-accept-flake-config" Nothing "Ask about the settings a flake asks for, as `accept-flake-config = false` does" evaluating
+    long "no-accept-flake-config" Nothing "Ask about the settings a flake asks for, as `accept-flake-config = false` does" takingFlakes
+  FlakeFlag ->
+    long "flake" (Just "FLAKE") "Update the inputs of the flake `FLAKE` refers to in place of the working directory's" (CommandFlag (FlakeUpdateCommand :| []))
+  OverrideInputFlag ->
+    long "override-input" (Just "INPUT FLAKE") "Lock the input at the path `INPUT`, such as `nixpkgs` or `home-manager/nixpkgs`, to what `FLAKE` refers to in place of what its flake says; the lock file keeps it until the input is updated" locking
+  ReferenceLockFileFlag ->
+    long "reference-lock-file" (Just "FILE") "Read `FILE` in place of the flake's `flake.lock`; it needs the setting `allow-dirty`" locking
+  OutputLockFileFlag ->
+    long "output-lock-file" (Just "FILE") "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not" locking
+  NoUpdateLockFileFlag ->
+    long "no-update-lock-file" Nothing "Fail when the lock file has to change" (CommandFlag (FlakeLockCommand :| []))
+  CommitLockFileFlag ->
+    long "commit-lock-file" Nothing "Commit the lock file, and nothing else, when it was written in a Git work tree; `commit-lock-file-summary` gives the summary" locking
+  AllowDirtyLocksFlag ->
+    long "allow-dirty-locks" Nothing "Write a lock file with an input that is not locked but has a NAR hash, such as a Git work tree with changes, as `allow-dirty-locks = true` does" locking
+  NoAllowDirtyLocksFlag ->
+    long "no-allow-dirty-locks" Nothing "Write no such lock file, as `allow-dirty-locks = false` does" locking
   TraceVerboseFlag ->
     long "trace-verbose" Nothing "Make `builtins.traceVerbose` behave as `builtins.trace`; without it, the first argument is never forced" evaluating
   NoAllowImportFromDerivationFlag ->
     long "no-allow-import-from-derivation" Nothing "Refuse to build or substitute what a path's context names when `import` or another builtin reads the path, even an output already valid" evaluating
   ExtraExperimentalFeaturesFlag ->
-    long "extra-experimental-features" (Just "FEATURES") "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference" evaluating
+    long "extra-experimental-features" (Just "FEATURES") "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference" takingFlakes
   SubstituterFlag ->
     long "substituter" (Just "URL") "Try this binary cache before building" evaluating
   TrustedKeyFlag ->
@@ -1397,7 +1465,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1422,6 +1490,9 @@ flag name = case name of
     prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, ProfileListCommand])
     -- The commands that evaluate a target, or an attribute of it.
     evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
+    -- Those that evaluate, or write a flake's lock file.
+    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, ProfileAddCommand])
+    locking = CommandFlag (FlakeLockCommand :| [FlakeUpdateCommand])
     -- The commands whose builds keep-failed can keep: trust builds only
     -- with builtins, which keep nothing.
     building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, ProfileAddCommand])
@@ -1517,13 +1588,15 @@ configuration =
                Setting "allow-import-from-derivation" "Let a builtin that reads a path build or substitute what the path's context names (default: true)" (Just NoAllowImportFromDerivationFlag),
                Setting "trace-import-from-derivation" "Warn, naming the first output, when a builtin that reads a path realises what its context names" Nothing,
                Setting "allow-dirty" "Whether a Git work tree whose tracked files differ from its last commit is fetched as it is; with `false` fetching it fails (default `true`)" Nothing,
-               Setting "warn-dirty" "Whether a Git work tree whose tracked files differ from its last commit is warned of when it is fetched (default `true`)" Nothing,
+               Setting "allow-dirty-locks" "Whether a `flake.lock` is written that has an input that is not locked but has a NAR hash, such as a Git work tree with changes (default `false`); ignored with a warning unless `flakes` is on, as `use-registries` is" (Just AllowDirtyLocksFlag),
+               Setting "commit-lock-file-summary" "The summary of the commit that `--commit-lock-file` makes; empty for one that says whether `flake.lock` was added or updated (default); ignored with a warning unless `flakes` is on, as `use-registries` is" Nothing,
+               Setting "warn-dirty" "Whether a Git work tree whose tracked files differ from its last commit is warned of when it is fetched, and whether `flake update` warns of a lock file that it does not write for an input that is not locked (default `true`)" Nothing,
                Setting "trust-tarballs-from-git-forges" "Whether the revision of a GitHub, GitLab or SourceHut input names its tree for good, the archive the forge serves of it being trusted to be that revision's; with `false` pure evaluation asks for its `narHash` too (default `true`)" Nothing,
                Setting "experimental-features" "Experimental features to turn on, by upstream's names (default: none); a name upstream does not know is dropped with a warning" (Just ExtraExperimentalFeaturesFlag),
                Setting "flake-registry" ("The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: " <> defaultFlakeRegistry <> "); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late") Nothing,
                Setting "access-tokens" "Tokens to fetch the flakes of GitHub, GitLab and SourceHut with, which a private repository needs and which raise the number of requests GitHub answers, each a `HOST=TOKEN`, `HOST/OWNER=TOKEN` or `HOST/OWNER/REPO=TOKEN`, of which the longest that names a repository is used; a token for GitLab begins with its kind, `PAT:` for a personal access token or `OAuth2:`" Nothing,
-               Setting "use-registries" "Whether `builtins.getFlake` looks up a flake ID, such as `nixpkgs`, in the flake registries, its own argument's as well as those of the flake's inputs (default: true); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late" Nothing,
-               Setting "accept-flake-config" "Use the settings that a flake named on the command line asks for in its `nixConfig` without asking (default `false`); without it `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` are used, which only `develop` reads, and any other is asked about, with its value, where standard input and standard error are a terminal, and is otherwise ignored with a warning; an answer can be kept, in `trusted-settings.json` in the user's data directory: `$NIX_DATA_HOME`, else `$XDG_DATA_HOME/nix`, else `~/.local/share/nix`, or on Windows `$NIX_DATA_HOME`, else `nix\\data` in the Local AppData folder; ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one" (Just AcceptFlakeConfigFlag),
+               Setting "use-registries" "Whether a flake ID, such as `nixpkgs`, that a command or `builtins.getFlake` is given is looked up in the flake registries, as well as those of the flake's inputs (default: true); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late" Nothing,
+               Setting "accept-flake-config" "Use the settings that a flake named on the command line asks for in its `nixConfig` without asking (default `false`); without it `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix`, which only `develop` reads, and `commit-lock-file-summary` are used, and any other is asked about, with its value, where standard input and standard error are a terminal, and is otherwise ignored with a warning; an answer can be kept, in `trusted-settings.json` in the user's data directory: `$NIX_DATA_HOME`, else `$XDG_DATA_HOME/nix`, else `~/.local/share/nix`, or on Windows `$NIX_DATA_HOME`, else `nix\\data` in the Local AppData folder; ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one" (Just AcceptFlakeConfigFlag),
                Setting "sandbox" "Whether a build runs in a sandbox: `true`, `relaxed` (a build that is fixed-output or sets `__noChroot` does not) or `false`; on Windows a process whose builds run as build accounts sandboxes a build in a less privileged AppContainer of its own, and builds one it does not sandbox as a build account in none, except that `relaxed` acts as `true` for a client the daemon does not trust, whose fixed-output build then runs in a container on the host's network and whose derivation that sets `__noChroot` is refused (default: `true` on Linux and in a Windows process whose token holds `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`, `false` elsewhere)" (Just SandboxFlag),
                Setting "sandbox-fallback" "Build unsandboxed, after a warning, where a Linux system cannot make the sandbox, where a Windows process without the privileges that start a build as another account has `sandbox = true`, or where one with them has no `build-users-group` to take an account from; on macOS such a build fails (default `true`)" Nothing,
                Setting "sandbox-paths" "Host paths a sandboxed build sees, each `TARGET=SOURCE` or a path naming itself, with `?` after one that may be missing (default: on Linux `/bin/sh` as a release archive's bundled shell; on macOS `/System/Library/Frameworks`, `/System/Library/PrivateFrameworks`, `/bin/sh`, `/bin/bash` and `/usr/lib`)" Nothing,

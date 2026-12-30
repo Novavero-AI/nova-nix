@@ -291,14 +291,14 @@ flakeOutput target = do
     noOutputs = throwEvalError ("flake '" <> shown <> "' has no outputs")
 
 -- | Refuse a flake, given as messages call it, whose lock file does not lock
--- what its @flake.nix@ says of its inputs, naming what would change, since no
--- command writes one.
+-- what its @flake.nix@ says of its inputs, naming what would change and the
+-- command that writes it.
 refuseChangedLock :: T.Text -> LockFile -> LockFile -> EvalIO FlakeStanding
 refuseChangedLock shown held lock
   | lock == held = pure AsFetched
   | otherwise = do
       changes <- inputStep (\ctx -> lockFileDiff ctx held lock)
-      throwEvalError ("the lock file of flake '" <> shown <> "' has to change, and nova-nix does not write one:\n" <> T.stripEnd changes)
+      throwEvalError ("the lock file of flake '" <> shown <> "' has to change, which 'nova-nix flake lock' does:\n" <> T.stripEnd changes)
 
 -- | A derivation that a target holds.  What it tells is read when it is
 -- asked for, so that one that does not evaluate fails only then.
