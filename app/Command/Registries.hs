@@ -1,24 +1,29 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | The entries that the command line's flags give the flake registries
--- ("Nix.Cli.RegistryFlag"), read before the command runs.
+-- | The flake registries of a command: the entries that its line's flags give
+-- them ("Nix.Cli.RegistryFlag"), read before the command runs, and what the
+-- commands on the registries work through ("Nix.Cli.Registry").
 module Command.Registries
   ( withFlagEntries,
+    registryAccess,
   )
 where
 
 import Command.Locking (lockFlakeWith, readLockFlags, readWholeFlake)
 import Command.NamedFlake (NamedFlake (..), openNamedFlake)
-import Command.Session (CommandStore, commandStoreDir, evalOrExit, withFetchingSession, withReadOnlySession)
+import Command.Session (CommandStore, cliLogger, commandInputContext, commandStoreDir, evalOrExit, flakeRegistryFiles, flakeRegistrySources, toStdout, withFetchingSession, withReadOnlySession)
 import Control.Monad (foldM)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text.Encoding as TE
+import qualified Data.Text.IO as TIO
+import Nix.Builder.Settings (settingsTransferPolicy)
 import Nix.Cli.Args (CliOpts (..))
 import Nix.Cli.Locking (LockFlag (..), Locker (..))
+import Nix.Cli.Registry (RegistryAccess (..))
 import Nix.Cli.RegistryFlag (RegistryFlag (..))
 import Nix.Config (NixConfig)
 import Nix.Eval (MonadEval (..), inputStep)
-import Nix.Eval.IO (EvalIO)
+import Nix.Eval.IO (EvalIO, readUrl)
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (Scheme (..), schemeName)
 import Nix.Flake.Callable (CallableFlake (..))
@@ -47,6 +52,24 @@ withFlagEntries config chosenStore openings dataDir given = foldM reading given 
         withFetchingSession opts config (commandStoreDir store) session dataDir $ \st ->
           evalOrExit st $
             openNamedFlake named >>= lockFlakeWith config options named >>= inputEntries . cfLock
+
+-- | What the commands on flake registries work through.  They open no store:
+-- one is chosen only for the download of the global registry, as a lookup
+-- downloads it.
+registryAccess :: CliOpts -> NixConfig -> IO CommandStore -> IO RegistryAccess
+registryAccess opts config chosenStore = do
+  logger <- cliLogger
+  (user, _) <- flakeRegistryFiles
+  sources <- flakeRegistrySources opts config
+  pure
+    RegistryAccess
+      { raContext = commandInputContext config,
+        raUserRegistry = user,
+        raSources = sources,
+        raDownload = \url -> chosenStore >>= \store -> readUrl logger (settingsTransferPolicy config) (commandStoreDir store) url,
+        raLogger = logger,
+        raPrint = toStdout . TIO.putStrLn
+      }
 
 -- | An entry for each input of the flake a lock file is of, from the input's
 -- name to what it is locked to, through the inputs it follows.

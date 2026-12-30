@@ -23,6 +23,11 @@ module Command.Session
     sessionObjects,
     pureEvalFor,
 
+    -- * Flakes and their registries
+    commandInputContext,
+    flakeRegistryFiles,
+    flakeRegistrySources,
+
     -- * Builds
     BuildCommandStop (..),
     reportStop,
@@ -164,7 +169,7 @@ import Nix.Eval.SourcePos (stringOrigin)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (mkStrBytes, mkThunkBc)
 import Nix.Fetch.CacheHome (lazyDownloadCache)
-import Nix.Fetch.Input (isFlakeId)
+import Nix.Fetch.Input (InputContext (..), isFlakeId)
 import Nix.Flake.Directory (flakeFileName)
 import Nix.Flake.Registry (RegistryKind (..), RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
@@ -280,7 +285,7 @@ evalPolicyFor opts config =
       epUseRegistries = ncUseRegistries config,
       epImportFromDerivation = importFromDerivationFor opts config,
       epDirtyTrees = Config.dirtyTrees config,
-      epForgeArchives = if ncTrustTarballsFromGitForges config then TrustForgeArchives else CheckForgeArchives,
+      epForgeArchives = forgeArchives config,
       epExperimentalFeatures = ncExperimentalFeatures config
     }
 
@@ -323,14 +328,26 @@ lookupPathSources opts config policy home = do
     nixPathFlagBytes (SetNixPath value) = SetNixPath <$> commandLineBytes "--nix-path" value
     nixPathFlagBytes (ExtendNixPath value) = ExtendNixPath <$> commandLineBytes "--extra-nix-path" value
 
+-- | What a command reads the reference of a flake or an input under.
+commandInputContext :: NixConfig -> InputContext
+commandInputContext config = InputContext (ncExperimentalFeatures config) hostPathRules (forgeArchives config)
+
+-- | Whether the archive a forge serves of a revision is trusted to be that
+-- revision's.
+forgeArchives :: NixConfig -> ForgeArchives
+forgeArchives config = if ncTrustTarballsFromGitForges config then TrustForgeArchives else CheckForgeArchives
+
+-- | The user's registry file, and the system's where there is one
+-- ('Config.flakeRegistryPaths').
+flakeRegistryFiles :: IO (OsPath, Maybe OsPath)
+flakeRegistryFiles = configLocations >>= either (failWith . ("error: " <>)) pure . Config.flakeRegistryPaths
+
 -- | The flake registries a flake reference is looked up in: what the command
 -- line's flags map, the user's, the system's, and the global one the
--- @flake-registry@ setting names ('Config.flakeRegistryPaths',
--- 'globalRegistrySource').
+-- @flake-registry@ setting names ('globalRegistrySource').
 flakeRegistrySources :: CliOpts -> NixConfig -> IO (Map RegistryKind RegistrySource)
 flakeRegistrySources opts config = do
-  locations <- configLocations
-  (user, system) <- either (failWith . ("error: " <>)) pure (Config.flakeRegistryPaths locations)
+  (user, system) <- flakeRegistryFiles
   pure . Map.mapMaybe id $
     Map.fromList
       [ (FlagRegistry, Just (RegistryEntries (optRegistryEntries opts))),

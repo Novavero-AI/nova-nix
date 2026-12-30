@@ -1725,6 +1725,107 @@
       ]
     },
     {
+      "description": "Prints each entry of the flake registries on a line, as `nix registry list` does: its registry, the flake reference it maps, and the one it maps it to. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. Every registry is read before a line is printed, so nothing is printed when the global one cannot be downloaded. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
+      "examples": [
+        {
+          "arguments": [
+            "registry",
+            "list"
+          ],
+          "command": "nova-nix registry list",
+          "description": "Print what the user's, the system's and the global registry map.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix registry list",
+      "synopsis": [
+        {
+          "summary": "Print the entries of the flake registries",
+          "usage": "nova-nix registry list"
+        }
+      ]
+    },
+    {
+      "description": "Maps the flake reference `FROM` to `TO` in the user's registry, as `nix registry add` does, in place of what the registry mapped `FROM` to. The entry goes last, and the first one that maps a reference is used: an entry for `nixpkgs` maps `nixpkgs/nixos-unstable` too, and hides one for that branch that comes after it. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`. Nothing is fetched. The file is `registry.json` beside the user's `nix.conf`, made with its directory where there is none, or the one `--registry` names, and is replaced whole. Its entries are kept, and what else it holds is not, as upstream keeps nothing else. Where two commands change it at the same time, one of the changes can be lost. A file that does not hold a registry, or has an entry that cannot be read, is refused and left as it is, where upstream writes over it.",
+      "examples": [
+        {
+          "arguments": [
+            "registry",
+            "add",
+            "nixpkgs",
+            "github:NixOS/nixpkgs/nixos-unstable"
+          ],
+          "command": "nova-nix registry add nixpkgs github:NixOS/nixpkgs/nixos-unstable",
+          "description": "Have `nixpkgs` name a branch of nixpkgs.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "registry",
+            "add",
+            "--registry",
+            "./registry.json",
+            "tools",
+            "github:owner/tools"
+          ],
+          "command": "nova-nix registry add --registry ./registry.json tools github:owner/tools",
+          "description": "Map a flake in a registry file of your own.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix registry add",
+      "synopsis": [
+        {
+          "summary": "Map a flake reference to another in the user's registry",
+          "usage": "nova-nix registry add FROM TO"
+        }
+      ]
+    },
+    {
+      "description": "Removes each entry for the flake reference `FROM` from the user's registry, as `nix registry remove` does. Where there is none the file is written all the same, and the command succeeds. The system's and the global registry are not changed, so `FROM` may still be mapped. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`. The file is `registry.json` beside the user's `nix.conf`, made with its directory where there is none, or the one `--registry` names, and is replaced whole. Its entries are kept, and what else it holds is not, as upstream keeps nothing else. Where two commands change it at the same time, one of the changes can be lost. A file that does not hold a registry, or has an entry that cannot be read, is refused and left as it is, where upstream writes over it.",
+      "examples": [
+        {
+          "arguments": [
+            "registry",
+            "remove",
+            "nixpkgs"
+          ],
+          "command": "nova-nix registry remove nixpkgs",
+          "description": "Remove what the user's registry maps `nixpkgs` to.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix registry remove",
+      "synopsis": [
+        {
+          "summary": "Remove what maps a flake reference from the user's registry",
+          "usage": "nova-nix registry remove FROM"
+        }
+      ]
+    },
+    {
+      "description": "Prints what each flake reference names on a line, as `nix registry resolve` does: the first entry that maps the reference replaces it, and the search starts again until none does. A branch or a revision the reference has and the entry does not is kept, so with `nixpkgs` mapped to `github:NixOS/nixpkgs`, `nixpkgs/nixos-unstable` is `github:NixOS/nixpkgs/nixos-unstable`. A flake ID that no registry maps is refused. The flake is not fetched. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
+      "examples": [
+        {
+          "arguments": [
+            "registry",
+            "resolve",
+            "nixpkgs"
+          ],
+          "command": "nova-nix registry resolve nixpkgs",
+          "description": "Print what `nixpkgs` names.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix registry resolve",
+      "synopsis": [
+        {
+          "summary": "Print what flake references name once the registries are consulted",
+          "usage": "nova-nix registry resolve FLAKE-REF..."
+        }
+      ]
+    },
+    {
       "description": "Generates an Ed25519 secret key named `NAME` and prints it on stdout with no line feed after it, as `nix key generate-secret` does: `NAME`, a colon, and the base64 of the key's 64 bytes, the seed it was made from and then that seed's public key. `push --secret-key-file` signs a `file://` cache with such a key, and `key convert-secret-to-public` prints the public key a substituter of the cache trusts. Any `NAME` is taken; the cache's host and the key's number, as in `cache.example.org-1`, is the convention, and a substituter finds the key that checks a signature by the name the signature carries.",
       "examples": [
         {
@@ -2451,7 +2552,7 @@
         "name": "experimental-features"
       },
       {
-        "description": "The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
+        "description": "The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` is given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
         "flag": null,
         "name": "flake-registry"
       },
@@ -3455,9 +3556,13 @@
         "nova-nix flake clone",
         "nova-nix flake init",
         "nova-nix flake new",
-        "nova-nix profile add"
+        "nova-nix profile add",
+        "nova-nix registry list",
+        "nova-nix registry add",
+        "nova-nix registry remove",
+        "nova-nix registry resolve"
       ],
-      "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
+      "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference, as the `registry` commands do",
       "name": "--extra-experimental-features",
       "spellings": [
         "--extra-experimental-features"
@@ -4102,6 +4207,18 @@
       ]
     },
     {
+      "argument": "PATH",
+      "commands": [
+        "nova-nix registry add",
+        "nova-nix registry remove"
+      ],
+      "description": "Change the registry file at `PATH`, relative to the working directory, in place of the user's registry",
+      "name": "--registry",
+      "spellings": [
+        "--registry"
+      ]
+    },
+    {
       "argument": null,
       "commands": [
         "nova-nix build",
@@ -4365,6 +4482,10 @@
         "nova-nix profile history",
         "nova-nix profile rollback",
         "nova-nix profile wipe-history",
+        "nova-nix registry list",
+        "nova-nix registry add",
+        "nova-nix registry remove",
+        "nova-nix registry resolve",
         "nova-nix key generate-secret",
         "nova-nix key convert-secret-to-public",
         "nova-nix daemon",
@@ -4401,7 +4522,7 @@
     }
   ],
   "global": {
-    "description": "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, installs, upgrades and removes itself, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 101 when a builder runs past `timeout` or `max-silent-time`, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
+    "description": "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maps the names of flakes, sets up a Windows user's own settings, installs, upgrades and removes itself, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 101 when a builder runs past `timeout` or `max-silent-time`, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
     "examples": [
       {
         "arguments": [

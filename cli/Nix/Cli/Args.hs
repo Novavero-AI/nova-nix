@@ -13,6 +13,7 @@ module Nix.Cli.Args
   ( CliOpts (..),
     Command (..),
     PcCommand (..),
+    RegistryCommand (..),
     OutputKind (..),
     ValueOutput (..),
     storeFlagOf,
@@ -53,7 +54,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (unless, (<=<))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int64)
-import Data.List (isPrefixOf)
+import Data.List (intercalate, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -263,6 +264,8 @@ data Command
     -- current one, or with @--older-than@, as the command line spells its
     -- age, those older than that but the newest of them.
     CmdProfileWipeHistory !ProfileSelection !(Maybe String) !Changes
+  | -- | @registry@: a command on the flake registries.
+    CmdRegistry !RegistryCommand
   | -- | @key generate-secret@: print a new secret key with the name
     -- @--key-name@ gives, as the command line spells it.
     CmdKeyGenerateSecret !String
@@ -358,6 +361,21 @@ data PcCommand
   | PcRemove !HandChanges !Changes
   deriving (Eq, Show)
 
+-- | A command on the flake registries, each flake reference as the command
+-- line spells it.
+data RegistryCommand
+  = -- | @registry list@: print each registry's entries.
+    RegistryList
+  | -- | @registry add@: map the first reference to the second in the file
+    -- @--registry@ names, or else in the user's registry.
+    RegistryAdd !(Maybe FilePath) !String !String
+  | -- | @registry remove@: take what maps the reference out of that file.
+    RegistryRemove !(Maybe FilePath) !String
+  | -- | @registry resolve@: print what each reference names once every
+    -- registry has been consulted.
+    RegistryResolve ![String]
+  deriving (Eq, Show)
+
 -- | How a command's @--store@ flag sets the @store@ setting, which only a
 -- command that reaches a daemon makes use of.  @develop@, @print-dev-env@,
 -- @derivation show@, @store add@ and the profile commands that change a
@@ -389,6 +407,7 @@ storeFlagOf (CmdProfileList {}) = ValueFlag
 storeFlagOf (CmdProfileHistory {}) = ValueFlag
 storeFlagOf (CmdProfileRollback {}) = ValueFlag
 storeFlagOf (CmdProfileWipeHistory {}) = ValueFlag
+storeFlagOf (CmdRegistry {}) = ValueFlag
 storeFlagOf (CmdKeyGenerateSecret {}) = ValueFlag
 storeFlagOf CmdKeyConvertSecretToPublic = ValueFlag
 storeFlagOf (CmdDaemon {}) = ValueFlag
@@ -714,6 +733,23 @@ generationValueFlag :: GenerationCommand -> String
 generationValueFlag kind = case kind of
   RollsBack -> "--to"
   WipesHistory -> "--older-than"
+
+-- | A command on the flake registries while its line is parsed.
+data RegistryVerb = ListsRegistries | AddsEntry | RemovesEntry | ResolvesReferences
+  deriving (Eq, Enum, Bounded)
+
+-- | The word after @registry@ that selects a command on the flake
+-- registries.
+registryWord :: RegistryVerb -> String
+registryWord verb = case verb of
+  ListsRegistries -> "list"
+  AddsEntry -> "add"
+  RemovesEntry -> "remove"
+  ResolvesReferences -> "resolve"
+
+-- | Whether a command changes a registry file, which @--registry@ names.
+changesRegistry :: RegistryVerb -> Bool
+changesRegistry verb = verb `elem` [AddsEntry, RemovesEntry]
 
 -- | What @develop@ runs in place of an interactive shell, and how it
 -- changes the shell's environment, as the command line gives them, each
@@ -1063,6 +1099,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
         ("push", (`goPush` emptyPushArgs)),
         ("store", goStore),
         ("profile", goProfile),
+        ("registry", goRegistry),
         ("key", goKey),
         ("daemon", goDaemonWord),
         ("init", \opts -> goInit opts (InitArgs KeepExisting Nothing [] Nothing)),
@@ -1565,6 +1602,38 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goProfileList _ _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goProfileList _ _ _ _ (arg : _) = Left ("unknown profile list argument: " ++ arg)
+    -- Sub-parser for the commands on the flake registries.  --store is
+    -- taken as upstream's take it, a setting every command accepts, though
+    -- they open no store.
+    goRegistry _ [] = Left ("registry: expected a subcommand (" ++ registryWords ++ ")")
+    goRegistry opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goRegistry opts (word : rest) = case lookup word [(registryWord verb, verb) | verb <- [minBound .. maxBound]] of
+      Just verb -> goRegistryVerb verb opts Nothing [] rest
+      Nothing -> Left ("unknown registry subcommand: " ++ word ++ " (expected: " ++ registryWords ++ ")")
+    registryWords = intercalate ", " (map registryWord [minBound .. maxBound])
+    -- The references are gathered last first.
+    goRegistryVerb verb opts file gathered [] =
+      (\asked -> opts {optCommand = CmdRegistry asked}) <$> registryAsked verb file (reverse gathered)
+    goRegistryVerb _ opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goRegistryVerb verb opts file gathered (flag : features : rest)
+      | flag == extraFeaturesFlag = goRegistryVerb verb (withFeatures features opts) file gathered rest
+    goRegistryVerb verb opts file gathered ("--store" : dir : rest) =
+      goRegistryVerb verb (opts {optStore = Just dir}) file gathered rest
+    -- An empty path is the user's registry, as upstream's flag reads one.
+    goRegistryVerb verb opts _ gathered ("--registry" : path : rest)
+      | changesRegistry verb = goRegistryVerb verb opts (if null path then Nothing else Just path) gathered rest
+    goRegistryVerb _ _ _ _ [flag]
+      | flag `elem` valueFlags = Left (flag ++ " requires a value")
+    goRegistryVerb verb _ _ _ (arg@('-' : _) : _) = Left ("unknown registry " ++ registryWord verb ++ " flag: " ++ arg)
+    goRegistryVerb verb opts file gathered (reference : rest) = goRegistryVerb verb opts file (reference : gathered) rest
+    registryAsked verb file references = case (verb, references) of
+      (ListsRegistries, []) -> Right RegistryList
+      (ListsRegistries, extra : _) -> Left ("registry list: unexpected argument '" ++ extra ++ "'")
+      (AddsEntry, [from, to]) -> Right (RegistryAdd file from to)
+      (AddsEntry, _) -> Left "registry add: name the flake reference to map and the one to map it to"
+      (RemovesEntry, [from]) -> Right (RegistryRemove file from)
+      (RemovesEntry, _) -> Left "registry remove: name one flake reference"
+      (ResolvesReferences, _) -> Right (RegistryResolve references)
     -- Sub-parser for key verbs.  The last --key-name given is the name,
     -- as upstream's flag handler sets it each time it is read.  --store is
     -- taken and unused, as upstream's key commands take it, a setting
@@ -1701,7 +1770,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     secondsIn setting value = either (Left . ("error: " ++) . T.unpack) Right (Config.parseSecondsFlag setting (TE.encodeUtf8 (T.pack value)))
     -- Flags that consume the following argument as their value.
     valueFlags =
-      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts", "--timeout", "--max-silent-time", "--mode", "--hash-algo"]
+      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--registry", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts", "--timeout", "--max-silent-time", "--mode", "--hash-algo"]
         ++ attrFlags
         ++ fileFlags
         ++ outLinkFlags

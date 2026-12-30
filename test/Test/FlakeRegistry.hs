@@ -1,22 +1,28 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Tests of a flake registry's entries changed, of the bytes a registry
--- file is written as, and of a registry file changed on disk.
+-- file is written as, of a registry file changed on disk, and of the
+-- commands on flake registries.
 module Test.FlakeRegistry
   ( testRegistryEdit,
     testRegistryFile,
+    testRegistryArguments,
+    testRegistryCLI,
   )
 where
 
 import Control.Exception (IOException, bracket_, try)
 import Control.Monad.Except (runExceptT)
+import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Either (fromRight, isLeft)
+import Data.List (isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Nix.Cli.Args as Cli
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.HostLink (ParentSteps (..), resolveHostPath)
 import Nix.Eval.Policy (ForgeArchives (..), PathRules (..))
@@ -29,11 +35,13 @@ import Nix.Flake.Registry.Edit (addEntry, removeEntry, renderRegistry)
 import Nix.Flake.Registry.File (editRegistryFile)
 import Nix.HostPath (hostPathText)
 import qualified System.Directory as Dir
+import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO (IOMode (AppendMode), withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
-import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable)
+import qualified System.Process as Proc
+import Test.Harness (TestResult (..), andThen, assertEqual, fileUrlOf, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -239,4 +247,180 @@ testRegistryFile = do
           pure $ case writable of
             Right () -> Pass
             Left (_ :: IOException) -> assertEqual "refused" (Left True) (first (("opening file \"" <> shown kept <> "\": ") `T.isPrefixOf`) outcome) `andThen` assertEqual "bytes" (written []) bytes
+      ]
+
+-- ---------------------------------------------------------------------------
+-- Commands
+-- ---------------------------------------------------------------------------
+
+-- | The command line of each command on flake registries.
+testRegistryArguments :: IO [Bool]
+testRegistryArguments = do
+  putStrLn "cli/registry-arguments"
+  sequence
+    [ runTest "each command takes its flake references, and the ones that change a registry a file" $
+        assertEqual
+          "commands"
+          [ Right (Cli.CmdRegistry Cli.RegistryList),
+            Right (Cli.CmdRegistry (Cli.RegistryAdd Nothing "a" "b")),
+            Right (Cli.CmdRegistry (Cli.RegistryAdd (Just "r.json") "a" "b")),
+            Right (Cli.CmdRegistry (Cli.RegistryRemove (Just "r.json") "a")),
+            Right (Cli.CmdRegistry (Cli.RegistryRemove Nothing "a")),
+            Right (Cli.CmdRegistry (Cli.RegistryResolve ["a", "b", "c"])),
+            Right (Cli.CmdRegistry (Cli.RegistryResolve []))
+          ]
+          ( map
+              asked
+              [ ["list"],
+                ["add", "a", "b"],
+                ["add", "a", "--registry", "r.json", "b"],
+                ["remove", "--registry", "other.json", "a", "--registry", "r.json"],
+                ["remove", "--registry", "r.json", "--registry", "", "a"],
+                ["resolve", "a", "b", "c"],
+                ["resolve"]
+              ]
+          ),
+      runTest "too few references, too many and an unknown word or flag are refused" $
+        assertEqual
+          "refusals"
+          [ Left "registry: expected a subcommand (list, add, remove, resolve)",
+            Left "unknown registry subcommand: pull (expected: list, add, remove, resolve)",
+            Left "registry list: unexpected argument 'a'",
+            Left "registry add: name the flake reference to map and the one to map it to",
+            Left "registry add: name the flake reference to map and the one to map it to",
+            Left "registry remove: name one flake reference",
+            Left "unknown registry resolve flag: --registry",
+            Left "--registry requires a value"
+          ]
+          (map asked [[], ["pull"], ["list", "a"], ["add", "a"], ["add", "a", "b", "c"], ["remove"], ["resolve", "--registry", "r.json"], ["add", "a", "b", "--registry"]])
+    ]
+  where
+    asked = fmap Cli.optCommand . Cli.parseArgs . ("registry" :)
+
+-- | The commands, through the binary.  No test reaches the network: the
+-- global registry is a file, or a file URL.
+testRegistryCLI :: IO [Bool]
+testRegistryCLI = do
+  putStrLn "cli/registry"
+  base <- Dir.getTemporaryDirectory >>= Dir.canonicalizePath
+  links <- symlinksAvailable
+  let root = base </> "nova-nix-test-cli-registry"
+      work = root </> "work"
+      user = root </> "config" </> "nix" </> "registry.json"
+      system = root </> "conf" </> "registry.json"
+      global = root </> "global.json"
+      userEntries = [mapping "nixpkgs" "github:NixOS/nixpkgs/nixos-20.03?dir=lib", mapping "mine" "path:/mine"]
+      place path bytes = Dir.createDirectoryIfMissing True (takeDirectory path) *> BS.writeFile path bytes
+      shown = T.unpack . canonPathValue . T.pack
+      globalFile = "flake-registry = " <> global <> "\n"
+      flakes = "experimental-features = flakes\n"
+  ambient <- withEmptyHome root <$> isolatedStoreEnvironment root
+  exe <- builtExecutable
+  let environment config =
+        [("NIX_CONFIG", noCachesConfig <> "sandbox = false\n" <> config), ("XDG_CONFIG_HOME", root </> "config"), ("NIX_CONF_DIR", root </> "conf")]
+          ++ filter ((`notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_CONF_DIR"]) . fst) ambient
+      runUnder config args = do
+        (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe ("registry" : args)) {Proc.env = Just (environment config), Proc.cwd = Just work}) ""
+        pure (code, lines (filter (/= '\r') out), lines (filter (/= '\r') err))
+      run = runUnder (flakes <> globalFile)
+      quiet = (ExitSuccess, [], [])
+      -- Each test starts from the same three registries.
+      expecting label steps = runTestM ("CLI " <> label) $ do
+        place user (written userEntries)
+        place system (written [mapping "mine" "path:/hidden", mapping "machine" "git+https://example.org/r?ref=main"])
+        place global (written [mapping "global" "github:o/r", mapping "alias" "global/v1"])
+        steps
+      prints label args expected = expecting label (assertEqual label (ExitSuccess, expected, []) <$> run args)
+      refuses label args message = expecting label (assertEqual label (ExitFailure 1, [], ["error: " <> message]) <$> run args)
+      systemAndGlobal = ["system flake:mine path:/hidden", "system flake:machine git+https://example.org/r?ref=main", "global flake:global github:o/r", "global flake:alias flake:global/v1"]
+  bracket_ (forceRemoveIfExists root *> Dir.createDirectoryIfMissing True work) (forceRemoveIfExists root) $
+    sequence
+      [ prints "registry list prints each registry's entries, in the order they are consulted" ["list"] $
+          ["user   flake:nixpkgs github:NixOS/nixpkgs/nixos-20.03?dir=lib", "user   flake:mine path:/mine"] ++ systemAndGlobal,
+        expecting "registry add maps a reference in the user's registry, in place of what it was mapped to" $ do
+          outcome <- run ["add", "nixpkgs", "path:/new?dir=sub"]
+          bytes <- BS.readFile user
+          pure (assertEqual "outcome" quiet outcome `andThen` assertEqual "bytes" (written [mapping "mine" "path:/mine", mapping "nixpkgs" "path:/new?dir=sub"]) bytes),
+        expecting "registry remove takes out what maps a reference, and succeeds where nothing does" $ do
+          removed <- run ["remove", "nixpkgs"]
+          once <- BS.readFile user
+          again <- run ["remove", "nixpkgs"]
+          twice <- BS.readFile user
+          pure $
+            assertEqual "outcomes" [quiet, quiet] [removed, again]
+              `andThen` assertEqual "bytes" [written [mapping "mine" "path:/mine"], written [mapping "mine" "path:/mine"]] [once, twice],
+        prints
+          "registry resolve prints what each reference names, its branch kept, one entry leading to another"
+          ["resolve", "nixpkgs/x", "mine", "machine", "alias", "path:/direct"]
+          ["github:NixOS/nixpkgs/x?dir=lib", "path:/mine", "git+https://example.org/r?ref=main", "github:o/r/v1", "path:/direct"],
+        expecting "registry resolve prints what comes before a reference that is refused" $
+          assertEqual "outcome" (ExitFailure 1, ["path:/mine"], ["error: cannot find flake 'flake:absent' in the flake registries"]) <$> run ["resolve", "mine", "absent", "global"],
+        expecting "a relative file is the working directory's, and keeps the entries it has" $ do
+          outcomes <- traverse run [["add", "--registry", "bare.json", "a", "path:/a"], ["add", "--registry", "bare.json", "b", "path:/b"], ["add", "--registry", "./below/it.json", "a", "path:/a"], ["add", "--registry", "./below/it.json", "b", "path:/b"], ["remove", "--registry", "bare.json", "a"]]
+          files <- traverse (BS.readFile . (work </>)) ["bare.json", "below" </> "it.json"]
+          kept <- BS.readFile user
+          pure $
+            assertEqual "outcomes" (replicate 5 quiet) outcomes
+              `andThen` assertEqual "files" [written [mapping "b" "path:/b"], written [mapping "a" "path:/a", mapping "b" "path:/b"]] files
+              `andThen` assertEqual "the user's" (written userEntries) kept,
+        if links
+          then expecting "a relative link's file is changed, and the link stays" $ do
+            let target = work </> "dotfiles" </> "registry.json"
+            place target (written [mapping "a" "path:/a"])
+            Dir.createFileLink target (work </> "linked.json")
+            outcome <- run ["add", "--registry", "linked.json", "b", "path:/b"]
+            stays <- Dir.pathIsSymbolicLink (work </> "linked.json")
+            bytes <- BS.readFile target
+            pure (assertEqual "outcome" quiet outcome `andThen` assertEqual "a link" True stays `andThen` assertEqual "bytes" (written [mapping "a" "path:/a", mapping "b" "path:/b"]) bytes)
+          else runTest "a relative link's file is changed, and the link stays (skipped: no symlinks here)" Pass,
+        if links && SI.os /= "mingw32"
+          then expecting "a .. after a link is taken from where the link leads, as another program takes it" $ do
+            let far = root </> "far"
+            Dir.createDirectoryIfMissing True (far </> "inner")
+            place (far </> "registry.json") (written [mapping "far" "path:/far"])
+            place (work </> "registry.json") (written [mapping "near" "path:/near"])
+            Dir.createDirectoryLink (far </> "inner") (work </> "aside")
+            outcome <- run ["add", "--registry", "aside/../registry.json", "a", "path:/a"]
+            files <- traverse BS.readFile [far </> "registry.json", work </> "registry.json"]
+            pure (assertEqual "outcome" quiet outcome `andThen` assertEqual "files" [written [mapping "far" "path:/far", mapping "a" "path:/a"], written [mapping "near" "path:/near"]] files)
+          else runTest "a .. after a link is taken from where the link leads (skipped: not so here)" Pass,
+        expecting "a user's registry that is broken is not written over, and a list warns of it" $ do
+          place user "{\"version\": 2, \"flakes\": ["
+          added <- run ["add", "a", "path:/a"]
+          removed <- run ["remove", "a"]
+          listed <- run ["list"]
+          bytes <- BS.readFile user
+          let broken = "cannot parse flake registry '" <> shown user <> "': [json.exception.parse_error.101] parse error at line 1, column 27: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal"
+              refused = (ExitFailure 1, [], ["error: not writing over a flake registry that was not read whole: " <> broken])
+          pure $
+            assertEqual "changes" [refused, refused] [added, removed]
+              `andThen` assertEqual "list" (ExitSuccess, systemAndGlobal, ["warning: " <> broken]) listed
+              `andThen` assertEqual "bytes" "{\"version\": 2, \"flakes\": [" bytes,
+        refuses "a relative path is refused as upstream refuses it" ["add", "a", "./a"] "flake reference './a' is not an absolute path",
+        refuses "a reference with a fragment is refused" ["resolve", "nixpkgs#hello"] "unexpected fragment 'hello' in flake reference 'nixpkgs#hello'",
+        expecting "a flake ID needs the flakes feature, which a flag turns on for one run" $ do
+          without <- runUnder "" ["add", "a", "path:/a"]
+          kept <- BS.readFile user
+          with <- runUnder "" ["add", "--extra-experimental-features", "flakes", "a", "path:/a"]
+          changed <- BS.readFile user
+          pure $
+            assertEqual "without" (ExitFailure 1, [], ["error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"]) without
+              `andThen` assertEqual "kept" (written userEntries) kept
+              `andThen` assertEqual "with" quiet with
+              `andThen` assertEqual "changed" (written (userEntries ++ [mapping "a" "path:/a"])) changed,
+        expecting "a global registry at a URL is downloaded" $ do
+          place user (written [])
+          place system (written [])
+          downloaded <- runUnder (flakes <> "flake-registry = " <> T.unpack (fileUrlOf global) <> "\n") ["list"]
+          pure (assertEqual "downloaded" (ExitSuccess, ["global flake:global github:o/r", "global flake:alias flake:global/v1"], []) downloaded),
+        expecting "a global registry that cannot be downloaded fails a list before it prints, and no command that does not read it" $ do
+          let absent = runUnder (flakes <> "flake-registry = " <> T.unpack (fileUrlOf (root </> "absent.json")) <> "\n")
+          (listCode, listed, listSaid) <- absent ["list"]
+          (resolveCode, resolved, resolveSaid) <- absent ["resolve", "mine"]
+          others <- traverse absent [["resolve"], ["add", "a", "path:/a"], ["remove", "a"]]
+          pure $
+            assertEqual "list" (ExitFailure 1, []) (listCode, listed)
+              `andThen` assertEqual "resolve" (ExitFailure 1, []) (resolveCode, resolved)
+              `andThen` assertEqual "said" (listSaid, [True]) (resolveSaid, map (("error: unable to download '" <> T.unpack (fileUrlOf (root </> "absent.json")) <> "': ") `isPrefixOf`) listSaid)
+              `andThen` assertEqual "others" [quiet, quiet, quiet] others
       ]

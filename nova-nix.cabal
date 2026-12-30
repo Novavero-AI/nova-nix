@@ -600,6 +600,7 @@ library cli
     Nix.Cli.Locking
     Nix.Cli.Missing
     Nix.Cli.Reference
+    Nix.Cli.Registry
     Nix.Cli.RegistryFlag
     Nix.Cli.Release
     Nix.Cli.Self.Elevate

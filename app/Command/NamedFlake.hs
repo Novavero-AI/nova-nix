@@ -18,7 +18,7 @@ module Command.NamedFlake
   )
 where
 
-import Command.Session (CommandStore, alsoAssigned, cliLogger, commandStoreDir, evalOrExit, failError, failWith, userHome, withFetchingSession, withReadOnlySession, withReadWriteSession)
+import Command.Session (CommandStore, alsoAssigned, cliLogger, commandInputContext, commandStoreDir, evalOrExit, failError, failWith, userHome, withFetchingSession, withReadOnlySession, withReadWriteSession)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
 import qualified Data.Map.Strict as Map
@@ -30,10 +30,10 @@ import Nix.Cli.FlakeSettings (settledConfig, takenSettings, terminalQuestion)
 import Nix.Config (AssignedSettings, NixConfig (..), assignedSettings)
 import Nix.Eval (EvalPolicy (..), GitRemote (..), MonadEval (..), decodedText, gitRemote)
 import Nix.Eval.IO (EvalIO, SessionFetches, adoptFetches, noFetches, sessionFetches)
-import Nix.Eval.Policy (ForgeArchives (..), hostPathRules)
+import Nix.Eval.Policy (hostPathRules)
 import Nix.ExperimentalFeature (flakesFeature, requireFeature)
 import Nix.Fetch.Attrs (AttrValue (..))
-import Nix.Fetch.Input (FetchedInput, Input (..), InputContext (..), Scheme (..))
+import Nix.Fetch.Input (FetchedInput, Input (..), Scheme (..))
 import Nix.Fetch.Url (runChecked)
 import Nix.Flake.Directory (FlakeSearch, Remark (..), parseFlakeRefIn)
 import Nix.Flake.File (FlakeFile (..), FlakeSetting (..))
@@ -81,7 +81,7 @@ readNamedFlake config search given = do
   either failError pure (requireFeature flakesFeature (ncExperimentalFeatures config))
   pure (NamedFlake ref shown ref Nothing noFetches (assignedSettings []), fragment)
   where
-    ctx = InputContext (ncExperimentalFeatures config) hostPathRules (if ncTrustTarballsFromGitForges config then TrustForgeArchives else CheckForgeArchives)
+    ctx = commandInputContext config
 
 -- | Fetch and read a flake, and give the configuration and the store that a
 -- command goes on with.  The settings the flake asks for that the user takes
