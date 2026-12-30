@@ -1,6 +1,8 @@
--- | Tests of locking a flake over made-up flakes, with nothing fetched.
+-- | Tests of locking a flake over made-up flakes, with nothing fetched, and
+-- of what becomes of the lock file it comes to.
 module Test.FlakeLocking
   ( testLockWalk,
+    testLockPlan,
   )
 where
 
@@ -18,6 +20,7 @@ import Data.List (isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -28,9 +31,11 @@ import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..))
 import Nix.Fetch.Url (bytesToTextLossy, runChecked)
 import Nix.Flake.File (FlakeInput (..), InputSource (..))
-import Nix.Flake.Lock (InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), emptyLockFile, inputPathText, inputsByPath, lockInputs, lockNodes, nodeKeyText, unfoldLockFile)
+import Nix.Flake.Lock (DirtyLocks (..), InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), emptyLockFile, inputPathText, inputsByPath, lockInputs, lockNodes, nodeKeyText, unfoldLockFile)
+import Nix.Flake.Lock.Plan (LockChanges (..), LockCommit (..), LockPlace (..), LockPlan (..), LockPresence (..), LockUse (..), LockWriting (..), LockedFlake (..), UnlockedLock (..), planLock, usedInMemory)
 import Nix.Flake.Lock.Walk (InputFlake (..), LockRequest (..), Locking (..), SaidBy (..), Sources (..), UnlockedInputs (..), lockFlake)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString, parseInputFlakeRef)
+import qualified System.OsPath as OsPath
 import Test.FlakeLock (genLockFile, genPath)
 import Test.Harness (andThen, assertEqual, quickCheckPasses, runTest)
 import qualified Test.QuickCheck as QC
@@ -802,4 +807,104 @@ overrideLasts world given = case (given, fst (locking world "/w" noRequest empty
   where
     original path lock = case Map.lookup (InputPath (toList path)) (entriesOf lock) of
       Just (LeadsTo node) -> Just (nodeOriginal node)
+      _ -> Nothing
+
+-- ---------------------------------------------------------------------------
+-- The plan
+-- ---------------------------------------------------------------------------
+
+-- | What becomes of a lock file.
+testLockPlan :: IO [Bool]
+testLockPlan = do
+  putStrLn "flake/lock-plan"
+  lockPath <- OsPath.encodeUtf "/w/sub/flake.lock"
+  otherPath <- OsPath.encodeUtf "/other.lock"
+  let flakeAt presence = LockedFlake "path:/w?dir=sub" (Just (LockPlace lockPath "sub/flake.lock" presence))
+      nowhere = LockedFlake "github:o/r" Nothing
+      planned use flake held lock = fst (runChecked (planLock flakesOn use flake held lock))
+      output = writing {luOutput = Just otherPath}
+      inMemory = writing {luWriting = KeepsInMemory}
+      committed summary = writing {luCommit = CommitsLock summary}
+      everyUse = [LockUse w o c u d k | w <- [WritesLock, KeepsInMemory], o <- [Nothing, Just otherPath], c <- [AllowsChanges, RefusesChanges], u <- [RefusesUnlocked, WarnsOfUnlocked, SilentOfUnlocked], d <- [RefuseDirtyLocks, AllowDirtyLocks], k <- [LeavesUncommitted, CommitsLock ""]]
+      everyFlake = [nowhere, flakeAt LockIsThere, flakeAt LockIsMissing]
+  sequence
+    [ runTest "a lock file that is the one the flake has is left, whatever is asked, unless it is to go to another file" $
+        assertEqual
+          "plans"
+          ([], Right (WriteOutput otherPath))
+          ([planned use flake one one | use <- everyUse, isNothing (luOutput use), flake <- everyFlake, planned use flake one one /= Right LeaveLock], planned output (flakeAt LockIsThere) one one),
+      runTest "a lock file is written once what changed is told, and in other words where there was none" $
+        assertEqual
+          "plans"
+          [ Right (WriteLock lockPath ("creating lock file \"/w/sub/flake.lock\": \n" <> addedLeaf "\ESC[32;1m" "\ESC[0m") Nothing),
+            Right (WriteLock lockPath ("updating lock file \"/w/sub/flake.lock\":\n" <> addedLeaf "\ESC[32;1m" "\ESC[0m") Nothing),
+            Right (WriteLock lockPath "updating lock file \"/w/sub/flake.lock\"" Nothing)
+          ]
+          [ planned writing (flakeAt LockIsMissing) emptyLockFile one,
+            planned writing (flakeAt LockIsThere) emptyLockFile one,
+            planned writing (flakeAt LockIsThere) one (lockOf (leafNode {nodeIsFlake = False}))
+          ],
+      runTest "a commit says what was done and what changed, without colours" $
+        assertEqual
+          "messages"
+          [ Just ("sub/flake.lock: Add\n\nFlake lock file updates:\n\n" <> addedLeaf "" "" <> "\n"),
+            Just ("sub/flake.lock: Update\n\nFlake lock file updates:\n\n" <> addedLeaf "" "" <> "\n"),
+            Just ("lock: bump\n\nFlake lock file updates:\n\n" <> addedLeaf "" "" <> "\n")
+          ]
+          [ either (const Nothing) messageOf (planned (committed summary) (flakeAt presence) emptyLockFile one)
+          | (summary, presence) <- [("", LockIsMissing), ("", LockIsThere), ("lock: bump", LockIsThere)]
+          ],
+      runTest "a lock file that is not to be written is used, with what changed" $
+        assertEqual
+          "plans"
+          (replicate 2 (Right (UseChanged ("not writing modified lock file of flake 'github:o/r':\n" <> addedLeaf "\ESC[32;1m" "\ESC[0m"))))
+          [planned use nowhere emptyLockFile one | use <- [inMemory, inMemory {luChanges = RefusesChanges, luOutput = Just otherPath}]]
+          `andThen` assertEqual
+            "by itself"
+            [Right Nothing, Right (Just ("not writing modified lock file of flake 'f':\n" <> addedLeaf "\ESC[32;1m" "\ESC[0m"))]
+            [fst (runChecked (usedInMemory flakesOn "f" held one)) | held <- [one, emptyLockFile]],
+      runTest "a flake that is nowhere to be written to is refused, but for another file" $
+        assertEqual
+          "plans"
+          [Left "cannot write modified lock file of flake 'github:o/r' (use '--no-write-lock-file' to ignore)", Right (WriteOutput otherPath)]
+          [planned writing nowhere emptyLockFile one, planned output nowhere emptyLockFile one],
+      runTest "a lock file with an input that is not locked is refused, or used, unless a hash checks it and that is allowed" $
+        assertEqual
+          "plans"
+          [ Left "Not writing lock file of flake 'path:/w?dir=sub' because it has an unlocked input ('git+file:///d'). Use '--allow-dirty-locks' to allow this anyway.",
+            Right (UseUnlocked (Just "not writing lock file of flake 'path:/w?dir=sub' because it has an unlocked input ('git+file:///d')")),
+            Right (UseUnlocked Nothing),
+            Right (WriteLock lockPath "updating lock file \"/w/sub/flake.lock\":\n\8226 \ESC[32;1mAdded input 'leaf':\ESC[0m\n    'git+file:///d'" Nothing)
+          ]
+          [ planned use (flakeAt LockIsThere) emptyLockFile (lockOf dirtyNode)
+          | use <- [writing {luUnlocked = RefusesUnlocked}, writing, writing {luUnlocked = SilentOfUnlocked}, writing {luDirtyLocks = AllowDirtyLocks}]
+          ],
+      runTest "a lock file that may not change is refused, once every other reason not to write it is looked at" $
+        let refusing = writing {luChanges = RefusesChanges}
+         in assertEqual
+              "plans"
+              [ Left "flake 'path:/w?dir=sub' requires lock file changes but they're not allowed due to '--no-update-lock-file'",
+                Left "cannot write modified lock file of flake 'github:o/r' (use '--no-write-lock-file' to ignore)",
+                Right (UseUnlocked Nothing)
+              ]
+              [ planned refusing (flakeAt LockIsThere) emptyLockFile one,
+                planned refusing nowhere emptyLockFile one,
+                planned refusing {luUnlocked = SilentOfUnlocked} (flakeAt LockIsThere) emptyLockFile (lockOf dirtyNode)
+              ],
+      runTest "another file is not committed" $
+        assertEqual
+          "plan"
+          (Left "'--commit-lock-file' and '--output-lock-file' are incompatible")
+          (planned output {luCommit = CommitsLock ""} (flakeAt LockIsThere) emptyLockFile one)
+    ]
+  where
+    writing = LockUse WritesLock Nothing AllowsChanges WarnsOfUnlocked RefuseDirtyLocks LeavesUncommitted
+    lockOf node = runIdentity (unfoldLockFile id (\() -> Identity node) (Map.singleton "leaf" (LeadsTo ())))
+    one = lockOf leafNode
+    leafNode = LockedNode (lockedAt "leaf@1") (reference "github:o/leaf") True Nothing Map.empty
+    dirtyNode = leafNode {nodeLocked = withHash (reference "git+file:///d")}
+    withHash ref = ref {flakeInput = (flakeInput ref) {inputAttrs = Map.insert "narHash" (AttrString narHash) (inputAttrs (flakeInput ref))}}
+    addedLeaf colour plain = "\8226 " <> colour <> "Added input 'leaf':" <> plain <> "\n    'github:o/leaf/" <> T.replicate 40 "1" <> "?narHash=" <> T.replace "=" "%3D" (TE.decodeUtf8 narHash) <> "' (2023-11-14)"
+    messageOf plan = case plan of
+      WriteLock _ _ message -> message
       _ -> Nothing
