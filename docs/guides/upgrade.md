@@ -1,18 +1,17 @@
 # Upgrade nova-nix
 
 `nova-nix self upgrade` puts another release of nova-nix in the place of the
-one you run. It works on an install for you alone, which the installer of the
-[Get started](../get-started/windows.md) pages or
-[`nova-nix self install`](install-by-hand.md#windows) made, and on one for every
-user of a Windows machine. The store, your profiles and `nix.conf` stay as they
-are.
+one you run. It works on an install for you alone or for every user, which the
+installer of the [Get started](../get-started/windows.md) pages or
+[`nova-nix self install`](install-by-hand.md#windows) made. The store, your
+profiles and `nix.conf` stay as they are.
 
-On Windows the new release installs itself, with its
+The new release installs itself, with its
 [`self install`](install-by-hand.md#windows), so an upgrade does what an
-install does. It also adds nova-nix to your `Path` or to Installed apps where
-that is missing, puts right the access list of `C:\nix` for one user, and turns
-Windows' long path setting on for every user. An upgrade to the release you run
-does the same without a download.
+install does, and puts back what of the install is missing. On Windows that
+includes your `Path` or Installed apps, the access list of `C:\nix` for one
+user, and Windows' long path setting for every user. An upgrade to the release
+you run does the same without a download.
 
 ## Go to the newest release
 
@@ -29,6 +28,16 @@ may fail, since it starts the helpers of the other release. Start it again.
 Files of your own in nova-nix's folder, which is
 `%LOCALAPPDATA%\Programs\nova-nix` on Windows and `~/.nova-nix` elsewhere, go
 with the old release, as they do with the installer.
+
+## Upgrade an install for every user on Linux and macOS
+
+Run the same commands, without `sudo`. The new release asks for root through
+`sudo`, shows what it changes and does it. It stops the daemon, which ends the
+builds it is running, so choose a time when nobody builds, and starts it with
+the new release. If the daemon does not answer then, the old release and its
+service go back, and the upgrade says why.
+
+nova-nix's folder is `/nix/var/nova-nix` for such an install.
 
 ## Upgrade an install for every user on Windows
 
@@ -70,8 +79,8 @@ that runs as administrator:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.ps1))) -Version 0.25.0.0
 ```
 
-On Linux and macOS, `self upgrade` goes to them, but they have no
-`self upgrade` command of their own: to come back, run the installer again.
+On Linux and macOS a release has to have `self install` too, which 0.26.0.0 and
+the releases before it do not.
 
 ## When an upgrade stops
 
@@ -83,8 +92,8 @@ program or the terminal, and run the command again.
 If the machine goes off or the terminal is closed during an upgrade, run
 `nova-nix self upgrade` again. It puts a whole release in, even one of the
 version that is installed. If `nova-nix` no longer runs, run the installer,
-with `-Daemon` for an install for every user. The service of such an install
-may be disabled until then.
+with `-Daemon` on Windows or `--daemon` elsewhere for an install for every user.
+On Windows the service of such an install may be disabled until then.
 
 ## The old release on Windows
 
@@ -94,10 +103,6 @@ upgrade removes it. You can delete `previous` yourself before that.
 
 ## Other installs
 
-- For every user of a Linux or macOS machine: run the installer again with
-  `--daemon`, as
-  [its guide](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
-  says.
 - From an archive: unpack the new one, as [Install by hand](install-by-hand.md)
-  says. On Windows its `nova-nix self install` makes an install that
-  `self upgrade` works on.
+  says. Its `nova-nix self install` makes an install that `self upgrade` works
+  on.

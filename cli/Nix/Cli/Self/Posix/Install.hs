@@ -128,7 +128,7 @@ machineAt say places = do
           holdFolder held root
   pure
     Machine
-      { machineLook = \() -> look places,
+      { machineLook = \() -> look say places,
         machineHold = join <$> attempt hold,
         machinePerform = \step -> join <$> attempt (runExceptT (perform say places step)),
         -- The folder a run made goes while its lock is held, so that it is no
@@ -148,8 +148,8 @@ installFolder places = placeHome (placeCommon places) </> posixInstallName
 -- Looking
 -- ---------------------------------------------------------------------------
 
-look :: Places -> IO Found
-look places = do
+look :: (Text -> IO ()) -> Places -> IO Found
+look say places = do
   let common = placeCommon places
       nixRoot = takeDirectory (placeStoreDir common)
   ownsHome <- ownHome common
@@ -158,7 +158,7 @@ look places = do
   there <- kindAt nixRoot
   closed <- if there == Just TreeDirectory then not <$> Posix.fileAccess nixRoot False False True else pure False
   everyUser <- if closed then pure False else any isJust <$> traverse statusAt (placeEveryUser common)
-  store <- if closed then pure (Standing [(Unreadable, nixRoot)]) else lookStore places
+  store <- if closed then pure (Standing [(Unreadable, nixRoot)]) else lookStore say places
   install <- case placeScope places of
     StoreOnly -> pure Nothing
     WholeInstall _ -> Just <$> lookInstall places
@@ -172,8 +172,8 @@ look places = do
         foundInstall = install
       }
 
-lookStore :: Places -> IO StoreFound
-lookStore places = do
+lookStore :: (Text -> IO ()) -> Places -> IO StoreFound
+lookStore say places = do
   above <- statusAt root
   -- Nothing is below a plain file, so none of upstream's is there.
   upstream <-
@@ -213,6 +213,10 @@ lookStore places = do
                   else ToMake
           | otherwise -> do
               let top = judged Top root status Map.empty
+              -- Every file in the store is looked at, which takes a while
+              -- where it holds many.
+              holds <- (== Just TreeDirectory) <$> kindAt store
+              when holds $ say ("Looking over the store in " <> T.pack store <> ".")
               Standing . Map.toList <$> if kindOf status == TreeDirectory then walk Top top store else pure top
     -- The flaws found, with this node's where it is the first of its flaw.
     noted path flaw = Map.insertWith (\_ earlier -> earlier) flaw path
@@ -298,10 +302,10 @@ perform say places = \case
     ran <- liftIO (asRoot (placeCommon places) install arguments)
     unless ran $
       throwError ("it was not done; to do it another way, run as root: " <> T.pack (unwords (install : arguments)))
-    liftIO (lookStore places) >>= stands root
+    liftIO (lookStore say places) >>= stands root
   SetUpVolume _ -> do
     ExceptT (runStorePart (placeCommon places) (SetUpStore (placeEncrypt places)))
-    liftIO (lookStore places) >>= stands (takeDirectory (placeStoreDir (placeCommon places)))
+    liftIO (lookStore say places) >>= stands (takeDirectory (placeStoreDir (placeCommon places)))
   PlaceRelease _ from root -> ExceptT $ do
     Dir.createDirectoryIfMissing True (root </> binFolder)
     replaceRelease

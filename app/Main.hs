@@ -121,26 +121,24 @@ import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
 import Nix.Cli.Daemon.Command (Output (..), posixInstall, posixUninstall, windowsOnly)
 import Nix.Cli.Exchange
   ( Install (..),
-    Steps (..),
     Wanted (..),
     describeUpgrade,
     everyUserFolder,
     goingBack,
-    installRelease,
     installState,
     installsItself,
     mayUpgrade,
     nothingToDo,
     oneUserFolder,
-    putWholeAgain,
+    posixInstallName,
     runToEnd,
     runningInstall,
+    selfInstallArguments,
     stateWarnings,
     unlinkedFolder,
-    unpackRelease,
+    unpackedIn,
     upgradable,
     upgradeByInstall,
-    upgradedLines,
     wantedRelease,
   )
 import Nix.Cli.Missing (missingLines)
@@ -154,7 +152,6 @@ import Nix.Cli.Release
   ( archiveFor,
     bundledDataSubdir,
     dataDirMarker,
-    downloadRelease,
     findRelease,
     newestRelease,
     parseRelease,
@@ -551,12 +548,13 @@ import System.Directory
     findExecutable,
     getCurrentDirectory,
     getFileSize,
+    getHomeDirectory,
     getPermissions,
     makeAbsolute,
     pathIsSymbolicLink,
   )
 import qualified System.Directory.OsPath as OsDir
-import System.Environment (getArgs, getExecutablePath, lookupEnv)
+import System.Environment (getArgs, getExecutablePath, lookupEnv, withArgs)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
 import qualified System.File.OsPath as OsFile
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
@@ -948,29 +946,33 @@ pcCommand config opts chosenStore openings dataDir asked =
         else orStop (Left ("there is no file of settings at " <> T.pack file <> "; write one there, or name another after the command"))
 
 -- | Put another release in the place of the install this nova-nix runs from
--- ("Nix.Cli.Exchange"): the one that is named, or the newest.  On Windows the
--- release installs itself, and the command exits as that does.
+-- ("Nix.Cli.Exchange"): the one that is named, or the newest.  The release
+-- installs itself, and the command exits as that does.
 selfUpgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
 selfUpgradeCommand config named changes = do
   install <- runningInstall
-  root <- orStop (upgradable currentHost install)
+  root <- orStop (upgradable install)
   -- An install for every user of a Windows machine is looked at without
   -- rights, which Windows is asked for once there is something to do.
   rights <- case install of
     SharedInstall _ | currentHost == WindowsHost -> rightsFor EveryUser
     _ -> pure RightsHeld
   when (rights == RightsHeld) (mayUpgrade install root >>= orStop)
-  when (currentHost == WindowsHost) $ do
-    standard <- case install of
-      SharedInstall _ -> everyUserFolder
-      _ -> oneUserFolder
-    orStop standard >>= unlinkedFolder >>= orStop
+  home <- getHomeDirectory
+  standard <- case (currentHost, install) of
+    (WindowsHost, SharedInstall _) -> Just <$> (everyUserFolder >>= orStop)
+    (WindowsHost, _) -> Just <$> (oneUserFolder >>= orStop)
+    (PosixHost, SharedInstall _) -> pure Nothing
+    (PosixHost, _) -> pure (Just (home </> posixInstallName))
+  for_ standard (unlinkedFolder >=> orStop)
   archive <- orStop (maybe (Left "there is no release for this system") Right (archiveFor System.Info.os System.Info.arch))
   logger <- cliLogger
   let policy = settingsTransferPolicy config
       download url = downloadBytes logger policy url (RemoteUrl url)
   wanted <- case T.pack <$> named of
-    Nothing -> NewestRelease <$> (newestRelease logger policy >>= orStop)
+    Nothing -> do
+      say ["Looking for the newest release."]
+      NewestRelease <$> (newestRelease logger policy >>= orStop)
     Just given -> NamedRelease <$> orStop (maybe (Left ("'" <> given <> "' is no version, such as 0.22.0.0")) Right (parseRelease given))
   state <- installState root
   let release = wantedRelease wanted
@@ -978,10 +980,15 @@ selfUpgradeCommand config named changes = do
         SharedInstall _ -> EveryUser
         _ -> OneUser
   case nothingToDo state version wanted of
-    -- On Windows the release that runs finishes its own install.
-    Just reason
-      | currentHost == WindowsHost && release == version -> selfInstallCommand (WholeInstall audience) WhereFileVault AssumeYes changes
-      | otherwise -> say [reason]
+    Just reason -> do
+      say [reason]
+      -- The release that runs finishes its own install, whose part that takes
+      -- root is started with the arguments of this process.
+      let flag = case changes of
+            DryRun -> "--dry-run"
+            MakeChanges -> "--yes"
+      when (release == version) . withArgs (selfInstallArguments install <> [flag]) $
+        selfInstallCommand (WholeInstall audience) WhereFileVault AssumeYes changes
     Nothing -> do
       orStop (installsItself currentHost install release)
       offer <- findRelease download archive release >>= orStop
@@ -993,22 +1000,9 @@ selfUpgradeCommand config named changes = do
         MakeChanges -> do
           reportWarnings (stateWarnings state)
           say ["Downloading " <> releaseName release <> "."]
-          case currentHost of
-            WindowsHost ->
-              upgradeByInstall sayLine install root offer download (saysRelease release) runToEnd >>= orStop >>= \case
-                ExitSuccess -> say (goingBack version release)
-                failure -> exitWith failure
-            PosixHost -> do
-              let steps =
-                    Steps
-                      { fillRelease = unpackRelease sayLine (downloadRelease download offer),
-                        checkProgram = saysRelease release,
-                        sayWaiting = sayLine,
-                        servedBy = Nothing,
-                        finishUpgrade = say (upgradedLines install version release),
-                        runAgain = putWholeAgain install
-                      }
-              installRelease steps root >>= orStop
+          upgradeByInstall sayLine install root (unpackedIn currentHost install root home) offer download (saysRelease release) runToEnd >>= orStop >>= \case
+            ExitSuccess -> say (goingBack version release)
+            failure -> exitWith failure
   where
     orStop :: Either T.Text a -> IO a
     orStop = either (failWith . ("error: " <>)) pure

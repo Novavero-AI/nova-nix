@@ -57,6 +57,7 @@ import Nix.Cli.Exchange
     runMoves,
     runToEnd,
     saying,
+    selfInstallArguments,
     servedStore,
     serviceSays,
     serviceSteps,
@@ -66,9 +67,9 @@ import Nix.Cli.Exchange
     undone,
     unlinkedFolder,
     unpackRelease,
+    unpackedIn,
     upgradable,
     upgradeByInstall,
-    upgradedLines,
   )
 import Nix.Cli.Release (Offer (..), releaseFile)
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), keptPoolSizes)
@@ -132,21 +133,18 @@ testExchange = do
           [ assertEqual (T.pack (show wanted)) Nothing (nothingToDo CutShort running wanted)
           | wanted <- [release version | release <- [NewestRelease, NamedRelease], version <- [older, running, newer]]
           ],
-      runTest "a finished upgrade says how to go back, by the upgrade where the release has it" $
-        allFailures
-          [ assertEqual "to a release with the command" ["nova-nix 0.26.0.0 is installed in the place of 0.23.0.0.", "To go back, run: nova-nix self upgrade 0.23.0.0"] (upgradedLines own running (makeVersion [0, 26, 0, 0])),
-            assertEqual "to one without" ["nova-nix 0.25.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.25.0.0 has no self upgrade command. To come back, run the installer: https://github.com/Novavero-AI/install-nova-nix"] (upgradedLines own running (makeVersion [0, 25, 0, 0])),
-            assertEqual "to one without, for every user" ["nova-nix 0.25.0.0 is installed in the place of 0.23.0.0.", "nova-nix 0.25.0.0 has no self upgrade command. To come back, run the installer with -Daemon: https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md"] (upgradedLines (SharedInstall "shared") running (makeVersion [0, 25, 0, 0])),
-            assertEqual "to the same one" ["nova-nix 0.23.0.0 is installed again, whole."] (upgradedLines own running running)
-          ],
-      runTest "on Windows a release with no self install is refused, with the command that installs it" $
+      runTest "a release with no self install is refused, with the command that installs it" $
         let to host install = installsItself host install . makeVersion
             refusedSaying parts = first (\why -> all (`T.isInfixOf` why) parts)
          in allFailures
               [ assertEqual "up to the last without" (Left True) (refusedSaying ["no self install command", "run in PowerShell: & ([scriptblock]::Create((irm https://", "/v1.9.2/install.ps1))) -Version 0.25.0.0"] (to WindowsHost own [0, 25, 0, 0])),
                 assertEqual "for every user" (Left True) (refusedSaying ["run in an elevated PowerShell: ", "-Version 0.20.0.0 -Daemon"] (to WindowsHost (SharedInstall "shared") [0, 20, 0, 0])),
                 assertEqual "a later one" (Right ()) (to WindowsHost own [0, 26, 0, 0]),
-                assertEqual "on POSIX" (Right ()) (to PosixHost own [0, 20, 0, 0])
+                assertEqual
+                  "up to the last without on POSIX, with no command"
+                  [Left "nova-nix 0.26.0.0 has no self install command for this system, so nova-nix self upgrade cannot install it." | _ <- [own, SharedInstall "shared"]]
+                  [to PosixHost install [0, 26, 0, 0] | install <- [own, SharedInstall "shared"]],
+                assertEqual "a later one there" (Right ()) (to PosixHost own [0, 27, 0, 0])
               ],
       runTest "after a release has installed itself, the way back is said where the old one can be gone to" $
         allFailures
@@ -173,10 +171,9 @@ testExchange = do
                 assertEqual "in another way" (OtherInstall other) (installOf folders other),
                 assertEqual "deeper in the folder" (OtherInstall beside) (installOf folders beside),
                 assertEqual "with no folder to be in" (OtherInstall other) (installOf (InstallFolders Nothing Nothing) other),
-                assertEqual "one user's is upgraded" [Right "own", Right "own"] [upgradable host (OwnInstall "own") | host <- [minBound .. maxBound]],
-                assertEqual "one for every user is on Windows" (Right "shared") (upgradable WindowsHost (SharedInstall "shared")),
-                assertLeft "one for every user is not on POSIX" (upgradable PosixHost (SharedInstall "shared")),
-                assertLeft "another is not" (upgradable WindowsHost (OtherInstall other))
+                assertEqual "one user's is upgraded" (Right "own") (upgradable (OwnInstall "own")),
+                assertEqual "one for every user is too" (Right "shared") (upgradable (SharedInstall "shared")),
+                assertLeft "another is not" (upgradable (OtherInstall other))
               ],
       runTest "a service is the install's only where it serves a store with the install's program" $
         let root = "Program Files" </> "nova-nix"
@@ -195,12 +192,23 @@ testExchange = do
                 ([], [])
               ]
           ],
-      runTest "a dry run says who puts the release in place, and what becomes of a service" $
+      runTest "a release is unpacked beside the install, or in the home folder where the install is root's" $
+        let root = "folder" </> "nova-nix"
+         in assertEqual
+              "the folders"
+              ["folder", "home", "folder", "folder"]
+              [unpackedIn host install root "home" | host <- [PosixHost, WindowsHost], install <- [OwnInstall root, SharedInstall root]],
+      runTest "a release installs itself over the install it is for" $
+        assertEqual
+          "the arguments"
+          [["self", "install"], ["self", "install", "--daemon"]]
+          (map selfInstallArguments [own, SharedInstall "shared"]),
+      runTest "a dry run says who puts the release in place, and what becomes of a daemon" $
         let described host install = drop 1 (describeUpgrade host install "root" running (Offer newer "a.zip" ""))
             installing = "having nova-nix 0.24.0.0 install itself in root, in the place of 0.23.0.0"
          in allFailures
-              [ assertEqual "POSIX" ["putting nova-nix 0.24.0.0 in the place of 0.23.0.0 in root"] (described PosixHost own),
-                assertEqual "Windows, for one user" [installing] (described WindowsHost own),
+              [ assertEqual "for one user" [[installing], [installing]] [described host own | host <- [PosixHost, WindowsHost]],
+                assertEqual "POSIX, for every user" [installing, "which stops the daemon if it runs, ending any build it runs, and sets it up with the new release"] (described PosixHost (SharedInstall "shared")),
                 assertEqual "Windows, for every user" [installing, "which stops the service nova-nix if it runs, ending any build it runs, and sets it up with the new release"] (described WindowsHost (SharedInstall "shared"))
               ],
       runTestM "the commands to start the service by hand quote a store with a space" $
@@ -596,15 +604,6 @@ testExchangeIO = do
               `andThen` files
               `andThen` assertEqual "what is in the folder" ["LICENSE", "bin", "share", "uninstall.ps1", "upgrade.lock"] folders
               `andThen` assertEqual "whether the program can be run" True runs,
-      runTestM "a release with no startup scripts leaves those that are there" $
-        inRoot $ do
-          let script = ("etc" </> "profile.d" </> "nova-nix.sh", "scripts")
-          writeFiles root [script]
-          outcome <- installRelease toNew root
-          files <- filesIn root
-          pure $
-            assertEqual "the outcome" (Right ()) outcome
-              `andThen` assertEqual "the files" (sort (script : ("uninstall.ps1", "the installer's") : newRelease)) files,
       runTestM "an archive that cannot be had, read, placed or run leaves the install as it was" $
         inRoot $ do
           missing <- upgradeTo (Left "HTTP error 404")
@@ -735,7 +734,7 @@ upgradeByInstallTests base =
         let say line = do
               modifyIORef' said (line :)
               when (T.pack kept `T.isInfixOf` line) (forceRemoveIfExists gone *> hClose handle)
-        outcome <- upgradeByInstall say own root (Offer version "a.tar" (sha256Digest archive)) (const (pure (Right archive))) isNew (\_ _ -> pure ExitSuccess)
+        outcome <- upgradeByInstall say own root base (Offer version "a.tar" (sha256Digest archive)) (const (pure (Right archive))) isNew (\_ _ -> pure ExitSuccess)
         hClose handle
         heard <- readIORef said
         pure $
@@ -755,6 +754,20 @@ upgradeByInstallTests base =
         outcome <- withFileLock (theirs </> "upgrade.lock") Exclusive (const (upgrade own archive (\_ _ -> pure ExitSuccess)))
         left <- staged
         pure (assertEqual "the outcome" (Right ExitSuccess) outcome `andThen` assertEqual "what is there" [stagingPrefix <> "theirs"] left),
+    runTestM "the release for an install that is not the user's is unpacked in a folder of theirs, with no lock of the install" $
+      onInstall $ do
+        let theirs = base </> "home"
+        Dir.createDirectory theirs
+        ran <- newIORef []
+        outcome <-
+          withFileLock (root </> "upgrade.lock") Exclusive . const $
+            upgradeByInstall (const (pure ())) (SharedInstall root) root theirs (Offer version "a.tar" (sha256Digest archive)) (const (pure (Right archive))) isNew (\started _ -> ExitSuccess <$ writeIORef ran [takeDirectory (takeDirectory (takeDirectory (takeDirectory started)))])
+        folders <- readIORef ran
+        left <- Dir.listDirectory theirs
+        pure $
+          assertEqual "the outcome" (Right ExitSuccess) outcome
+            `andThen` assertEqual "where it ran from" [theirs] folders
+            `andThen` assertEqual "what is left" [] left,
     runTestM "a program is run to its end, and its status is the answer" $ do
       -- Not cmd, which reads its own command line and not the arguments.
       let (shell, flags) = case currentHost of
@@ -779,7 +792,7 @@ upgradeByInstallTests base =
     -- An upgrade whose release lists the hash of one archive and serves
     -- another.
     upgradeListed install listed served =
-      upgradeByInstall (const (pure ())) install root (Offer version "a.tar" (sha256Digest listed)) download isNew
+      upgradeByInstall (const (pure ())) install root base (Offer version "a.tar" (sha256Digest listed)) download isNew
       where
         download url
           | url == releaseFile version "a.tar" = pure (Right served)

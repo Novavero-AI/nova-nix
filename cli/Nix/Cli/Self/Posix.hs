@@ -186,19 +186,15 @@ runStorePart common part = runAsRoot common (storePartArguments part (fromIntegr
 -- | Have the program do its part as root, through @sudo@ where the user is
 -- another, given the arguments, and say why it was not done.  Where @sudo@ did
 -- not run it, the answer is the command for a person to run as root another
--- way.
+-- way.  It does not say where the program is, since a release that an upgrade
+-- or the installer unpacked goes once it ends.
 runAsRoot :: CommonPlaces -> [String] -> IO (Either Text ())
 runAsRoot common arguments = do
-  let program = placeProgram common
-  ran <- attempt (placeRun common "/usr/bin/sudo" (["--set-home", "--", program] <> arguments))
+  ran <- attempt (placeRun common "/usr/bin/sudo" (["--set-home", "--", placeProgram common] <> arguments))
   pure $ case ran of
     Right ExitSuccess -> Right ()
     Right (ExitFailure status) | status == storePartFailed -> Left "the part that takes root did not finish, for the reason above"
-    _ -> Left ("sudo did not run it; to do it another way, run as root: " <> T.unwords (map (quoted . T.pack) (program : arguments)))
-  where
-    quoted word
-      | T.all (`notElem` (" \t'\"$`\\&;|<>()*?#~" :: String)) word = word
-      | otherwise = "'" <> T.replace "'" "'\\''" word <> "'"
+    _ -> Left ("sudo did not run it; to do it another way, run as root: nova-nix " <> T.pack (unwords arguments))
 
 -- | The install at the places given.
 machineAt :: (Text -> IO ()) -> Places -> IO (Machine StoreFate Found Step)

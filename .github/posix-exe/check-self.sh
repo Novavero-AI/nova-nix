@@ -87,6 +87,36 @@ nova_nix=$HOME/.nova-nix/bin/nova-nix
 release_program=$work/from/$stem/bin/nova-nix
 fish_file=$HOME/.config/fish/conf.d/nova-nix.fish
 
+# An upgrade of an install to the release it is runs the installed program's
+# self install, for the same users, which has nothing to do.
+upgraded_to_itself() {
+  local version said
+  version=$("$1" --version | awk '{print $2}')
+  said=$("$1" self upgrade "$version")
+  [[ $said == *"nothing was changed"* ]] || fail "$1 self upgrade $version said: $said"
+}
+
+# A nova-nix that runs while a release takes its place ends as it would have,
+# and a build user can run the shell that a Linux release brings.
+runs_across_an_install() {
+  local running said
+  mkfifo "$work/expression"
+  # It reads the FIFO through cat: macOS wakes no kqueue wait, which GHC reads
+  # its input with, when a FIFO's last writer closes it.
+  cat "$work/expression" | "$nova_nix" eval - >"$work/value" &
+  running=$!
+  exec 3>"$work/expression"
+  said=$("$release_program" self install --yes)
+  [[ $said == *"put nova-nix"* ]] || fail "an install of the release did not put it there: $said"
+  echo '20 + 1' >&3
+  exec 3>&-
+  wait "$running"
+  [ "$(cat "$work/value")" = 21 ] || fail "the nova-nix that ran meanwhile printed $(cat "$work/value"), not 21"
+  if [ "$os" = Linux ]; then
+    [ "$(stat -c %a "$HOME/.nova-nix/libexec/nova-nix/sh")" = 755 ] || fail "the release's shell is not for every user to run"
+  fi
+}
+
 # Put a package in the store and in the default profile.
 build() {
   # shellcheck disable=SC2016 # $out is the builder's to expand.
@@ -398,6 +428,10 @@ daemon_install() {
   [ -e "$every_user" ] && [ -x "$daemon_program" ] || fail "nothing was installed for every user"
   said=$("$daemon_program" self install --daemon --yes)
   [[ $said == *"nothing was changed"* ]] || fail "a second install for every user said: $said"
+  upgraded_to_itself "$daemon_program"
+  if said=$(sudo "$daemon_program" self upgrade 2>&1) || [[ $said != *"run this without sudo"* || $said == *"Looking for"* ]]; then
+    fail "an upgrade under sudo was not refused before its search: $said"
+  fi
   daemon_built=user
   out=$(daemon_build)
   [ "$(cat "$out")" = built ] || fail "the user did not build through the daemon"
@@ -450,6 +484,8 @@ before=$(snapshot)
 again=$("$nova_nix" self install --yes)
 [[ $again == *"nothing was changed"* ]] || fail "a second install said: $again"
 [ "$before" = "$(snapshot)" ] || fail "a second install changed something"
+upgraded_to_itself "$nova_nix"
+runs_across_an_install
 build
 
 # A login shell of each kind finds nova-nix and the profile's programs.

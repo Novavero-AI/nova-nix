@@ -3,26 +3,25 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TupleSections #-}
 
--- | One release put in the place of another, in the install that nova-nix runs
--- from, as @nova-nix self upgrade@ does with a release ("Nix.Cli.Release").
+-- | One release put in the place of another in the install that nova-nix runs
+-- from, as @nova-nix self upgrade@ and @nova-nix self install@ do.
 --
--- A release is downloaded, checked against the hash it lists for its archive,
--- unpacked inside the install's folder and started once, all before anything
--- of the install is touched.  The exchange itself is renames alone: each
--- entry of @bin@ by itself and every other entry whole, with the program
--- last.  Windows renames a program while it runs, but no folder that a
+-- A release is copied to a folder inside the install's and started once, both
+-- before anything of the install is touched.  The exchange itself is renames
+-- alone: each entry of @bin@ by itself and every other entry whole, with the
+-- program last.  Windows renames a program while it runs, but no folder that a
 -- terminal is in, and a terminal is often in @bin@, so @bin@ stays where it
--- is.  Where a rename is refused, those before it are taken back, so an
--- upgrade that comes to an end of its own leaves one release or the other and
--- never a part of each.
+-- is.  Where a rename is refused, those before it are taken back, so an upgrade
+-- that comes to an end of its own leaves one release or the other and never a
+-- part of each.
 --
 -- One that is cut short from outside, by a loss of power or the end of its
 -- process, can leave parts of both.  The folder a release arrives in is there
 -- from before the first rename until the install is known to be whole, so an
 -- upgrade that finds it puts a whole release in, whatever the version.
 --
--- @nova-nix self install@ puts the release it is part of in place by the same
--- exchange, with a copy of that release in the place of a download.
+-- @nova-nix self install@ puts the release it is part of in place by this
+-- exchange, from a copy of that release.
 --
 -- Beside the release, the install's folder has what an upgrade needs: the
 -- lock that a second upgrade is refused by, the folder a release arrives in,
@@ -36,15 +35,14 @@
 -- back in its place and its service is set up as it was.  On Windows a service
 -- that was stopped is set up and not started.
 --
--- On Windows @nova-nix self upgrade@ makes no exchange of its own: it unpacks
--- the release beside the install and has that release's program install
--- itself.
+-- @nova-nix self upgrade@ makes no exchange of its own: it unpacks the release
+-- ("Nix.Cli.Release") in a folder of its own and has that release's program
+-- install itself.
 module Nix.Cli.Exchange
   ( -- * Going from one release to another
     Wanted (..),
     wantedRelease,
     nothingToDo,
-    upgradedLines,
 
     -- * The install
     InstallFolders (..),
@@ -97,6 +95,8 @@ module Nix.Cli.Exchange
     installsItself,
     goingBack,
     unlinkedFolder,
+    unpackedIn,
+    selfInstallArguments,
     upgradeByInstall,
     runToEnd,
     stagingPrefix,
@@ -157,7 +157,6 @@ import Nix.Store.Path (defaultStoreDir)
 import Nix.Store.Tree (flushFile, removeTree)
 import Numeric (showHex)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getHomeDirectory, getPermissions, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath, setOwnerWritable, setPermissions)
-import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (Exclusive), tryLockFile, unlockFile, withTryFileLock)
 import System.FilePath (equalFilePath, takeDirectory, takeFileName, (</>))
@@ -169,8 +168,11 @@ import Text.Read (readMaybe)
 #if defined(mingw32_HOST_OS)
 import Foreign.Ptr (nullPtr)
 import Nix.Daemon.ServiceInstall (actAsAdministrators)
+import System.Environment (getExecutablePath)
 import System.Win32.Shell (cSIDL_PROGRAM_FILES, sHGFP_TYPE_CURRENT, sHGetFolderPath)
 #else
+import Nix.Cli.Self.Plan (underSudo)
+import System.Environment (getExecutablePath, lookupEnv)
 import System.Posix.Files (fileOwner, getFileStatus, setFileMode)
 import System.Posix.User (getEffectiveUserID)
 #endif
@@ -206,51 +208,31 @@ nothingToDo Whole running wanted = case wanted of
     | running == named -> Just (releaseName running <> " is installed already.")
   _ -> Nothing
 
--- | The newest release that has none of the @self@ commands.
-lastWithoutSelf :: Version
-lastWithoutSelf = makeVersion [0, 25, 0, 0]
-
--- | What a finished upgrade from one release to another says.  The two are
--- the same where an install that was not whole is so again.
-upgradedLines :: Install -> Version -> Version -> [Text]
-upgradedLines install from to
-  | from == to = [releaseName to <> " is installed again, whole."]
-  | otherwise =
-      [ releaseName to <> " is installed in the place of " <> T.pack (showVersion from) <> ".",
-        if to > lastWithoutSelf
-          then goBackLine from
-          else releaseName to <> " has no self upgrade command. To come back, run the installer" <> installerFor install
-      ]
-
--- | How an upgrade from a release is taken back.
-goBackLine :: Version -> Text
-goBackLine from = "To go back, run: nova-nix self upgrade " <> T.pack (showVersion from)
-
--- | What an upgrade on Windows says once the new release has installed itself,
--- besides what that release said.
+-- | What an upgrade says once the new release has installed itself, besides
+-- what that release said.
 goingBack :: Version -> Version -> [Text]
-goingBack from to = [goBackLine from | from /= to]
+goingBack from to = ["To go back, run: nova-nix self upgrade " <> T.pack (showVersion from) | from /= to]
 
--- | Why an upgrade does not go to a release: on Windows the release installs
--- itself, so it has to have a @self install@.
+-- | Why an upgrade does not go to a release: it installs itself, so it has to
+-- have a @self install@ for this system.
 installsItself :: Host -> Install -> Version -> Either Text ()
-installsItself WindowsHost install to
-  | to <= lastWithoutSelf =
-      Left
-        ( releaseName to
-            <> " has no self install command, so nova-nix self upgrade cannot install it. To install it, run in "
-            <> shell
-            <> ": & ([scriptblock]::Create((irm "
-            <> scriptWithoutSelf
-            <> "))) -Version "
-            <> T.pack (showVersion to)
-            <> daemonFlag
-        )
+installsItself host install to
+  | to > newestWithout =
+      Right ()
+  | otherwise =
+      Left (releaseName to <> " has no self install command for this system, so nova-nix self upgrade cannot install it." <> command)
   where
-    (shell, daemonFlag) = case install of
-      SharedInstall _ -> ("an elevated PowerShell", " -Daemon")
-      _ -> ("PowerShell", "")
-installsItself _ _ _ = Right ()
+    every flag = case install of
+      SharedInstall _ -> flag
+      _ -> ""
+    -- The newest release with none, and how it is installed another way.  On
+    -- macOS the scripts that could do not go over what @self install@ makes.
+    (newestWithout, command) = case host of
+      WindowsHost ->
+        ( makeVersion [0, 25, 0, 0],
+          " To install it, run in " <> every "an elevated " <> "PowerShell: & ([scriptblock]::Create((irm " <> scriptWithoutSelf <> "))) -Version " <> T.pack (showVersion to) <> every " -Daemon"
+        )
+      PosixHost -> (makeVersion [0, 26, 0, 0], "")
 
 -- | The last script of the installer that puts a release in place itself on
 -- Windows.  Those after it run the release's @self install@.
@@ -266,15 +248,6 @@ unlinkedFolder folder = verdict <$> pathIsSymbolicLink folder
     verdict linked
       | linked = Left (T.pack folder <> " is a link, so nothing was changed. Make it a folder that holds the install, then run this again.")
       | otherwise = Right ()
-
--- | How the installer is named for an install, after the words for it.  It
--- refuses to put an install for one user beside one for every user, so it is
--- told which this is.
-installerFor :: Install -> Text
-installerFor = \case
-  SharedInstall _ -> " with -Daemon: " <> multiUserUrl
-  OwnInstall _ -> ": " <> installerUrl
-  OtherInstall _ -> ": " <> installerUrl
 
 -- | Where the installer is.
 installerUrl :: Text
@@ -360,13 +333,10 @@ runningInstall = installOf <$> folders <*> (getExecutablePath >>= canonicalizePa
 
 -- | The folder of an install that @nova-nix self upgrade@ works on, or why it
 -- leaves the install alone.
-upgradable :: Host -> Install -> Either Text FilePath
-upgradable host = \case
+upgradable :: Install -> Either Text FilePath
+upgradable = \case
   OwnInstall root -> Right root
-  SharedInstall root -> case host of
-    WindowsHost -> Right root
-    PosixHost ->
-      Left ("nova-nix is installed for every user of this machine, in " <> T.pack root <> ". Run the installer again with --daemon to upgrade it: " <> multiUserUrl)
+  SharedInstall root -> Right root
   OtherInstall program ->
     Left (T.pack program <> " is not where the installer puts nova-nix. Upgrade it the way it was installed.")
 
@@ -376,18 +346,25 @@ multiUserUrl = installerUrl <> "/blob/main/docs/guides/multi-user.md"
 
 -- | Refuse an install that this process may not change, given the install and
 -- its folder.  One for every user on Windows needs an elevated process, which
--- then acts for the machine's administrators.  On POSIX the install has to be
--- the user's who runs this: on macOS @sudo@ leaves @HOME@ as it was, so root
--- would find the user's install and leave files in it that the user can neither
--- upgrade nor remove.
+-- then acts for the machine's administrators.  On POSIX an install for one
+-- user has to be the user's who runs this: on macOS @sudo@ leaves @HOME@ as it
+-- was, so root would find the user's install and leave files in it that the
+-- user can neither upgrade nor remove.  One for every user is root's, and the
+-- release that installs itself asks for root, so @sudo@ is refused before that
+-- release is downloaded.
 mayUpgrade :: Install -> FilePath -> IO (Either Text ())
 #if defined(mingw32_HOST_OS)
 mayUpgrade install _ = case install of
   SharedInstall _ -> tried actAsAdministrators
   _ -> pure (Right ())
 #else
-mayUpgrade _ root = verdict . fileOwner <$> getFileStatus root <*> getEffectiveUserID
+mayUpgrade install root = case install of
+  SharedInstall _ -> withoutSudo <$> getEffectiveUserID <*> lookupEnv "SUDO_UID"
+  _ -> verdict . fileOwner <$> getFileStatus root <*> getEffectiveUserID
   where
+    withoutSudo user sudoUser
+      | user == 0 && underSudo sudoUser = Left "under sudo, run this without sudo, which it asks for itself"
+      | otherwise = Right ()
     verdict owner user
       | owner == user = Right ()
       | otherwise = Left (T.pack root <> " belongs to uid " <> T.pack (show owner) <> ", not to uid " <> T.pack (show user) <> "; leaving it in place. Run the upgrade as the user who installed nova-nix, without sudo.")
@@ -805,18 +782,19 @@ tried step = step `catch` \(failure :: IOException) -> pure (Left (T.pack (displ
 -- An upgrade
 -- ---------------------------------------------------------------------------
 
--- | What an upgrade of the install in a folder changes, a line each.  On
--- Windows the new release installs itself, and what it does is its own to say.
+-- | What an upgrade of the install in a folder changes, a line each.  What the
+-- new release does as it installs itself is its own to say.
 describeUpgrade :: Host -> Install -> FilePath -> Version -> Offer -> [Text]
 describeUpgrade host install root from offer =
-  ("downloading " <> releaseFile to (offerArchive offer)) : case host of
-    PosixHost -> ["putting " <> releaseName to <> " in the place of " <> old <> " in " <> T.pack root]
-    WindowsHost ->
-      ("having " <> releaseName to <> " install itself in " <> T.pack root <> ", in the place of " <> old)
-        : ["which stops the service " <> serviceName <> " if it runs, ending any build it runs, and sets it up with the new release" | SharedInstall _ <- [install]]
+  [ "downloading " <> releaseFile to (offerArchive offer),
+    "having " <> releaseName to <> " install itself in " <> T.pack root <> ", in the place of " <> T.pack (showVersion from)
+  ]
+    <> ["which stops the " <> daemon <> " if it runs, ending any build it runs, and sets it up with the new release" | SharedInstall _ <- [install]]
   where
     to = offerRelease offer
-    old = T.pack (showVersion from)
+    daemon = case host of
+      WindowsHost -> "service " <> serviceName
+      PosixHost -> "daemon"
 
 -- | How a release is put in an install's folder.
 data Steps = Steps
@@ -855,16 +833,29 @@ holding root act =
 stagingPrefix :: FilePath
 stagingPrefix = ".nova-nix-upgrade-"
 
+-- | The folder in which a release makes one of its own to install itself from,
+-- given the install's folder and the home folder.  Only who runs the upgrade may
+-- change it: it is the one beside the install, or the home folder where the
+-- install is root's.
+unpackedIn :: Host -> Install -> FilePath -> FilePath -> FilePath
+unpackedIn PosixHost (SharedInstall _) _ home = home
+unpackedIn _ _ root _ = takeDirectory root
+
+-- | The arguments a release installs itself with, over an install.
+selfInstallArguments :: Install -> [String]
+selfInstallArguments install = ["self", "install"] <> ["--daemon" | SharedInstall _ <- [install]]
+
 -- | Have the release of an offer install itself over the install in a folder,
--- as @self upgrade@ does on Windows, and answer how its program ended.  It is
--- downloaded, checked, and unpacked in a folder of its own beside the install,
--- where only who may change the install may write, and is removed once the
--- program has ended.  A lock in that folder keeps another run from removing it
--- meanwhile.  The lock of the install is let go before the program starts,
--- since that takes it.
+-- as @self upgrade@ does, and answer how its program ended.  It is downloaded,
+-- checked, and unpacked in a folder of its own, and is removed once the program
+-- has ended.  A lock in that folder keeps another run from removing it
+-- meanwhile.  Where that folder is beside the install, the lock of the install
+-- is held until the program starts, which takes it.
 upgradeByInstall ::
   (Text -> IO ()) ->
   Install ->
+  FilePath ->
+  -- | Where to make the release's folder ('unpackedIn').
   FilePath ->
   Offer ->
   -- | Reads what is at a URL.
@@ -874,10 +865,10 @@ upgradeByInstall ::
   -- | Runs a program to its end.
   (FilePath -> [String] -> IO ExitCode) ->
   IO (Either Text ExitCode)
-upgradeByInstall say install root offer download check start = do
+upgradeByInstall say install root beside offer download check start = do
   time <- getMonotonicTimeNSec
   own <- newIORef Nothing
-  let beside = takeDirectory root
+  let locked = if equalFilePath beside (takeDirectory root) then holding root else id
       staging = beside </> (stagingPrefix <> showHex time "")
       release = staging </> "release"
       program = release </> programEntry
@@ -897,13 +888,13 @@ upgradeByInstall say install root offer download check start = do
           createDirectory staging
           tryLockFile (staging </> lockName) Exclusive >>= writeIORef own
         _ <- unpackRelease say (downloadRelease download offer) staging release
+        lift (say ("Checking " <> releaseName (offerRelease offer) <> "."))
         ExceptT (check program)
-      arguments = ["self", "install"] <> ["--daemon" | SharedInstall _ <- [install]] <> ["--yes"]
       finished = do
         readIORef own >>= traverse_ unlockFile
         tidy say staging (removeTree staging)
-  ( holding root unpack
-      >>= traverse (const (start program arguments))
+  ( locked unpack
+      >>= traverse (const (start program (selfInstallArguments install <> ["--yes"])))
     )
     `finally` finished
 
@@ -961,9 +952,7 @@ exchange steps before root incoming newEntries = do
     let outgoing = previous </> show (1 + foldl' max 0 (mapMaybe readMaybe inUse) :: Int)
     createDirectoryIfMissing True (outgoing </> binFolder)
     entries <- releaseEntries <$> listDirectory (root </> binFolder) <*> listDirectory root
-    -- The startup files read the scripts in etc, so a release that has none
-    -- leaves them there.
-    pure (outgoing, filter (\entry -> entry /= scriptsFolder || scriptsFolder `elem` newEntries) entries)
+    pure (outgoing, entries)
   let rename (Move from to) = patiently (sayWaiting steps) isPermissionError from (renamePath from to)
       -- The way back from a service that does not work needs the old program,
       -- which only the order for Windows keeps.
@@ -983,7 +972,6 @@ exchange steps before root incoming newEntries = do
   ExceptT (pure outcome)
   where
     previous = root </> previousName
-    scriptsFolder = "etc"
 
 -- | Remove what is at a path, waiting for what has it open, and leave what
 -- does not go.
