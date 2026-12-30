@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Place` reads the attributes of a flake's outputs, as `flake show` and the templates of `flake init` are read.

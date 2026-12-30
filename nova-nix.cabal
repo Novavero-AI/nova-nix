@@ -240,6 +240,7 @@ library
     Nix.Flake.Open
     Nix.Flake.Check.Build
     Nix.Flake.Output
+    Nix.Flake.Place
     Nix.Flake.Rails
     Nix.Flake.Ref
     Nix.Flake.Registry
