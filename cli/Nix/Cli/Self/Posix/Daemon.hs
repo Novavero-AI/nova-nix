@@ -10,6 +10,11 @@ module Nix.Cli.Self.Posix.Daemon
     rootPart,
     removingCopy,
 
+    -- * What @self install --daemon@ does too
+
+    -- ("Nix.Cli.Self.Posix.DaemonInstall")
+    rootAlone,
+
     -- * A machine at places of its own
     Places (..),
     look,
@@ -68,12 +73,17 @@ thisPlaces say =
     { placeDaemon = daemon,
       -- An install for every user is what goes, so its marks refuse nothing.
       placeVolume = if os == "darwin" then Just (Volume.macSystem say) {Volume.systemEveryUser = []} else Nothing,
-      placeRootAlone = \path -> do
-        link <- (== Just TreeLink) <$> kindAt path
-        if link then pure False else null <$> Daemon.openToOthers daemon False path
+      placeRootAlone = rootAlone daemon
     }
   where
     daemon = Daemon.thisMachine say
+
+-- | Whether a path is no link, and root alone can change it and every folder
+-- above it.
+rootAlone :: Host.Places -> FilePath -> IO Bool
+rootAlone daemon path = do
+  link <- (== Just TreeLink) <$> kindAt path
+  if link then pure False else null <$> Daemon.openToOthers daemon False path
 
 -- | What a process of a user who is not root does: start root's with the
 -- arguments it was given and the user's id, and once that one has removed the
@@ -253,8 +263,8 @@ look places fate owner = do
         Left why -> pure (Just (file, FileFound False True [why]))
         Right Nothing -> pure Nothing
         Right (Just bytes) -> do
-          rootAlone <- placeRootAlone places path
-          pure (Just (file, fileFound program file rootAlone bytes))
+          alone <- placeRootAlone places path
+          pure (Just (file, fileFound program file alone bytes))
 
 -- ---------------------------------------------------------------------------
 -- Performing

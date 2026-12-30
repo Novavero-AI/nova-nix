@@ -13,6 +13,8 @@ module Nix.Cli.Self.StartupFile
     installerLine,
     installerLines,
     systemInstallerLines,
+    LineAt (..),
+    withLine,
     withInstallerLine,
     withoutLines,
     withoutInstallerLines,
@@ -93,9 +95,20 @@ lineMark = "# added by the nova-nix installer"
 -- the install's script, where that is there.  A missing script leaves the
 -- startup file with status 0.
 installerLine :: Dialect -> ByteString
-installerLine = \case
-  PosixShell -> "if [ -e \"$HOME/.nova-nix/etc/profile.d/nova-nix.sh\" ]; then . \"$HOME/.nova-nix/etc/profile.d/nova-nix.sh\"; fi " <> lineMark
-  Fish -> "if test -e \"$HOME/.nova-nix/etc/profile.d/nova-nix.fish\"; source \"$HOME/.nova-nix/etc/profile.d/nova-nix.fish\"; end " <> lineMark
+installerLine dialect = sourceLine dialect ("$HOME/.nova-nix/etc/profile.d/nova-nix." <> extension dialect)
+
+-- | The line that reads a script, where it is there.
+sourceLine :: Dialect -> ByteString -> ByteString
+sourceLine dialect script = case dialect of
+  PosixShell -> "if [ -e " <> quoted <> " ]; then . " <> quoted <> "; fi " <> lineMark
+  Fish -> "if test -e " <> quoted <> "; source " <> quoted <> "; end " <> lineMark
+  where
+    quoted = "\"" <> script <> "\""
+
+extension :: Dialect -> ByteString
+extension = \case
+  PosixShell -> "sh"
+  Fish -> "fish"
 
 -- | Every line that is the installer's in a dialect, without their newlines:
 -- that of @self install@, and those of the installer's script, one for
@@ -104,11 +117,16 @@ installerLine = \case
 installerLines :: Dialect -> [ByteString]
 installerLines dialect = installerLine dialect : map (homeLine dialect) [".nova-nix/bin", ".nix-profile/bin"]
 
--- | Every line of the installer's script in a startup file of the system,
--- given the folder of the daemon's programs: one for those, and one for those
--- of the user's profile.
+-- | Every line that is nova-nix's in a startup file of the system, given the
+-- folder of the daemon's program: first that of @self install@, which reads the
+-- release's script, and then those of the installer's script, one for
+-- nova-nix's programs and one for those of the user's profile.
 systemInstallerLines :: Dialect -> ByteString -> [ByteString]
-systemInstallerLines dialect programs = [scriptLine dialect programs, homeLine dialect ".nix-profile/bin"]
+systemInstallerLines dialect folder =
+  [ sourceLine dialect (folder <> "/etc/profile.d/nova-nix-daemon." <> extension dialect),
+    scriptLine dialect (folder <> "/bin"),
+    homeLine dialect ".nix-profile/bin"
+  ]
 
 -- | The script's line for a folder in the home folder.
 homeLine :: Dialect -> ByteString -> ByteString
@@ -146,18 +164,32 @@ withoutInstallerLines = withoutLines . installerLines
 withoutLines :: [ByteString] -> ByteString -> ByteString
 withoutLines ours = BS.concat . filter ((`notElem` ours) . body) . linesKeepingEnds
 
--- | A file with the line of @self install@, at its end where it has none, and
--- with no line of the installer's script.
-withInstallerLine :: Dialect -> ByteString -> ByteString
-withInstallerLine dialect bytes
+-- | Where a line that a file does not have goes.
+data LineAt
+  = -- | Before the lines that are there, for a file that returns early in a
+    -- shell that is not interactive.
+    AtStart
+  | AtEnd
+  deriving (Eq, Show)
+
+-- | A file with a line, and with none of the others given.
+withLine :: LineAt -> ByteString -> [ByteString] -> ByteString -> ByteString
+withLine place ours others bytes
   | ours `elem` map body kept = BS.concat kept
-  | otherwise = ended (BS.concat kept) <> ours <> BS.singleton newline
+  | otherwise = case place of
+      AtStart -> line <> BS.concat kept
+      AtEnd -> ended (BS.concat kept) <> line
   where
-    ours = installerLine dialect
-    kept = filter (\line -> body line == ours || body line `notElem` installerLines dialect) (linesKeepingEnds bytes)
+    line = ours <> BS.singleton newline
+    kept = filter (\there -> body there == ours || body there `notElem` others) (linesKeepingEnds bytes)
     ended text
       | BS.null text || BS.singleton newline `BS.isSuffixOf` text = text
       | otherwise = text <> BS.singleton newline
+
+-- | A file with the line of @self install@, at its end where it has none, and
+-- with no line of the installer's script.
+withInstallerLine :: Dialect -> ByteString -> ByteString
+withInstallerLine dialect = withLine AtEnd (installerLine dialect) (installerLines dialect)
 
 -- | The lines that end as the installer's do and are none of those given.
 strayLines :: [ByteString] -> ByteString -> [ByteString]

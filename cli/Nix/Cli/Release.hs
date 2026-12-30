@@ -150,7 +150,7 @@ releaseContents =
     "README.md",
     "THIRD-PARTY-NOTICES.txt"
   ]
-    <> ["etc" </> "profile.d" </> script | System.Info.os /= "mingw32", script <- ["nova-nix.sh", "nova-nix.fish"]]
+    <> ["etc" </> "profile.d" </> script | System.Info.os /= "mingw32", script <- ["nova-nix.sh", "nova-nix.fish", "nova-nix-daemon.sh", "nova-nix-daemon.fish"]]
     <> ["libexec" </> "nova-nix" | System.Info.os == "linux"]
 
 -- | What a release has to have to be whole: every entry of 'releaseContents',

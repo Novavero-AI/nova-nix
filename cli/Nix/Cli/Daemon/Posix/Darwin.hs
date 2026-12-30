@@ -109,13 +109,11 @@ darwinHost system =
         let off value = T.pack ("\"" <> darwinDaemonLabel <> "\" => " <> value)
         pure (not (any (\value -> off value `T.isInfixOf` disabled) ["disabled", "true"])),
       hostEnableService = \_ -> run_ [launchctl, "enable", job],
+      hostStopService = const unload,
+      hostStartService = \places -> unload >> run_ [launchctl, "bootstrap", "system", placeUnit places],
+      hostLogText = T.pack . logFile,
       hostRemoveService = \places -> do
-        running <- loaded
-        when running $ do
-          -- bootout answers before launchd has unloaded the job, and may
-          -- answer a failure while the job goes, so the wait decides.
-          _ <- answered [launchctl, "bootout", job]
-          waitUnloaded unloadLooks
+        unload
         for_ (hostServicePaths (darwinHost system) places) $ \file ->
           statusAt file >>= \there -> when (isJust there) $ Posix.removeLink file,
       -- launchd starts a job again as it loaded it, so one that is loaded is
@@ -190,6 +188,13 @@ darwinHost system =
     refusedForPrivacy = T.isInfixOf "-14120"
     privacyText = "macOS's privacy settings refused the change, as they do over SSH; run this in Terminal on the machine itself"
     loaded = (== ExitSuccess) . fst <$> answered [launchctl, "print", job]
+    unload = do
+      running <- loaded
+      when running $ do
+        -- bootout answers before launchd has unloaded the job, and may answer
+        -- a failure while the job goes, so the wait decides.
+        _ <- answered [launchctl, "bootout", job]
+        waitUnloaded unloadLooks
     waitUnloaded looks = do
       still <- loaded
       when still $ do
@@ -200,8 +205,8 @@ darwinHost system =
 -- | The steps that set the store's volume up, for the user with this id where
 -- a volume of theirs is there, and for root otherwise: a volume that holds
 -- root's store is root's, and one with nothing of anyone's is made root's.
-makeNix :: Volume.System -> Word32 -> IO (Either Text [(Text, IO (Either Text ()))])
-makeNix given owner =
+makeNix :: Volume.System -> EncryptAsked -> Word32 -> IO (Either Text [(Text, IO (Either Text ()))])
+makeNix given asked owner =
   look (fromIntegral owner) >>= \case
     Right facts
       | not (any theirs (map Volumes.volumeHeld (Volumes.factVolumes facts) <> [Volumes.factOther facts])) ->
@@ -215,7 +220,7 @@ makeNix given owner =
     theirs = (== Just Volumes.Theirs) . fmap Volumes.heldWhose
     planned user looked = pure $ do
       facts <- looked
-      steps <- either (Left . refusedWith Volumes.refusalText) Right (Volumes.setUpSteps (Volume.systemNix system) WhereFileVault facts)
+      steps <- either (Left . refusedWith Volumes.refusalText) Right (Volumes.setUpSteps (Volume.systemNix system) asked facts)
       pure [(described user step, machinePerform (Volume.volumeMachine system user) step) | step <- steps]
     -- The volume becomes the account's that the steps are done for.
     described user = \case

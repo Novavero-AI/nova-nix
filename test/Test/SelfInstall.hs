@@ -1077,7 +1077,9 @@ forEveryUserAt base places service =
     found named running = FoundService (maybe NotRunning Answering running) (fromMaybe (placeStoreDir places) named) defaultPoolSizes
     stepsIn root =
       Service
-        { disableIt = pure (Right (pure (Right ()))),
+        { called = "",
+          leftDown = "",
+          disableIt = pure (Right (pure (Right ()))),
           stopIt = do
             ran <- readIORef (runningAs service)
             writeIORef (runningAs service) Nothing
@@ -1086,9 +1088,13 @@ forEveryUserAt base places service =
             writeIORef (runningAs service) Nothing
             writeIORef (registeredAs service) (Just (serviceCommandLine (root </> "bin\\nova-nix.exe") (base </> "nix\\store")))
             pure (Right ()),
+          setOldUp = do
+            writeIORef (runningAs service) Nothing
+            writeIORef (registeredAs service) (Just (serviceCommandLine (root </> "bin\\nova-nix.exe") (base </> "nix\\store")))
+            pure (Right ()),
           startOld = start root,
           startNew = start root,
-          byHand = "",
+          byHand = pure "",
           wholeAgain = ""
         }
     start root = do

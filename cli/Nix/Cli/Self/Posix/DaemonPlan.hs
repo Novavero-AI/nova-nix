@@ -71,10 +71,8 @@ systemFile path =
 -- folder of the daemon's program.
 systemLines :: FilePath -> SystemFile -> [ByteString]
 systemLines program (SystemFile path dialect _)
-  | takeFileName path == pathsName = [programs]
-  | otherwise = systemInstallerLines dialect programs
-  where
-    programs = encoded (program </> "bin")
+  | takeFileName path == pathsName = [encoded (program </> "bin")]
+  | otherwise = systemInstallerLines dialect (encoded program)
 
 encoded :: FilePath -> ByteString
 encoded = TE.encodeUtf8 . T.pack

@@ -26,6 +26,7 @@ import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Cli.Daemon.Posix.InstallPlan (Platform)
 import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Self.Plan (EncryptAsked)
 import Nix.Cli.Self.Posix.Install (privateGroup)
 import Nix.Process (readCreateProcessWithExitCode)
 import qualified System.Directory as Dir
@@ -92,8 +93,9 @@ data Host = Host
     -- | How the folder of the store comes to be, for the user with this id,
     -- where it has not: each step with what it is and how it is done, or why
     -- none is.
-    hostMakeNix :: !(Word32 -> IO (Either Text [(Text, IO (Either Text ()))])),
-    -- | The files of a service that runs the program given.
+    hostMakeNix :: !(EncryptAsked -> Word32 -> IO (Either Text [(Text, IO (Either Text ()))])),
+    -- | The files of a service that runs the program given, with the one that
+    -- its manager reads at the end.
     hostServiceFiles :: !(Places -> FilePath -> NonEmpty ServiceFile),
     -- | What a service leaves, in the order it is removed in.
     hostServicePaths :: !(Places -> [FilePath]),
@@ -105,6 +107,11 @@ data Host = Host
     -- file is and starts it with the machine.
     hostServiceEnabled :: !(Places -> IO Bool),
     hostEnableService, hostRemoveService :: !(Places -> IO ()),
+    -- | Stop the daemon of a service that is there, and start it, anew where it
+    -- runs.
+    hostStopService, hostStartService :: !(Places -> IO ()),
+    -- | Where the daemon says why it did not start.
+    hostLogText :: !(Places -> Text),
     -- | What an install says of starting the daemon.
     hostStartText :: !(Places -> IO Text),
     -- | The build users there are, and the numbers of those left unfinished.
@@ -129,6 +136,7 @@ systemStartup :: [FilePath]
 systemStartup =
   [ "/etc/profile.d/nova-nix.sh",
     "/etc/bash.bashrc",
+    "/etc/bash.bashrc.local",
     "/etc/bashrc",
     "/etc/zsh/zshrc",
     "/etc/zshrc",

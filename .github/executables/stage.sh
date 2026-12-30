@@ -46,7 +46,7 @@ case "${RUNNER_OS:-}" in
   *)
     cp "$installed/nova-nix" "$installed/nova-nix-sandbox" "$bin/"
     mkdir -p "$dest/etc/profile.d"
-    cp data/profile.d/nova-nix.sh data/profile.d/nova-nix.fish "$dest/etc/profile.d/"
+    cp data/profile.d/nova-nix*.sh data/profile.d/nova-nix*.fish "$dest/etc/profile.d/"
     ;;
 esac
 cp data/nix/fetchurl.nix "$share/nix/"

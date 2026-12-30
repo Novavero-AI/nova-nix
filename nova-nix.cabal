@@ -44,6 +44,8 @@ extra-doc-files:
 extra-source-files:
     cbits/*.h
     sandbox/*.h
+    data/profile.d/nova-nix-daemon.fish
+    data/profile.d/nova-nix-daemon.sh
     data/profile.d/nova-nix.fish
     data/profile.d/nova-nix.sh
 data-files:
@@ -559,6 +561,7 @@ library cli
     Nix.Cli.Self.Elevate
     Nix.Cli.Self.Install
     Nix.Cli.Self.Plan
+    Nix.Cli.Self.Posix.DaemonInstallPlan
     Nix.Cli.Self.Posix.DaemonPlan
     Nix.Cli.Self.Posix.InstallPlan
     Nix.Cli.Self.Posix.Plan
@@ -621,6 +624,7 @@ library cli
         Nix.Cli.Daemon.Posix.Linux
         Nix.Cli.Self.Posix
         Nix.Cli.Self.Posix.Daemon
+        Nix.Cli.Self.Posix.DaemonInstall
         Nix.Cli.Self.Posix.Files
         Nix.Cli.Self.Posix.Install
         Nix.Cli.Self.Posix.Volume
@@ -785,6 +789,7 @@ test-suite nova-nix-test
     Test.SelfInstall
     Test.SelfInstallPosix
     Test.SelfUninstall
+    Test.SelfInstallDaemon
     Test.SelfUninstallDaemon
     Test.SelfUninstallPosix
     Test.SelfVolume

@@ -204,12 +204,12 @@ testSelfInstallPosix = do
                 alone "u" ["v"] accounts,
                 alone "u" [] (("w", 5) : accounts)
               ],
-      runTest "Linux and macOS, and never for every user" $
+      runTest "Linux and macOS are served, for one user and for every user" $
         assertEqual
           "refused"
-          [False, False, True, False, False, True]
+          [False, False, False, False, False, True, True]
           [ isJust (systemRefusal system (ToInstall scope))
-          | (system, scope) <- [("linux", WholeInstall OneUser), ("linux", StoreOnly), ("linux", WholeInstall EveryUser), ("darwin", WholeInstall OneUser), ("darwin", StoreOnly), ("freebsd", StoreOnly)]
+          | (system, scope) <- [("linux", WholeInstall OneUser), ("linux", StoreOnly), ("linux", WholeInstall EveryUser), ("darwin", WholeInstall OneUser), ("darwin", StoreOnly), ("freebsd", StoreOnly), ("freebsd", WholeInstall EveryUser)]
           ],
       runTest "whose a node is" $
         let node = Node

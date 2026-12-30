@@ -568,7 +568,7 @@ testSelfVolumeIO = do
             fmap (map (fmap heldEveryUser . volumeHeld) . factVolumes) <$> lookVolume system AsRoot user
         pure (assertEqual "held" [Right [Just False], Right [Just True], Right [Just True]] answers),
       runTestM "the volume is set up for root where the user has none" . onMac emptyWorld $ \_ world system -> do
-        let make = hostMakeNix (darwinHost system)
+        let make = hostMakeNix (darwinHost system) WhereFileVault
         first <- make 501
         ended <- either (pure . Left) (performAll . map snd) first
         now <- readIORef world
@@ -579,7 +579,7 @@ testSelfVolumeIO = do
             `andThen` assertEqual "root's" [0] (map fakeOwner (worldVolumes now))
             `andThen` assertEqual "nothing more" (Right []) (map fst <$> again),
       runTestM "root's volume with a store on it is taken as it is, and another account's is refused" . onMac emptyWorld $ \_ world system -> do
-        let make = hostMakeNix (darwinHost system)
+        let make = hostMakeNix (darwinHost system) WhereFileVault
             nix = systemNix system
         first <- make 0
         _ <- either (pure . Left) (performAll . map snd) first

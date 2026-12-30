@@ -66,7 +66,7 @@ data InstallFound = InstallFound
     -- it and it is missing.
     installNoHelper :: !(Maybe FilePath),
     -- | Each file of the service as it is to be, with the mode and text of
-    -- what is there.
+    -- what is there, and the one that its manager reads at the end.
     installService :: ![(ServiceFile, Maybe (Word32, Text))],
     -- | Whether the service's manager has it as its files are and starts it
     -- at boot.

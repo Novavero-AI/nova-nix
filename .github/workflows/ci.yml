@@ -5701,12 +5701,12 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-sources
 
-      # An install by the program and one by the installer's script, each
-      # removed by the installed program, and the script's install for every
-      # user, on the runner's own /nix.
+      # Installs for one user and for every user, by the program and by the
+      # installer's script, removed by the installed program, on the runner's
+      # own /nix and service manager.
       - name: nova-nix self install and self uninstall (Linux, macOS)
         if: runner.os != 'Windows'
-        timeout-minutes: 20
+        timeout-minutes: 30
         shell: bash
         run: .github/posix-exe/check-self.sh staged
 

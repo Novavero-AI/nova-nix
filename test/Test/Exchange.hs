@@ -203,11 +203,11 @@ testExchange = do
                 assertEqual "Windows, for one user" [installing] (described WindowsHost own),
                 assertEqual "Windows, for every user" [installing, "which stops the service nova-nix if it runs, ending any build it runs, and sets it up with the new release"] (described WindowsHost (SharedInstall "shared"))
               ],
-      runTest "the commands to start the service by hand quote a store with a space" $
+      runTestM "the commands to start the service by hand quote a store with a space" $
         assertEqual
           "the commands"
-          "nova-nix daemon install --store \"D:\\my nix\\store\" --build-accounts 3; Start-Service nova-nix"
-          (byHand (serviceSteps (const (pure ())) "" "root" (Just running) newer (FoundService (Answering "nova-nix 0.23.0.0") "D:\\my nix\\store" (keptPoolSizes [Slot OrdinaryPool 3])))),
+          "To set it up and start it, run: nova-nix daemon install --store \"D:\\my nix\\store\" --build-accounts 3; Start-Service nova-nix"
+          <$> byHand (serviceSteps (const (pure ())) "" "root" (Just running) newer (FoundService (Answering "nova-nix 0.23.0.0") "D:\\my nix\\store" (keptPoolSizes [Slot OrdinaryPool 3]))),
       runTestM "a line that cannot be written stops neither a step nor a wait" $ do
         let full = const (throwIO refusal)
             held = userError "held"
@@ -245,12 +245,12 @@ testExchange = do
         (outcome, _, runs, _, _) <- onMachine usual (Just "old") (Exchange [] Map.empty Map.empty) $ \exchanged ->
           withInterrupt (\interrupt -> exchanged (\step -> if step == 0 then Nothing <$ interrupt else pure (Just Refused)))
         pure $
-          assertEqual "the outcome" (Right (Left (Whole, "the run was interrupted. Nothing was changed. The service nova-nix is not as it was before, and may be disabled (refused). To set it up and start it, run: the commands"))) outcome
+          assertEqual "the outcome" (Right (Left (Whole, "the run was interrupted. Nothing was changed. The service nova-nix is not as it was before, and may be disabled (refused). The commands"))) outcome
             `andThen` assertEqual "what the service runs" Nothing runs,
       runTestM "a service that cannot be disabled is left alone, and nothing is said of it" $ do
         let untouched :: IO a
             untouched = throwIO (userError "touched")
-            service = Service {disableIt = pure (Left "refused"), stopIt = untouched, setItUp = untouched, startOld = untouched, startNew = untouched, byHand = "", wholeAgain = ""}
+            service = Service {called = "", leftDown = "", disableIt = pure (Left "refused"), stopIt = untouched, setItUp = untouched, setOldUp = untouched, startOld = untouched, startNew = untouched, byHand = untouched, wholeAgain = ""}
         assertEqual "the outcome" (Left (Whole, "refused. Nothing was changed.")) <$> exchangeServed service Whole untouched untouched untouched,
       runTestM "an exchange puts every entry of the new release in place, or none, wherever it stops" $
         quickly exchangeIsWhole,
@@ -431,15 +431,18 @@ onMachine (Before startType state) ran (Exchange moves before _) run = do
               else pure (Left "not this release")
           service =
             Service
-              { disableIt = do
+              { called = "The service nova-nix",
+                leftDown = "is disabled until then",
+                disableIt = do
                   was <- readIORef disabled
                   writeIORef disabled True
                   pure (Right (Right <$> writeIORef disabled was)),
                 stopIt = stop,
                 setItUp = step (pure ()) setUp,
+                setOldUp = step (pure ()) setUp,
                 startOld = start "old",
                 startNew = start "new",
-                byHand = "the commands",
+                byHand = pure "The commands",
                 wholeAgain = "the way back"
               }
   outcome <- run exchanged
@@ -660,7 +663,7 @@ testExchangeIO = do
       runTestM "an install with a service gets the release that its service works with, and keeps the old one otherwise" $
         inRoot $ do
           let works = pure (Right ())
-              served start = toNew {servedBy = Just Service {disableIt = pure (Right works), stopIt = pure (Right ServiceRunning), setItUp = works, startOld = works, startNew = start, byHand = "", wholeAgain = ""}}
+              served start = toNew {servedBy = Just Service {called = "The service nova-nix", leftDown = "", disableIt = pure (Right works), stopIt = pure (Right ServiceRunning), setItUp = works, setOldUp = works, startOld = works, startNew = start, byHand = pure "", wholeAgain = ""}}
           refused <- installRelease (served (pure (Left "no answer"))) root
           files <- unchanged
           outcome <- installRelease (served works) root
