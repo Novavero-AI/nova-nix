@@ -226,6 +226,7 @@ library
     Nix.Flake.Directory
     Nix.Flake.File
     Nix.Flake.Lock
+    Nix.Flake.Lock.Plan
     Nix.Flake.Lock.Walk
     Nix.Flake.Output
     Nix.Flake.Ref

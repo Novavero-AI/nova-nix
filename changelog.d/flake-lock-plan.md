@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Lock.Plan` decides what becomes of a lock file that changed: whether it is written, and where, committed, only used, or refused, and what is said of it.
