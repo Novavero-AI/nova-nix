@@ -232,6 +232,7 @@ library
     Nix.Flake.Lock
     Nix.Flake.Lock.Plan
     Nix.Flake.Lock.Walk
+    Nix.Flake.Lock.Write
     Nix.Flake.Look
     Nix.Flake.Open
     Nix.Flake.Output
@@ -239,6 +240,7 @@ library
     Nix.Flake.Registry
     Nix.Flake.Settings
     Nix.Flake.Show
+    Nix.Flake.WorkTree
     Nix.Host
     Nix.HostPath
     Nix.Process

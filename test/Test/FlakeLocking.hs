@@ -1,11 +1,17 @@
 -- | Tests of locking a flake over made-up flakes, with nothing fetched, and
--- of what becomes of the lock file it comes to.
+-- of what becomes of the lock file it comes to, written to a Git work tree
+-- included.
 module Test.FlakeLocking
   ( testLockWalk,
     testLockPlan,
+    testLockPlace,
+    testLockWriting,
+    testLockWritingIO,
   )
 where
 
+import Control.Applicative ((<|>))
+import Control.Exception (IOException, bracket_, finally, try)
 import Control.Monad (filterM, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.Trans (lift)
@@ -13,31 +19,45 @@ import Control.Monad.Writer.Strict (Writer, runWriter, tell)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Either (fromRight)
-import Data.Foldable (toList)
+import Data.Char (toUpper)
+import Data.Either (fromRight, isLeft)
+import Data.Foldable (for_, toList)
 import Data.Functor.Identity (Identity (..))
 import Data.List (isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Traversable (for)
+import GHC.IO.Handle (hDuplicate, hDuplicateTo)
+import Nix.Eval (repositoryVariables)
+import Nix.Eval.IO (foldHostProgram)
 import Nix.Eval.Policy (ForgeArchives (..), PathRules (..))
+import Nix.Eval.Types (ErrorStream (..), InputStream (..), ProgramResult (..), ProgramRun (..))
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..))
 import Nix.Fetch.Url (bytesToTextLossy, runChecked)
 import Nix.Flake.File (FlakeInput (..), InputSource (..))
-import Nix.Flake.Lock (DirtyLocks (..), InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), emptyLockFile, inputPathText, inputsByPath, lockInputs, lockNodes, nodeKeyText, unfoldLockFile)
-import Nix.Flake.Lock.Plan (LockChanges (..), LockCommit (..), LockPlace (..), LockPlan (..), LockPresence (..), LockUse (..), LockWriting (..), LockedFlake (..), UnlockedLock (..), planLock, usedInMemory)
+import Nix.Flake.Lock (DirtyLocks (..), InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), emptyLockFile, inputPathText, inputsByPath, lockInputs, lockNodes, nodeKeyText, renderLockFile, unfoldLockFile)
+import Nix.Flake.Lock.Plan (LockChanges (..), LockCommit (..), LockPlace (..), LockPlan (..), LockPresence (..), LockTree (..), LockUse (..), LockWriting (..), LockedFlake (..), UnlockedLock (..), planLock, usedInMemory)
 import Nix.Flake.Lock.Walk (InputFlake (..), LockRequest (..), Locking (..), SaidBy (..), Sources (..), UnlockedInputs (..), lockFlake)
+import Nix.Flake.Lock.Write (LockWriter (..), carryOut, hostLockWriter, inStoreDirectory, lockPlace)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString, parseInputFlakeRef)
+import Nix.HostPath (hostPathFromBytes, hostPathText)
+import Nix.Store.Path (StoreDir (..))
+import NodeStatus (NodeStatus (..), nodeStatus)
+import qualified System.Directory as Dir
+import System.FilePath (takeDirectory, (</>))
+import System.IO (IOMode (ReadMode), hClose, stdin, withFile)
+import qualified System.Info as SI
 import qualified System.OsPath as OsPath
 import Test.FlakeLock (genLockFile, genPath)
-import Test.Harness (andThen, assertEqual, quickCheckPasses, runTest)
+import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, makeGitFixture, quickCheckPasses, runTest, runTestM, symlinksAvailable, withEnvVar)
 import qualified Test.QuickCheck as QC
 
 -- | A context with flakes on, under POSIX paths.
@@ -813,13 +833,30 @@ overrideLasts world given = case (given, fst (locking world "/w" noRequest empty
 -- The plan
 -- ---------------------------------------------------------------------------
 
+-- | A command that writes a changed lock file to the flake's directory, and
+-- only warns of an input that is not locked.
+writing :: LockUse
+writing = LockUse WritesLock Nothing AllowsChanges WarnsOfUnlocked RefuseDirtyLocks LeavesUncommitted
+
+-- | The lock file of a flake whose one input, @leaf@, has the node given.
+lockOf :: LockedNode () -> LockFile
+lockOf node = runIdentity (unfoldLockFile id (\() -> Identity node) (Map.singleton "leaf" (LeadsTo ())))
+
+-- | One input, and the lock file of it.
+leafNode :: LockedNode ()
+leafNode = LockedNode (lockedAt "leaf@1") (reference "github:o/leaf") True Nothing Map.empty
+
+one :: LockFile
+one = lockOf leafNode
+
 -- | What becomes of a lock file.
 testLockPlan :: IO [Bool]
 testLockPlan = do
   putStrLn "flake/lock-plan"
   lockPath <- OsPath.encodeUtf "/w/sub/flake.lock"
   otherPath <- OsPath.encodeUtf "/other.lock"
-  let flakeAt presence = LockedFlake "path:/w?dir=sub" (Just (LockPlace lockPath "sub/flake.lock" presence))
+  let placeAt = LockPlace lockPath PlainTree "sub/flake.lock"
+      flakeAt presence = LockedFlake "path:/w?dir=sub" (Just (placeAt presence))
       nowhere = LockedFlake "github:o/r" Nothing
       planned use flake held lock = fst (runChecked (planLock flakesOn use flake held lock))
       output = writing {luOutput = Just otherPath}
@@ -836,9 +873,9 @@ testLockPlan = do
       runTest "a lock file is written once what changed is told, and in other words where there was none" $
         assertEqual
           "plans"
-          [ Right (WriteLock lockPath ("creating lock file \"/w/sub/flake.lock\": \n" <> addedLeaf "\ESC[32;1m" "\ESC[0m") Nothing),
-            Right (WriteLock lockPath ("updating lock file \"/w/sub/flake.lock\":\n" <> addedLeaf "\ESC[32;1m" "\ESC[0m") Nothing),
-            Right (WriteLock lockPath "updating lock file \"/w/sub/flake.lock\"" Nothing)
+          [ Right (WriteLock (placeAt LockIsMissing) ("creating lock file \"/w/sub/flake.lock\": \n" <> addedLeaf "\ESC[32;1m" "\ESC[0m") Nothing),
+            Right (WriteLock (placeAt LockIsThere) ("updating lock file \"/w/sub/flake.lock\":\n" <> addedLeaf "\ESC[32;1m" "\ESC[0m") Nothing),
+            Right (WriteLock (placeAt LockIsThere) "updating lock file \"/w/sub/flake.lock\"" Nothing)
           ]
           [ planned writing (flakeAt LockIsMissing) emptyLockFile one,
             planned writing (flakeAt LockIsThere) emptyLockFile one,
@@ -847,12 +884,12 @@ testLockPlan = do
       runTest "a commit says what was done and what changed, without colours" $
         assertEqual
           "messages"
-          [ Just ("sub/flake.lock: Add\n\nFlake lock file updates:\n\n" <> addedLeaf "" "" <> "\n"),
-            Just ("sub/flake.lock: Update\n\nFlake lock file updates:\n\n" <> addedLeaf "" "" <> "\n"),
-            Just ("lock: bump\n\nFlake lock file updates:\n\n" <> addedLeaf "" "" <> "\n")
+          [ Just ("sub/flake.lock: Add\n\nFlake lock file updates:\n\n" <> TE.encodeUtf8 (addedLeaf "" "") <> "\n"),
+            Just ("sub/flake.lock: Update\n\nFlake lock file updates:\n\n" <> TE.encodeUtf8 (addedLeaf "" "") <> "\n"),
+            Just ("lock: caf\xE9\n\nFlake lock file updates:\n\n" <> TE.encodeUtf8 (addedLeaf "" "") <> "\n")
           ]
           [ either (const Nothing) messageOf (planned (committed summary) (flakeAt presence) emptyLockFile one)
-          | (summary, presence) <- [("", LockIsMissing), ("", LockIsThere), ("lock: bump", LockIsThere)]
+          | (summary, presence) <- [("", LockIsMissing), ("", LockIsThere), ("lock: caf\xE9", LockIsThere)]
           ],
       runTest "a lock file that is not to be written is used, with what changed" $
         assertEqual
@@ -874,7 +911,7 @@ testLockPlan = do
           [ Left "Not writing lock file of flake 'path:/w?dir=sub' because it has an unlocked input ('git+file:///d'). Use '--allow-dirty-locks' to allow this anyway.",
             Right (UseUnlocked (Just "not writing lock file of flake 'path:/w?dir=sub' because it has an unlocked input ('git+file:///d')")),
             Right (UseUnlocked Nothing),
-            Right (WriteLock lockPath "updating lock file \"/w/sub/flake.lock\":\n\8226 \ESC[32;1mAdded input 'leaf':\ESC[0m\n    'git+file:///d'" Nothing)
+            Right (WriteLock (placeAt LockIsThere) "updating lock file \"/w/sub/flake.lock\":\n\8226 \ESC[32;1mAdded input 'leaf':\ESC[0m\n    'git+file:///d'" Nothing)
           ]
           [ planned use (flakeAt LockIsThere) emptyLockFile (lockOf dirtyNode)
           | use <- [writing {luUnlocked = RefusesUnlocked}, writing, writing {luUnlocked = SilentOfUnlocked}, writing {luDirtyLocks = AllowDirtyLocks}]
@@ -898,13 +935,466 @@ testLockPlan = do
           (planned output {luCommit = CommitsLock ""} (flakeAt LockIsThere) emptyLockFile one)
     ]
   where
-    writing = LockUse WritesLock Nothing AllowsChanges WarnsOfUnlocked RefuseDirtyLocks LeavesUncommitted
-    lockOf node = runIdentity (unfoldLockFile id (\() -> Identity node) (Map.singleton "leaf" (LeadsTo ())))
-    one = lockOf leafNode
-    leafNode = LockedNode (lockedAt "leaf@1") (reference "github:o/leaf") True Nothing Map.empty
     dirtyNode = leafNode {nodeLocked = withHash (reference "git+file:///d")}
     withHash ref = ref {flakeInput = (flakeInput ref) {inputAttrs = Map.insert "narHash" (AttrString narHash) (inputAttrs (flakeInput ref))}}
     addedLeaf colour plain = "\8226 " <> colour <> "Added input 'leaf':" <> plain <> "\n    'github:o/leaf/" <> T.replicate 40 "1" <> "?narHash=" <> T.replace "=" "%3D" (TE.decodeUtf8 narHash) <> "' (2023-11-14)"
     messageOf plan = case plan of
       WriteLock _ _ message -> message
       _ -> Nothing
+
+-- ---------------------------------------------------------------------------
+-- Writing
+-- ---------------------------------------------------------------------------
+
+-- | Where a flake's lock file goes.
+testLockPlace :: IO [Bool]
+testLockPlace = do
+  putStrLn "flake/lock-place"
+  let there = ["/w", "/w/flake.lock", "/r", "/r/.git", "/bare", "/store/x", "/store/r/.git"] :: [Text]
+      placeOf url = runIdentity (lockPlace (Identity . (`elem` there) . named) (Identity . T.isPrefixOf "/store/" . named) flakesOn (reference url))
+      -- Windows joins a path with a backslash.
+      named = T.replace "\\" "/" . hostPathText
+      shown place = (named (lpPath place), lpInTree place, lpPresence place, treeOf (lpTree place))
+      treeOf tree = case tree of
+        PlainTree -> Nothing
+        GitWorkTree path -> Just (named path)
+  sequence
+    [ runTest "a flake at a path has its lock file beside its flake.nix, in the tree whatever directory is named" $
+        assertEqual
+          "places"
+          [ Just ("/w/flake.lock", "flake.lock", LockIsThere, Nothing),
+            Just ("/w/sub/flake.lock", "sub/flake.lock", LockIsMissing, Nothing),
+            Just ("/w/x/flake.lock", "x/flake.lock", LockIsMissing, Nothing)
+          ]
+          (map (fmap shown . placeOf) ["path:/w", "path:/w?dir=sub", "path:/w?dir=../../x"]),
+      runTest "a flake in a Git work tree has it in the files that are checked out, whatever is named" $
+        assertEqual
+          "places"
+          (replicate 2 (Just ("/r/sub/flake.lock", "sub/flake.lock", LockIsMissing, Just "/r")))
+          (map (fmap shown . placeOf) ["git+file:///r?dir=sub", "git+file:///r?dir=sub&ref=other&rev=" <> T.replicate 40 "1"]),
+      runTest "no other flake has a place for one" $
+        assertEqual
+          "places"
+          []
+          (mapMaybe (fmap shown . placeOf) ["git+file:///bare", "path:/store/x", "path:/store/x?dir=sub", "git+file:///store/r", "git+https://example.org/r", "github:o/r", "https://example.org/r.tar.gz", "leaf", "path:./w"])
+    ]
+
+-- | What carrying out a plan did, in order.
+data Deed
+  = Said !Text
+  | -- | Git was asked about the work tree at a path.
+    Entered !Text
+  | -- | The lock file at a path was replaced, by the bytes of the one that
+    -- was planned or not.
+    Replaced !Text !Bool
+  | Wrote !Text !Bool
+  | RanGit ![Text] !InputStream
+  | -- | A file held the message of a commit from here on.
+    Held !ByteString
+  | -- | And it was removed.
+    Dropped
+  deriving (Eq, Show)
+
+-- | A writer that only records, given what each Git command exits with that
+-- does not succeed.
+recorder :: [(Text, (Int, ByteString))] -> LockWriter (Writer [Deed])
+recorder answers =
+  LockWriter
+    { lwWarn = \message -> tell [Said message],
+      lwReplace = \place bytes -> Right () <$ tell [Replaced (hostPathText (lpPath place)) (Right bytes == renderLockFile one)],
+      lwFile = \file bytes -> Right () <$ tell [Wrote (hostPathText file) (Right bytes == renderLockFile one)],
+      lwGit = \directory -> Right (\arguments input -> Right (answered arguments) <$ tell [RanGit arguments input]) <$ tell [Entered (hostPathText directory)],
+      lwMessage = \bytes use -> tell [Held bytes] >> use "/tmp/message" <* tell [Dropped]
+    }
+  where
+    answered arguments =
+      (\(status, out) -> ProgramResult status out "") . fromMaybe (0, "") $
+        lookup (T.unwords (take 2 arguments)) answers <|> lookup (T.concat (take 1 arguments)) answers
+
+testLockWriting :: IO [Bool]
+testLockWriting = do
+  putStrLn "flake/lock-writing"
+  tree <- OsPath.encodeUtf "/r"
+  path <- OsPath.encodeUtf "/r/flake.lock"
+  let carried answers lock plan = runWriter (carryOut (recorder answers) lock plan)
+      planned = WriteLock (LockPlace path (GitWorkTree tree) "flake.lock" LockIsMissing) "creating"
+      notIgnored = ("check-ignore", (1, ""))
+      tracked = ("ls-files", (0, "100644 0000000 0\tflake.lock\n"))
+      listed = RanGit ["ls-files", "--stage", "--", ":(literal)flake.lock"] nothing
+      asked = RanGit ["check-ignore", "--no-index", "--quiet", "--", "./flake.lock"] nothing
+      written = [Said "creating", Replaced "/r/flake.lock" True]
+      added = RanGit ["add", "--intent-to-add", "--", ":(literal)flake.lock"] nothing
+      -- Git keeps the terminal, for a program that signs.
+      committed = [Held "why \xE9", RanGit ["commit", "--file=/tmp/message", "--", ":(literal)flake.lock"] InheritedInput, Dropped]
+      nothing = WrittenInput ""
+      tried = RanGit ["add", "--dry-run", "--intent-to-add", "--ignore-missing", "--", ":(literal)flake.lock"] nothing
+      untrackedFirst = [Entered "/r", listed, asked, tried]
+      failed status = Left ("program \"git\" failed with exit code " <> status)
+  sequence
+    [ runTest "a lock file in a work tree is told of, written, and made known to Git" $
+        assertEqual "done" (Right (), untrackedFirst ++ written ++ [added]) (carried [notIgnored] one (planned Nothing)),
+      runTest "one to be committed is committed alone, with its message" $
+        assertEqual "done" (Right (), untrackedFirst ++ written ++ [added] ++ committed) (carried [notIgnored] one (planned (Just "why \xE9"))),
+      runTest "one that Git tracks is known to it" $
+        assertEqual
+          "done"
+          [(Right (), [Entered "/r", listed] ++ written), (Right (), [Entered "/r", listed] ++ written ++ committed)]
+          [carried [tracked] one (planned message) | message <- [Nothing, Just "why \xE9"]],
+      runTest "one that Git ignores is only written" $
+        assertEqual "done" (Right (), take 3 untrackedFirst ++ written) (carried [] one (planned (Just "why"))),
+      runTest "what Git fails at ends it, before anything is written where it can be known then" $
+        assertEqual
+          "done"
+          [ (failed "128", take 2 untrackedFirst),
+            (failed "128", take 3 untrackedFirst),
+            (failed "128", untrackedFirst),
+            (failed "128", untrackedFirst ++ written ++ [added]),
+            (failed "1", untrackedFirst ++ written ++ [added] ++ committed)
+          ]
+          [carried (failing_ : [notIgnored]) one (planned (Just "why \xE9")) | failing_ <- [("ls-files", (128, "")), ("check-ignore", (128, "")), ("add --dry-run", (128, "")), ("add --intent-to-add", (128, "")), ("commit", (1, ""))]],
+      runTest "nothing is written where Git cannot work in the tree, and nothing is made known that is not in its place" $
+        assertEqual
+          "done"
+          [(Left "no work tree", []), (Left "not replaced", untrackedFirst ++ take 1 written)]
+          [ runWriter (carryOut writer one (planned (Just "why")))
+          | writer <- [(recorder [notIgnored]) {lwGit = const (pure (Left "no work tree"))}, (recorder [notIgnored]) {lwReplace = \_ _ -> pure (Left "not replaced")}]
+          ],
+      runTest "in a plain directory Git has no part, though a commit was asked for" $
+        assertEqual
+          "done"
+          (Right (), [Said "updating", Replaced "/r/flake.lock" True])
+          (carried [] one (WriteLock (LockPlace path PlainTree "flake.lock" LockIsThere) "updating" (Just "why"))),
+      runTest "a plan that writes elsewhere, or nothing, does no more" $
+        assertEqual
+          "done"
+          [(Right (), [Wrote "/r/flake.lock" True]), (Right (), []), (Right (), [Said "changed"]), (Right (), [Said "unlocked"]), (Right (), [])]
+          (map (carried [] one) [WriteOutput path, LeaveLock, UseChanged "changed", UseUnlocked (Just "unlocked"), UseUnlocked Nothing]),
+      runTest "a lock file that cannot be written as JSON is refused before anything is said" $
+        assertEqual
+          "done"
+          (Left "[json.exception.type_error.316] invalid UTF-8 byte at index 0: 0xFF", [])
+          (carried [] (lockOf leafNode {nodeOriginal = notText (nodeOriginal leafNode)}) (planned Nothing))
+    ]
+  where
+    notText ref = ref {flakeInput = (flakeInput ref) {inputAttrs = Map.insert "owner" (AttrString "\255") (inputAttrs (flakeInput ref))}}
+
+-- | Run an action with this process's standard input, which a program it
+-- starts may be handed, read from the file given, and put back after.
+withStandardInputFrom :: FilePath -> IO a -> IO a
+withStandardInputFrom file action = do
+  saved <- hDuplicate stdin
+  withFile file ReadMode $ \given ->
+    (hDuplicateTo given stdin *> action) `finally` (hDuplicateTo saved stdin *> hClose saved)
+
+-- | A lock file written into real repositories, with the Git there is.
+testLockWritingIO :: IO [Bool]
+testLockWritingIO = do
+  putStrLn "flake/lock-writing-io"
+  canLink <- symlinksAvailable
+  let ifLinked name test = runTestM name (if canLink then test else Pass <$ putStrLn "  SKIP  this account cannot create symlinks")
+  sequence
+    [ runTestM "a directory is in the store that lies below it, and not one that is beside it or is only called like it" . within $ \root -> do
+        for_ ["store/x/sub", "store-x", "beside"] $ \name -> Dir.createDirectoryIfMissing True (root </> name)
+        stored <- traverse (inStoreOf (root </> "store") . (root </>)) ["store/x/sub", "store/x", "store", "store-x", "beside", "nowhere"]
+        -- Where the file system reads a name in any case, so is one in the store.
+        let capitals = map toUpper (root </> "store" </> "x")
+        anyCase <- Dir.doesDirectoryExist capitals
+        inCapitals <- inStoreOf (root </> "store") capitals
+        byDefault <- inStoreOf (root </> "store") "/nix/store/x"
+        pure (assertEqual "stored" ([True, True, True, False, False, False], anyCase, True) (stored, inCapitals, byDefault)),
+      ifLinked "a directory is in the store too that a link leads there, or whose store is named by a link" . within $ \root -> do
+        Dir.createDirectoryIfMissing True (root </> "store" </> "x")
+        Dir.createDirectoryLink (root </> "store" </> "x") (root </> "to-x")
+        Dir.createDirectoryLink (root </> "store") (root </> "to-store")
+        stored <- sequence [inStoreOf (root </> "store") (root </> "to-x"), inStoreOf (root </> "to-store") (root </> "store" </> "x")]
+        pure (assertEqual "stored" [True, True] stored),
+      runTestM "whatever the flake's directory is called, its lock file alone is made known and committed" . within $ \root -> do
+        tree <- repository (root </> "tree") (["ab/flake.lock", "app/i/flake.lock", "foo/flake.lock", "other"] ++ [name <> "/flake.nix" | name <- directoryNames])
+        for_ ["ab/flake.lock", "ac/flake.lock", "app/i/flake.lock", "foo/flake.lock", "other", "staged"] $ \file -> put tree file "the user's"
+        _ <- git tree ["add", "--", "staged", "other"]
+        put tree "other" "changed again"
+        outcomes <- for directoryNames $ \name -> do
+          place <- placeIn tree name
+          before <- stateOf tree
+          known <- write place LeavesUncommitted
+          (entries, _) <- stateOf tree
+          committed <- write place (CommitsLock "")
+          files <- git tree ["show", "--format=", "--name-only", "-z", "HEAD"]
+          after <- stateOf tree
+          let file = name <> "/flake.lock"
+          pure $
+            assertEqual ("outcome in " <> name) (Right (), Right ()) (known, committed)
+              `andThen` assertEqual ("known in " <> name) (Set.insert (" A " <> file) (fst before)) entries
+              `andThen` assertEqual ("committed in " <> name) [file] (fields files)
+              `andThen` assertEqual ("entries in " <> name) (fst before) (fst after)
+              `andThen` assertEqual ("index in " <> name) (snd before) (Map.delete file (snd after))
+        pure (foldr andThen Pass outcomes),
+      runTestM "a commit has the summary and what changed, and a lock file that was staged is committed as it is written" . within $ \root -> do
+        tree <- repository (root </> "tree") ["sub/flake.nix"]
+        put tree "sub/flake.lock" "the user's"
+        _ <- git tree ["add", "--", "sub/flake.lock"]
+        place <- placeIn tree "sub"
+        staged <- stateOf tree
+        known <- write place LeavesUncommitted
+        kept <- stateOf tree
+        committed <- write place (CommitsLock "")
+        message <- git tree ["log", "-1", "--format=%B"]
+        held <- git tree ["show", "HEAD:sub/flake.lock"]
+        pure $
+          assertEqual "outcome" (Right (), Right ()) (known, committed)
+            `andThen` assertEqual "staged" (snd staged, Set.singleton "AM sub/flake.lock") (snd kept, fst kept)
+            `andThen` assertEqual "message" (True, True) ("sub/flake.lock: Update\n\nFlake lock file updates:\n\n" `BS.isPrefixOf` message, "Added input 'leaf':" `BS.isInfixOf` message)
+            `andThen` assertEqual "bytes" (renderLockFile one) (Right held),
+      runTestM "a lock file that Git ignores is written and left at that" . within $ \root -> do
+        tree <- repository (root </> "tree") ["sub/flake.nix"]
+        put tree ".git/info/exclude" "flake.lock\n"
+        place <- placeIn tree "sub"
+        before <- git tree ["rev-parse", "HEAD"]
+        outcome <- write place (CommitsLock "")
+        after <- git tree ["rev-parse", "HEAD"]
+        entries <- stateOf tree
+        there <- isWritten place
+        pure (assertEqual "left" (Right (), before, (Set.empty, True)) (outcome, after, (fst entries, there))),
+      runTestM "a linked work tree and a submodule have their own commits" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        module_ <- repository (root </> "module") ["flake.nix"]
+        _ <- git tree ["worktree", "add", "--quiet", "-b", "side", root </> "linked"]
+        _ <- git tree ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "--", module_, "inner"]
+        _ <- git tree ["commit", "--quiet", "-m", "inner"]
+        identified (tree </> "inner")
+        before <- git tree ["rev-parse", "HEAD"]
+        outcomes <- for [root </> "linked", tree </> "inner"] $ \worktree -> do
+          outcome <- placeIn worktree "" >>= \place -> write place (CommitsLock "in its own")
+          subject <- git worktree ["log", "-1", "--format=%s"]
+          entries <- stateOf worktree
+          pure (outcome, subject, fst entries)
+        after <- git tree ["rev-parse", "HEAD"]
+        pure (assertEqual "own" (replicate 2 (Right (), "in its own\n", Set.empty)) outcomes `andThen` assertEqual "outer" before after),
+      runTestM "Git's variables for another repository do not reach this one, and the index of its own hook is the one that is used" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        other <- repository (root </> "other") ["flake.nix"]
+        put other "flake.lock" "the other's"
+        untouched <- stateOf other
+        place <- placeIn tree ""
+        redirected <-
+          withEnvVar "GIT_WORK_TREE" other . withEnvVar "GIT_INDEX_FILE" (other </> ".git" </> "index") . withEnvVar "GIT_LITERAL_PATHSPECS" "1" . withEnvVar "GIT_REFERENCE_BACKEND" ("files://" <> other </> ".git") $
+            write place (CommitsLock "own")
+        files <- git tree ["show", "--format=", "HEAD:flake.lock"]
+        after <- stateOf other
+        -- As Git runs a hook of a commit of some files.
+        let index = tree </> ".git" </> "next-index-1.lock"
+        Dir.copyFile (tree </> ".git" </> "index") index
+        put tree "sub/flake.nix" ""
+        sub <- placeIn tree "sub"
+        hooked <- withEnvVar "GIT_INDEX_FILE" index (write sub LeavesUncommitted)
+        (_, main_) <- stateOf tree
+        own <- withEnvVar "GIT_INDEX_FILE" index (indexUnder [] tree)
+        pure $
+          assertEqual "outcome" (Right (), Right ()) (redirected, hooked)
+            `andThen` assertEqual "committed" (renderLockFile one) (Right files)
+            `andThen` assertEqual "other" untouched after
+            `andThen` assertEqual "hook's index" (False, True) (Map.member "sub/flake.lock" main_, Map.member "sub/flake.lock" own),
+      runTestM "nothing is written where Git cannot work, and a commit that fails leaves the lock file written" . within $ \root -> do
+        bare <- repository (root </> "bare") ["flake.nix"]
+        _ <- git bare ["config", "core.bare", "true"]
+        tree <- repository (root </> "tree") ["flake.nix"]
+        put tree ".git/hooks/pre-commit" "#!/bin/sh\nexit 1\n"
+        executable (tree </> ".git" </> "hooks" </> "pre-commit")
+        ofBare <- placeIn bare ""
+        ofTree <- placeIn tree ""
+        noTree <- write ofBare LeavesUncommitted
+        noGit <- withEnvVar "PATH" (root </> "nowhere") (write ofTree LeavesUncommitted)
+        before <- traverse isWritten [ofBare, ofTree]
+        refused <- write ofTree (CommitsLock "")
+        after <- isWritten ofTree
+        pure $
+          assertEqual "no work tree" (Left True) (isLike "the Git repository '" "' has no work tree" noTree)
+            `andThen` assertEqual "no Git" (Left True) (isLike "executing \"git\": " "" noGit)
+            `andThen` assertEqual "written" ([False, False], True) (before, after)
+            `andThen` assertEqual "refused" (Left "program \"git\" failed with exit code 1") refused,
+      runTestM "a lock file that a merge leaves in conflict stays in conflict, and Git refuses to commit it before the merge is" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix", "flake.lock"]
+        _ <- git tree ["checkout", "--quiet", "-b", "side"]
+        put tree "flake.lock" "the side's"
+        _ <- git tree ["commit", "--quiet", "--all", "-m", "side"]
+        _ <- git tree ["checkout", "--quiet", "-"]
+        put tree "flake.lock" "this one's"
+        _ <- git tree ["commit", "--quiet", "--all", "-m", "this"]
+        merged <- try (git tree ["merge", "--quiet", "side"]) :: IO (Either IOException ByteString)
+        stages <- git tree ["ls-files", "--stage", "-z"]
+        place <- placeIn tree ""
+        known <- write place LeavesUncommitted
+        refused <- write place (CommitsLock "")
+        after <- git tree ["ls-files", "--stage", "-z"]
+        pure $
+          assertEqual "merged" (True, 4) (isLeft merged, length (fields stages))
+            `andThen` assertEqual "outcome" (Right (), Left "program \"git\" failed with exit code 128") (known, refused)
+            `andThen` assertEqual "stages" stages after,
+      runTestM "a lock file is the first commit there is, or one of no branch" . within $ \root -> do
+        let unborn = root </> "unborn"
+        _ <- makeGitFixture unborn []
+        identified unborn
+        put unborn "flake.nix" ""
+        _ <- git unborn ["add", "--", "flake.nix"]
+        detached <- repository (root </> "detached") ["flake.nix"]
+        _ <- git detached ["checkout", "--quiet", "--detach"]
+        outcomes <- for [unborn, detached] $ \tree -> do
+          outcome <- placeIn tree "" >>= \place -> write place (CommitsLock "")
+          files <- git tree ["show", "--format=", "--name-only", "-z", "HEAD"]
+          (entries, _) <- stateOf tree
+          pure (outcome, fields files, entries)
+        pure (assertEqual "committed" [(Right (), ["flake.lock"], Set.singleton "A  flake.nix"), (Right (), ["flake.lock"], Set.empty)] outcomes),
+      runTestM "a hook of the repository reads patterns as it does without nova-nix" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        put tree ".git/hooks/pre-commit" "#!/bin/sh\ngit diff --cached --name-only -- '*.lock' >seen\n"
+        executable (tree </> ".git" </> "hooks" </> "pre-commit")
+        outcome <- placeIn tree "" >>= \place -> write place (CommitsLock "")
+        seen <- BS.readFile (tree </> "seen")
+        pure (assertEqual "seen" (Right (), "flake.lock\n") (outcome, seen)),
+      runTestM "a flake in a submodule, or beside an empty .git, is not written to through the repository around it" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        module_ <- repository (root </> "module") ["flake.nix"]
+        _ <- git tree ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "--", module_, "inner"]
+        Dir.createDirectoryIfMissing True (tree </> "empty" </> ".git")
+        before <- git tree ["ls-files", "--stage", "-z"]
+        inModule <- placeIn tree "inner"
+        inEmpty <- placeIn (tree </> "empty") ""
+        refused <- traverse (`write` LeavesUncommitted) [inModule, inEmpty]
+        there <- traverse isWritten [inModule, inEmpty]
+        after <- git tree ["ls-files", "--stage", "-z"]
+        pure (assertEqual "refused" (replicate 2 (Left "program \"git\" failed with exit code 128"), [False, False], before) (refused, there, after)),
+      runTestM "a Git that a signal ends is said to be" . within $ \root ->
+        if SI.os == "mingw32"
+          then Pass <$ putStrLn "  SKIP  Windows has no signals"
+          else do
+            tree <- repository (root </> "tree") ["flake.nix"]
+            put root "bin/git" "#!/bin/sh\nkill -9 $$\n"
+            executable (root </> "bin" </> "git")
+            place <- placeIn tree ""
+            outcome <- withEnvVar "PATH" (root </> "bin" <> ":/usr/bin:/bin") (write place LeavesUncommitted)
+            there <- isWritten place
+            pure (assertEqual "ended" (Left True, False) (isLike "program \"git\" failed due to signal 9 (" ")" outcome, there)),
+      runTestM "a lock file that is there and not tracked is replaced and made known, whatever filter its repository has for it" . within $ \root -> do
+        plain <- repository (root </> "plain") ["flake.nix"]
+        filtered <- repository (root </> "filtered") ["flake.nix"]
+        put filtered ".gitattributes" "flake.lock filter=gone\n"
+        for_ [("filter.gone.clean", "nova-nix-no-such-program"), ("filter.gone.required", "true")] $ \(name, value) -> git filtered ["config", name, value]
+        outcomes <- for [plain, filtered] $ \tree -> do
+          put tree "flake.lock" "the user's"
+          place <- placeIn tree ""
+          outcome <- write place LeavesUncommitted
+          held <- BS.readFile (tree </> "flake.lock")
+          index <- indexUnder repositoryVariables tree
+          pure (outcome, renderLockFile one == Right held, Map.member "flake.lock" index)
+        pure (assertEqual "outcomes" (replicate 2 (Right (), True, True)) outcomes),
+      runTestM "a program that signs the commit can ask at this process's standard input" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        put root "signer" "#!/bin/sh\nfor buffer; do :; done\nread -r answer\necho \"$answer\" >\"$(dirname \"$0\")/answered\"\necho signature >\"$buffer.sig\"\n"
+        executable (root </> "signer")
+        put root "key" ""
+        put root "input" "the passphrase\n"
+        for_ [("gpg.format", "ssh"), ("gpg.ssh.program", root </> "signer"), ("user.signingKey", root </> "key"), ("commit.gpgsign", "true")] $ \(name, value) -> git tree ["config", name, value]
+        place <- placeIn tree ""
+        outcome <- withStandardInputFrom (root </> "input") (write place (CommitsLock "signed"))
+        answered <- BS.readFile (root </> "answered")
+        commit <- git tree ["cat-file", "commit", "HEAD"]
+        pure (assertEqual "signed" (Right (), "the passphrase\n", True) (outcome, answered, "gpgsig signature" `BS.isInfixOf` commit && "signed\n" `BS.isInfixOf` commit)),
+      runTestM "the file system monitor that a repository names is not run" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        _ <- git tree ["config", "core.fsmonitor", "touch ran; false"]
+        outcome <- placeIn tree "" >>= \place -> write place (CommitsLock "")
+        ran <- Dir.doesPathExist (tree </> "ran")
+        pure (assertEqual "ran" (Right (), False) (outcome, ran)),
+      runTestM "a new lock file is as any new file is, one that is there stays as it was, and nothing is left beside either" . within $ \root -> do
+        tree <- repository (root </> "tree") ["sub/flake.nix"]
+        place <- placeIn tree "sub"
+        let file = tree </> "sub" </> "flake.lock"
+            modeOf path = fmap nsPermissions <$> nodeStatus path
+        made <- write place LeavesUncommitted
+        modes <- traverse modeOf [tree </> "sub" </> "flake.nix", file]
+        -- No file mask gives a new file this one.
+        executable file
+        before <- modeOf file
+        changed <- write place LeavesUncommitted
+        after <- modeOf file
+        names <- Dir.listDirectory (tree </> "sub")
+        pure $
+          assertEqual "written" (Right (), Right ()) (made, changed)
+            `andThen` assertEqual "new" (take 1 modes) (drop 1 modes)
+            `andThen` assertEqual "kept" before after
+            `andThen` assertEqual "beside" (Set.fromList ["flake.lock", "flake.nix"]) (Set.fromList names),
+      ifLinked "a lock file that is a link is refused, or that is reached by one of the tree, and what it leads to stays" . within $ \root -> do
+        tree <- repository (root </> "tree") ["elsewhere", "sub/flake.nix"]
+        Dir.createFileLink (".." </> "elsewhere") (tree </> "sub" </> "flake.lock")
+        Dir.createDirectoryLink "sub" (tree </> "door")
+        ofFile <- placeIn tree "sub" >>= \place -> write place LeavesUncommitted
+        door <- placeIn tree "door"
+        throughDoor <- write door LeavesUncommitted
+        inPlain <- write door {lpTree = PlainTree} LeavesUncommitted
+        kept <- BS.readFile (tree </> "elsewhere")
+        pure $
+          assertEqual "file" (Left True) (isLike "path '" "/sub/flake.lock' is a symlink" ofFile)
+            `andThen` assertEqual "directory" (Left "program \"git\" failed with exit code 128") throughDoor
+            `andThen` assertEqual "in no repository" (Left True) (isLike "path '" "/door' (or its ancestor) is a symlink" inPlain)
+            `andThen` assertEqual "kept" "elsewhere" kept,
+      ifLinked "a file the user names is written through a link, and one in no folder is refused" . within $ \root -> do
+        BS.writeFile (root </> "there") ""
+        Dir.createFileLink "there" (root </> "link")
+        through <- writeTo (root </> "link")
+        still <- Dir.pathIsSymbolicLink (root </> "link")
+        bytes <- BS.readFile (root </> "there")
+        missing <- writeTo (root </> "nowhere" </> "file")
+        pure $
+          assertEqual "through" (Right (), True, renderLockFile one) (through, still, Right bytes)
+            `andThen` assertEqual "missing" (Left True) (isLike "opening file \"" "" missing)
+    ]
+  where
+    -- Every name a directory can have here that Git reads something in.
+    directoryNames =
+      ["-t", "-x", "--file=x", "with space", "it's", "app/[id]", "caf\233"] ++ (if SI.os == "mingw32" then [] else ["a*", "a?", ":!foo", ":x", ":(top)", "quo\"te", "back\\slash"])
+    within use = do
+      root <- (</> "nova-nix-test-lock-writing") <$> (Dir.getTemporaryDirectory >>= Dir.canonicalizePath)
+      bracket_ (forceRemoveIfExists root *> Dir.createDirectory root) (forceRemoveIfExists root) $ do
+        -- The Git configuration of whoever runs the tests has no part in them.
+        BS.writeFile (root </> "gitconfig") ""
+        withEnvVar "GIT_CONFIG_GLOBAL" (root </> "gitconfig") . withEnvVar "XDG_CONFIG_HOME" (root </> "xdg") . withEnvVar "GIT_CONFIG_NOSYSTEM" "1" $ use root
+    -- A repository with these files committed, each holding its own path.
+    repository dir files = do
+      _ <- makeGitFixture dir []
+      identified dir
+      for_ files $ \file -> put dir file (TE.encodeUtf8 file)
+      dir <$ git dir ["add", "-A"] <* git dir ["commit", "--quiet", "-m", "files"]
+    identified dir =
+      for_ [("user.name", "nova-nix-test"), ("user.email", "test@nova-nix.invalid"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] $ \(name, value) ->
+        git dir ["config", name, value]
+    executable file = Dir.getPermissions file >>= Dir.setPermissions file . Dir.setOwnerExecutable True
+    -- A path is spelled as this system's files are, whatever the locale.
+    spelled path = maybe (fail "a path of the test has no host form") OsPath.decodeFS (hostPathFromBytes (TE.encodeUtf8 path))
+    put dir file bytes = do
+      path <- (dir </>) <$> spelled file
+      Dir.createDirectoryIfMissing True (takeDirectory path)
+      BS.writeFile path bytes
+    git :: FilePath -> [String] -> IO ByteString
+    git = gitUnder repositoryVariables
+    gitUnder without dir arguments = do
+      result <- foldHostProgram (ProgramRun "git" (map T.pack (["-C", dir] ++ arguments)) without [] (WrittenInput "") InheritedErrors) BS.empty (<>)
+      if resultStatus result == 0 then pure (resultOutput result) else fail ("git " <> unwords arguments <> " exited " <> show (resultStatus result))
+    fields = filter (not . T.null) . T.splitOn "\0" . TE.decodeUtf8Lenient
+    -- What Git says differs, and what its index holds, by path.
+    stateOf dir = (,) . Set.fromList . fields <$> git dir ["status", "--porcelain", "--untracked-files=all", "-z"] <*> indexUnder repositoryVariables dir
+    indexUnder without dir = Map.fromList . map (swapped . T.breakOn "\t") . fields <$> gitUnder without dir ["ls-files", "--stage", "-z"]
+    swapped (entry, path) = (T.drop 1 path, entry)
+    placeIn tree name = do
+      directory <- spelled name
+      let inTree = if T.null name then "flake.lock" else name <> "/flake.lock"
+      path <- OsPath.encodeFS (if T.null name then tree </> "flake.lock" else tree </> directory </> "flake.lock")
+      (\at -> LockPlace path (GitWorkTree at) inTree LockIsThere) <$> OsPath.encodeFS tree
+    isWritten place = OsPath.decodeFS (lpPath place) >>= Dir.doesFileExist
+    inStoreOf storeDir directory = OsPath.encodeFS directory >>= inStoreDirectory (StoreDir storeDir)
+    write place commit = carriedOut (planLock flakesOn writing {luCommit = commit} (LockedFlake "f" (Just place)) emptyLockFile one)
+    writeTo file = do
+      path <- OsPath.encodeFS file
+      carriedOut (planLock flakesOn writing {luOutput = Just path} (LockedFlake "f" Nothing) emptyLockFile one)
+    carriedOut = either (pure . Left) (carryOut (hostLockWriter (const (pure ()))) one) . fst . runChecked
+    -- A refusal, by how it begins and ends.
+    isLike start end = first (\why -> start `T.isPrefixOf` why && end `T.isSuffixOf` T.replace "\\" "/" why)
