@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Eval.Print` gains `printForced`, which prints a value whole and evaluates each part of it as it is come to, and `Nix.Eval.CallDepth` exports `maxCallDepthExceeded`.

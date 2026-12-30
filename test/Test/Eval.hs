@@ -435,7 +435,7 @@ import Nix.Eval.Policy
     windowsLinkTargetJoins,
   )
 import qualified Nix.Eval.Policy as Policy
-import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
+import Nix.Eval.Print (ForcedCells (..), PrintOptions (..), printAmbiguous, printForced, printSymbol, printValue)
 import Nix.Eval.RealiseContext
   ( ContextRefusal (..),
     ContextRequest (..),
@@ -2205,8 +2205,31 @@ testValuePrinter = do
         quickCheckPasses $
           QC.forAll genEscapable $ \text -> QC.ioProperty $ do
             printed <- printValue PrintInFull (mkStr text)
-            pure (evalNix printed QC.=== Right (mkStr text))
+            pure (evalNix printed QC.=== Right (mkStr text)),
+      runTest "a value printed as it is evaluated is whole" $
+        assertEqual "print-forced" (Right ("{ a = [ 1 { b = 2; } ]; f = " <> marker "lambda f @ \x00ABstring\x00BB:1:62" <> "; s = { b = 2; }; }")) (printedForced "let s = { b = 1 + 1; }; in { a = [ (3 - 2) { b = 2; } ]; f = x: x; inherit s; }"),
+      runTest "a part of it that fails prints as its error, and the rest prints" $
+        assertEqual "print-forced-failure" (Right ("{ a = " <> marker "error: no" <> "; b = [ " <> marker "error: nor this" <> " 1 ]; }")) (printedForced "{ a = throw \"n\ESC[1mo\"; b = [ (throw \"nor this\") 1 ]; }"),
+      runTest "a derivation in it prints as its path, or as one with none" $
+        assertEqual "print-forced-derivation" (Right ("[ " <> marker "derivation /d.drv" <> " " <> marker "derivation" <> " { type = \"other\"; } ]")) (printedForced "[ { type = \"derivation\"; drvPath = \"/d.drv\"; rest = throw \"unread\"; } { type = \"derivation\"; } { type = \"other\"; } ]"),
+      runTest "a value with no end is refused by what runs the print of a value in another" $
+        assertEqual "print-forced-endless" (Left "stack overflow; max-call-depth exceeded") (printedForced "let next = n: { below = next (n + 1); }; in next 0"),
+      runTest "a string that is not UTF-8 prints as its own bytes" $
+        assertEqual "print-forced-bytes" (Right "[ \"caf\xE9\" ]") (printedForcedBytes "[ \"caf\xE9\" ]")
     ]
+  where
+    -- What a source's value prints as while it is evaluated.
+    printedForced = fmap TE.decodeUtf8Lenient . printedForcedBytes . TE.encodeUtf8
+    printedForcedBytes source = case parseResult (parseNix PosixHost testBaseDir testOrigin source) of
+      Left err -> Left (T.pack (show err))
+      Right parsed -> BL.toStrict . BB.toLazyByteString <$> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed >>= printForced (ForcedCells (catchEvalError . force) (fmap Right . derivationIn) withCallFrame))
+    derivationIn attrs =
+      attrSetLookup "type" attrs >>= traverse force >>= \case
+        Just (VStr "derivation" _) -> Just <$> (attrSetLookup "drvPath" attrs >>= traverse (fmap textOf . force))
+        _ -> pure Nothing
+    textOf = \case
+      VStr path _ -> TE.decodeUtf8Lenient path
+      _ -> ""
 
 -- | Text built from what the string printer escapes (quotes, backslashes,
 -- the escaped control characters, a dollar before a brace) among plain and
