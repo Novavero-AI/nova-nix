@@ -53,7 +53,7 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, finally, try)
-import Control.Monad (filterM, foldM, forM_, unless, void, when)
+import Control.Monad (filterM, foldM, forM, forM_, unless, void, when)
 import Control.Monad.State.Strict (State, modify', runState)
 import DaemonLink (builtExecutable, daemonAddress, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
@@ -372,7 +372,6 @@ testProfileCLI = withTestShell $ \shell -> do
         -- given one, and given none, which reads as set on Windows too.
         uncolouredHistory <- bytesIn [("FORCE_COLOR", "1"), ("NO_COLOR", "1")] historyArgs
         blankNoColourHistory <- bytesIn [("FORCE_COLOR", "1"), ("NO_COLOR", "")] historyArgs
-        dayAfter <- utcDay
         wipeOld <- onHistory ["wipe-history", "--older-than", "5d"]
         oldLinks <- historyLinks
         wipeAll <- onHistory ["wipe-history"]
@@ -380,6 +379,43 @@ testProfileCLI = withTestShell $ \shell -> do
         swept <- nn ["store", "gc", "--store", storeArg]
         betaSwept <- not <$> Dir.doesPathExist (inStore beta)
         alphaKept <- Dir.doesPathExist (inStore alpha)
+        -- A profile of each older version as the release that made it left
+        -- one, its first generation's manifest naming neither of the two
+        -- packages a flake made: listed, with one of them taken off and
+        -- another package added, and rolled back to where it began.
+        let gamma = profileFixture 'g' "gamma-1.0"
+            delta = profileFixture 'h' "delta-1.0"
+            fromFlake urlKey original locked attribute path =
+              "{\"active\":true,\"attrPath\":\"packages.x86_64-linux." <> attribute <> "\",\"original" <> urlKey <> "\":\"" <> original <> "\",\"outputs\":null,\"priority\":5,\"storePaths\":[\"" <> canonical path <> "\"],\"" <> T.toLower urlKey <> "\":\"" <> locked <> "\"}"
+            deltaTool urlKey = fromFlake urlKey "github:o/tool" "github:o/tool/0123456789abcdef0123456789abcdef01234567" "default" delta
+            olderManifest version urlKey =
+              "{\"elements\":[" <> fromFlake urlKey "flake:nixpkgs" "github:o/r" "gamma" gamma <> "," <> deltaTool urlKey <> "],\"version\":" <> T.pack (show (version :: Int)) <> "}"
+            olderGenerations = [(profileFixture 'i' "profile", olderManifest 1 "Uri"), (profileFixture 'j' "profile", olderManifest 2 "Url")]
+        writeStaged (stage "gamma" </> "bin" </> "gamma") (script "gamma")
+        writeStaged (stage "delta" </> "bin" </> "delta") (script "delta")
+        forM_ olderGenerations $ \(generation, manifest) -> writeStaged (stage (T.unpack (spHash generation)) </> "manifest.json") (TE.encodeUtf8 manifest)
+        olderStore <- openStore testLogger storeDir
+        mapM_ (\(name, path) -> addToStore olderStore (stage name) path Nothing []) [("gamma", gamma), ("delta", delta)]
+        forM_ olderGenerations $ \(generation, _) -> addToStore olderStore (stage (T.unpack (spHash generation))) generation Nothing [gamma, delta]
+        closeStore olderStore
+        older <- forM olderGenerations $ \(generation, _) -> do
+          let profile = root </> T.unpack (spHash generation)
+              firstLink = takeFileName profile <> "-1-link"
+              locating args = ["profile"] ++ args ++ ["--store", storeArg, "--profile", profile]
+              onOlder = nn . locating
+          Dir.createDirectoryLink (inStore generation) (root </> firstLink)
+          Dir.createDirectoryLink firstLink profile
+          listed <- onOlder ["list", "--json"]
+          removedGamma <- onOlder ["remove", "gamma"]
+          addedWorld <- onOlder ["add", inStore world]
+          written <- readIfThere (profile </> "manifest.json")
+          programs <- traverse (\name -> Dir.doesPathExist (profile </> "bin" </> name)) ["gamma", "delta", "world"]
+          history <- bytesIn [] (locating ["history"])
+          back <- onOlder ["rollback", "--to", "1"]
+          backLink <- linkIfThere profile
+          listedBack <- onOlder ["list", "--json"]
+          pure ((listed, removedGamma, addedWorld, written, programs), (history, back, backLink == Just firstLink, listedBack))
+        dayAfter <- utcDay
         let jsonOf paths = "{\"elements\":{" <> T.intercalate "," paths <> "},\"version\":3}"
             elementJson name priority paths = "\"" <> name <> "\":{\"active\":true,\"priority\":" <> T.pack (show (priority :: Int)) <> ",\"storePaths\":[" <> T.intercalate "," ["\"" <> path <> "\"" | path <- paths] <> "]}"
             builtPaths = case builtJson of
@@ -414,6 +450,8 @@ testProfileCLI = withTestShell $ \shell -> do
                 "  beta: 2.0 -> \x2205"
               ]
             reset escape = if T.null escape then "" else "\ESC[0m"
+            olderListing = jsonOf ["\"gamma\":" <> fromFlake "Url" "flake:nixpkgs" "github:o/r" "gamma" gamma, "\"tool\":" <> deltaTool "Url"]
+            printedJson (_, out, _) = T.strip (T.pack out)
             staleRecordOf n line = "removing stale link from \"" `isPrefixOf` line && "hist" `isInfixOf` line && ("profile-" <> show n <> "-link\"") `isSuffixOf` line
         (++ xdgCases)
           <$> sequence
@@ -531,7 +569,33 @@ testProfileCLI = withTestShell $ \shell -> do
               runTest "the next collection drops the deleted generations' records in upstream's line and deletes what only they kept"
                 $ succeeded swept
                 $ assertEqual "stale records" [1, 2, 3] [n | n <- [1, 2, 3 :: Int], any (staleRecordOf n) (stderrLines swept)]
-                  `andThen` assertEqual "beta deleted, alpha kept" (True, True) (betaSwept, alphaKept)
+                  `andThen` assertEqual "beta deleted, alpha kept" (True, True) (betaSwept, alphaKept),
+              runTest "a profile of version 1 or 2 is changed, a flake's package taken off by the name its flake gives it, and its manifest is written as version 3" $
+                let changed (listed, removedGamma, addedWorld, written, programs) =
+                      succeeded listed . succeeded removedGamma . succeeded addedWorld $
+                        assertEqual "listed" olderListing (printedJson listed)
+                          `andThen` assertEqual "removed" ["removing 'flake:nixpkgs#packages.x86_64-linux.gamma'", "removed 1 packages, kept 1 packages"] (stderrLines removedGamma)
+                          `andThen` assertEqual "manifest" (Just (TE.encodeUtf8 (jsonOf ["\"tool\":" <> deltaTool "Url", elementJson "world" 5 [canonical world]]))) written
+                          `andThen` assertEqual "bin/gamma, bin/delta, bin/world" [False, True, True] programs
+                 in foldr (andThen . changed . fst) Pass older,
+              runTest "a generation of version 1 or 2 is in the history, each of its packages by its flake, and a rollback to it brings it back" $
+                let returned (history, back, linked, listedBack) =
+                      historyIs
+                        history
+                        [ "Version 1 (DAY):",
+                          "  flake:nixpkgs#packages.x86_64-linux.gamma: \x2205 -> 1.0",
+                          "  github:o/tool#packages.x86_64-linux.default: \x2205 -> 1.0",
+                          "",
+                          "Version 2 (DAY) <- 1:",
+                          "  flake:nixpkgs#packages.x86_64-linux.gamma: 1.0 -> \x2205",
+                          "",
+                          "Version 3 (DAY) <- 2:",
+                          "  world: \x2205 -> 2.0"
+                        ]
+                        `andThen` succeeded back (assertEqual "line" ["switching profile from version 3 to 1"] (stderrLines back))
+                        `andThen` assertEqual "link" True linked
+                        `andThen` succeeded listedBack (assertEqual "listed" olderListing (printedJson listedBack))
+                 in foldr (andThen . returned . snd) Pass older
             ]
 
 -- ---------------------------------------------------------------------------

@@ -219,6 +219,7 @@ library
     Nix.Host
     Nix.HostPath
     Nix.Process
+    Nix.Profile.ElementName
     Nix.Profile.Generation
     Nix.Profile.Manifest
     Nix.Profile.Tree

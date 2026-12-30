@@ -199,6 +199,21 @@ bytes then differ from upstream's at the same path. A program from
 cache.nixos.org keeps `/nix/store` inside it and finds its libraries only in a
 store there. The [store reference](../reference/store.md) has the details.
 
+### Profiles
+
+A profile's manifest records the flake a package came from. nova-nix keeps the
+flake references in it as they were written. Upstream writes them again in its
+own release's spelling, so one that another release wrote can differ:
+
+| As it was written, and in nova-nix | Upstream 2.36.1 |
+| --- | --- |
+| `git+https://h/o/tool?ref=refs%2fheads%2fmain` | `git+https://h/o/tool?ref=refs/heads/main` |
+| `github:o/tool/release/1.0` | `github:o/tool/release%2F1.0` |
+
+A manifest of version 1 or 2 does not name its packages. Where a flake gives no
+short name for one, both programs name it by the whole reference with its
+attribute, each in its own spelling.
+
 ### Builds
 
 nova-nix does not enforce a derivation's checks of its outputs. A build whose

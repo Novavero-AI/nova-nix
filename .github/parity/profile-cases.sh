@@ -16,7 +16,9 @@
 # bytes, and `profile list --json`.  Every generation's tree, and the
 # environment buildenv.nix builds, must then dump to the same NAR on both
 # sides.  Messages are not compared: the rows' upstreams quote paths
-# differently.
+# differently.  The two must also list a profile alike whose manifest is of
+# version 1 or 2, which leaves the names of its elements to its reader, and
+# write the same manifest once an element of it is removed by such a name.
 #
 # A profile's tree links into the store it was made in, so the two trees
 # hold the same bytes only when both stores are /nix/store.  Upstream's
@@ -29,9 +31,9 @@
 # use a store of its own under the scratch directory.
 #
 # NOVA_NIX_BIN names the executable under test; nix, nix-store, nix-build
-# and nix-instantiate come from PATH.  Upstream runs with nix-command
-# enabled, which its newest releases still leave off by default, and the
-# oldest row's upstream calls `add` `install`.
+# and nix-instantiate come from PATH.  Upstream runs with nix-command and
+# flakes enabled, which its newest releases still leave off by default, and
+# the oldest row's upstream calls `add` `install`.
 #
 # No set -e: each step's failure is reported with what it printed.
 set -uo pipefail
@@ -99,9 +101,30 @@ runSequence() {
   done <<<"$steps"
 }
 
+# The fixtures that are a generation of an older release, a manifest alone,
+# each with the name of an element to remove.
+olderProfiles='older-1 hello
+older-2 tool'
+
+# Take each of them as a profile under PROFILES, list it and remove its
+# element, with the side's command and the fixtures' store paths as for the
+# sequence.  What is listed and the manifest then written go under OUT.
+changeOlder() {
+  local out=$1 profiles=$2 paths=$3 profileCommand=$4 name removed
+  while read -r name removed; do
+    ln -s "$(cat "$paths/$name")" "$profiles/$name"
+    "$profileCommand" "$profiles/$name" list --json </dev/null >"$out/$name-listed.json" 2>"$out/$name.log" ||
+      fail "listing $name" "$out/$name.log"
+    "$profileCommand" "$profiles/$name" remove "$removed" </dev/null >"$out/$name.log" 2>&1 ||
+      fail "removing $removed from $name" "$out/$name.log"
+    cp "$profiles/$name/manifest.json" "$out/$name-changed.json" || fail "reading the manifest of $name"
+  done <<<"$olderProfiles"
+}
+
 # nova-nix's side, run in the namespace by the part below it, as this user:
 # add the fixtures as upstream did, check each lands at upstream's path,
-# run the sequence, and evaluate and build the buildenv derivation.
+# run the sequence, change the older profiles, and evaluate and build the
+# buildenv derivation.
 if [ "${1:-}" = "--nova-side" ]; then
   scratch=$2
   novaBin=$3
@@ -123,6 +146,7 @@ if [ "${1:-}" = "--nova-side" ]; then
       fail "nova-nix added $name as $added, where upstream added it as $(cat "$scratch/paths/$name")"
   done
   runSequence "$scratch/nova" "$scratch/nova-profiles/profile" "$scratch/paths" novaProfile
+  changeOlder "$scratch/nova" "$scratch/nova-profiles" "$scratch/paths" novaProfile
   "$novaBin" eval --expr "(import $repoRoot/.github/parity/buildenv.nix { fixtures = \"$scratch/fixtures\"; }).drvPath" \
     >"$scratch/nova/buildenv.drv" 2>"$scratch/nova/buildenv.log" ||
     fail "nova-nix evaluating buildenv.nix" "$scratch/nova/buildenv.log"
@@ -159,7 +183,7 @@ echo
 
 upstreamNix() {
   HOME=$scratch/upstream-home NIX_STATE_HOME=$scratch/upstream-home/state XDG_STATE_HOME=$scratch/upstream-home/state \
-    nix --extra-experimental-features nix-command "$@"
+    nix --extra-experimental-features "nix-command flakes" "$@"
 }
 # `add --help` succeeds only where `add` is a command; where it is not,
 # `install` is.
@@ -221,10 +245,21 @@ fixture beta-2.0 <<'EOF'
 program bin/beta beta
 file share/beta.txt beta's share
 EOF
+# One element for each thing that can name it: its flake's directory, its
+# attribute, a name already taken, a forge's repository, the end of a path
+# whose repository is no name, and its whole URL; and one no flake made,
+# which its store path names.
+fixture older-1 <<EOF
+file manifest.json {"version":1,"elements":[{"active":true,"attrPath":"packages.x86_64-linux.default","originalUri":"github:o/w?dir=sub","storePaths":[],"uri":"github:o/w?dir=sub"},{"active":true,"attrPath":"legacyPackages.x86_64-linux.hello","originalUri":"flake:nixpkgs","storePaths":["$gamma"],"uri":"github:o/r/0123456789abcdef0123456789abcdef01234567"},{"active":false,"attrPath":"packages.x86_64-linux.hello","originalUri":"github:o/r","storePaths":[],"uri":"github:o/r"},{"active":true,"storePaths":["$gamma"]}]}
+EOF
+fixture older-2 <<EOF
+file manifest.json {"version":2,"elements":[{"active":true,"attrPath":"packages.x86_64-linux.default","originalUrl":"github:o/tool","outputs":null,"priority":4,"storePaths":["$gamma"],"url":"github:o/tool/0123456789abcdef0123456789abcdef01234567"},{"active":true,"attrPath":"defaultPackage.x86_64-linux","originalUrl":"github:o/tool.nix/main","outputs":["*"],"priority":5,"storePaths":[],"url":"github:o/tool.nix/main"},{"active":true,"attrPath":"packages.x86_64-linux.default","originalUrl":"flake:nixpkgs","outputs":["dev","out"],"priority":5,"storePaths":[],"url":"flake:nixpkgs"},{"active":true,"priority":5,"storePaths":["$gamma"]}]}
+EOF
 for path in "$scratch"/paths/*; do echo "fixture:  $(cat "$path")"; done
 echo
 
 runSequence "$scratch/upstream" "$scratch/upstream-profiles/profile" "$scratch/paths" upstreamProfile
+changeOlder "$scratch/upstream" "$scratch/upstream-profiles" "$scratch/paths" upstreamProfile
 upstreamDrv=$(nix-instantiate "$repoRoot/.github/parity/buildenv.nix" --argstr fixtures "$scratch/fixtures" 2>"$scratch/upstream/buildenv.log") ||
   fail "upstream instantiating buildenv.nix" "$scratch/upstream/buildenv.log"
 upstreamOut=$(nix-build "$upstreamDrv" --no-out-link 2>"$scratch/upstream/buildenv.log") ||
@@ -259,6 +294,14 @@ while read -r step; do
   fi
   printf '  ok    %s\n' "$step"
 done <<<"$steps"
+
+while read -r name removed; do
+  diff "$scratch/upstream/$name-listed.json" "$scratch/nova/$name-listed.json" >"$scratch/diff.log" 2>&1 ||
+    fail "$name is listed differently (upstream's first)" "$scratch/diff.log"
+  diff "$scratch/upstream/$name-changed.json" "$scratch/nova/$name-changed.json" >"$scratch/diff.log" 2>&1 ||
+    fail "after removing $removed from $name, the manifests differ (upstream's first)" "$scratch/diff.log"
+  printf '  ok    list %s, and remove %s from it\n' "$name" "$removed"
+done <<<"$olderProfiles"
 
 # Each tree either side made dumps to the same NAR as the other's.
 dumpHash() {
