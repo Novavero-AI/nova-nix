@@ -60,7 +60,7 @@ import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlack
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodeName, lambdaCodePos, nameLambdaCode, reassembleInt64)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..))
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
-import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText, symbolsInterned)
+import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolText, symbolsInterned)
 import Nix.Eval.Types (AttrEntry (..), AttrSet (..), Env (..), attrSetAllPairs, attrSetFindName, attrSetFoldM, attrSetKeys, attrSetLookupSymbolEntry, attrSetMapWithKey, attrSetMemberSymbol, attrSetToMap, newEnv, readComputed, tieFrame, pattern ThunkComputed, pattern ValueBool, pattern ValueNull)
 import Nix.Expr.Show (assertion)
 import Nix.Expr.Types
@@ -358,9 +358,6 @@ testSymbol = do
         sym <- symbolIntern "version"
         let txt = symbolText sym
         pure (assertEqual "text" "version" txt),
-      runTestM "symbolLen correct" $ do
-        sym <- symbolIntern "outputs"
-        pure (assertEqual "len" 7 (symbolLen sym)),
       -- A lookup taken at one point answers for the names interned by
       -- then, and only those, however much is interned after.
       runTestM "symbolsInterned finds the names interned before it was taken, and no later one" $ do
@@ -376,17 +373,16 @@ testSymbol = do
             (interned "symbolsInternedHeld", interned "", interned "symbolsInternedLater", interned "symbolsInternedNever", latest "symbolsInternedLater"),
       runTestM "empty string interns" $ do
         sym <- symbolIntern ""
-        pure (assertEqual "text and length" ("", 0) (symbolText sym, symbolLen sym)),
+        pure (assertEqual "text" "" (symbolText sym)),
       runTestM "the invalid symbol id reads as no name" $
-        pure (assertEqual "text and length" ("", 0) (symbolText (Symbol invalidSymbolId), symbolLen (Symbol invalidSymbolId))),
+        pure (assertEqual "text" "" (symbolText (Symbol invalidSymbolId))),
       -- The table answers an id past its count as it answers the invalid
       -- one, so only the readers' check tells the defect from no name.
       runTestM "reading a symbol id past the table's count raises CInvariantViolated" $ do
         count <- symbolCount
         let unheld = Symbol (count + 1)
         text <- try (evaluate (symbolText unheld))
-        len <- try (evaluate (symbolLen unheld))
-        pure (assertEqual "sites" (Just "nn_symbol_text", Just "nn_symbol_len") (violatedAt text, violatedAt len)),
+        pure (assertEqual "site" (Just "nn_symbol_text") (violatedAt text)),
       runTestM "symbolCount tracks unique entries" $ do
         _ <- symbolIntern "alpha"
         _ <- symbolIntern "beta"

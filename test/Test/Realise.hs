@@ -2305,12 +2305,6 @@ testDepGraph = do
                 then Pass
                 else Fail ("bad transitive deps: " <> T.pack (show deps))
         Left err -> Fail ("graph build failed: " <> err),
-      -- directDeps
-      runTest "directDeps diamond" $ case pureDepGraph readDiamond drvD spD of
-        Right graph ->
-          let deps = DepGraph.directDeps graph spD
-           in assertEqual "direct-count" 2 (length deps)
-        Left err -> Fail ("graph build failed: " <> err),
       -- Missing .drv causes failure
       runTest "missing drv fails" $ case pureDepGraph readSingle drvB spB of
         Left _ -> Pass

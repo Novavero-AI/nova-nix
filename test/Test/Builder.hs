@@ -454,7 +454,6 @@ import Nix.Store.DB
     Ultimate (..),
     dbFileName,
     metaDirName,
-    queryDeriver,
     queryPathInfo,
     queryReferences,
     registerPaths,
@@ -13015,7 +13014,7 @@ testBuilder = withTestShell $ \shell -> do
         result <- buildDerivation (defaultBuildConfig (stDir store)) store drv testDrvPath
         ret <- case result of
           BuildSuccess _ -> do
-            derivers <- traverse (queryDeriver (stDB store)) [outSP, devSP]
+            derivers <- traverse (fmap (>>= piDeriver) . queryPathInfo (stDB store)) [outSP, devSP]
             prepared <- runExceptT (preparePath PushNone (localPushSource store) outSP)
             pure $
               assertEqual "derivers" [Just drvText, Just drvText] derivers

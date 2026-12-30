@@ -25,7 +25,6 @@ module Nix.Eval.Symbol
     symbolIntern,
     symbolsInterned,
     symbolText,
-    symbolLen,
 
     -- * Diagnostics
     symbolCount,
@@ -138,34 +137,24 @@ symbolText (Symbol sid)
   | otherwise = readImmutable . cdataIO $ do
       ptr <- c_nn_symbol_text sid
       if ptr == nullPtr
-        then unheldSymbol "nn_symbol_text" sid
+        then unheldSymbol sid
         else do
           len <- c_nn_symbol_len sid
           TF.peekCStringLen (ptr, fromIntegral len)
-
--- | Byte length of a symbol's string: 0 for the invalid id, and for an
--- id the table does not hold the failure 'symbolText' raises.
-symbolLen :: Symbol -> Int
-symbolLen (Symbol sid)
-  | sid == invalidSymbolId = 0
-  | otherwise = fromIntegral . readImmutable . cdataIO $ do
-      len <- c_nn_symbol_len sid
-      -- The table answers 0 for an id it does not hold, which an empty
-      -- name's length also is, so only a 0 asks the table's count.
-      held <- if len /= 0 then pure True else (sid <=) <$> c_nn_symbol_count
-      if held then pure len else unheldSymbol "nn_symbol_len" sid
 
 -- | Fail for a symbol id the table does not hold, which it reads as an
 -- empty name.  Outside an evaluation session the table holds none, and
 -- the failure is 'ArenaNotInitialized'; within one only a defect makes
 -- such an id, and the failure is 'CInvariantViolated', where the name
 -- would otherwise be wrong far from its cause.
-unheldSymbol :: String -> Word32 -> IO a
-unheldSymbol site sid = do
+unheldSymbol :: Word32 -> IO a
+unheldSymbol sid = do
   live <- arenaLive
   if live
     then cInvariantViolated site ("no symbol " ++ show sid ++ " in the table")
     else throwIO (ArenaNotInitialized site)
+  where
+    site = "nn_symbol_text"
 
 -- ---------------------------------------------------------------------------
 -- Diagnostics
