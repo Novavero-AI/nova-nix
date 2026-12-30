@@ -1,0 +1,1 @@
+- **Library API:** `TreeConflict` of `Nix.Profile.Generation` holds the tree's own failure beside the elements that the two files came from.
