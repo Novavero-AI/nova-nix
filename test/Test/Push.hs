@@ -14,7 +14,7 @@ where
 
 import CacheFixture (CacheSetup (..), Fault (..), Logged (..), Multipart (..), RequestKind (..), Signer (..), cacheSetup, fixtureSignature, requestLog, storedObject, withModelCache)
 import Control.Exception (IOException, bracket, bracket_, try)
-import Control.Monad (filterM, forM_, guard, (>=>))
+import Control.Monad (filterM, forM, forM_, guard, (>=>))
 import Control.Monad.Except (runExceptT)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
@@ -62,7 +62,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, chunkReader, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, chunkReader, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -521,7 +521,7 @@ testPushMultipart = do
             outcome@(result, _) <- pushTo (always (Part 1) DropResponse) partSize
             pure $
               assertEqual "sends of part 1" (fromIntegral (tpAttempts retry)) (countOf (Part 1) outcome)
-                `andThen` failsWith ["/1 failed: "] result,
+                `andThen` failsWith ["PUT http://", "/1 failed: "] result,
           runTestM "a narinfo refused after every completion fails the push after three uploads, naming both answers" $ do
             outcome@(result, _) <- pushTo (always Complete (Refuse "502 Bad Gateway")) partSize
             pure $
@@ -554,6 +554,25 @@ testPushMultipart = do
             pure $
               assertEqual "sends of part 1" 1 (countOf (Part 1) outcome)
                 `andThen` failsWith ["/1 returned HTTP 413: refused by the fixture"] result,
+          runTestM "each request of a push in one PUT is sent again after a lost response and after a gateway's error" $
+            case mkPartSize (BS.length nar) of
+              Nothing -> pure (Fail "the NAR's size is no part size")
+              Just whole -> do
+                let requests = [HashList, NarPut] ++ published
+                    failing kind fault = (once kind fault) {csBodyLimit = BS.length nar}
+                    resent kind = concatMap (\sent -> if sent == kind then [sent, sent] else [sent]) requests
+                outcomes <- forM ((,) <$> requests <*> [DropResponse, Refuse "502 Bad Gateway"]) $ \(kind, fault) -> (,) kind <$> pushTo (failing kind fault) whole
+                pure . allFailures $
+                  [ delivered (BS.length nar) outcome `andThen` assertEqual ("requests, with a failed " <> T.pack (show kind)) (resent kind) (kinds outcome)
+                  | (kind, outcome) <- outcomes
+                  ],
+          runTestM "a narinfo that a gateway always fails is sent as often as the retry policy says, and one refused for good is sent once" $ do
+            gateway@(gatewayResult, _) <- pushTo (always NarInfoPut (Refuse "502 Bad Gateway")) partSize
+            refused@(refusedResult, _) <- pushTo (always NarInfoPut (Refuse "403 Forbidden")) partSize
+            pure $
+              assertEqual "narinfos sent" (fromIntegral (tpAttempts retry), 1) (countOf NarInfoPut gateway, countOf NarInfoPut refused)
+                `andThen` failsWith [".narinfo returned HTTP 502: refused by the fixture"] gatewayResult
+                `andThen` failsWith [".narinfo returned HTTP 403: refused by the fixture"] refusedResult,
           runTestM "an answer the upload does not define fails the push at once" $ do
             noId@(noIdResult, _) <- pushTo (once Begin (Refuse "201 Created")) partSize
             noError@(noErrorResult, _) <- pushTo (always (Part 1) (Refuse "204 No Content")) partSize
