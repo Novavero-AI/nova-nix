@@ -49,7 +49,7 @@ module Nix.Cli.Args
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad ((<=<))
+import Control.Monad (unless, (<=<))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int64)
 import Data.List (isPrefixOf)
@@ -64,7 +64,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Cli.Flake (FlakeCommand, flakeArgument, flakeCommands, flakeLocker)
-import Nix.Cli.Locking (LockFlag, lockFlag)
+import Nix.Cli.Locking (LockFlag, Locker (UsesFlake), lockFlag)
 import Nix.Cli.RegistryFlag (RegistryFlag, registryFlag)
 import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), DaemonPart (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
 import qualified Nix.Config as Config
@@ -1098,6 +1098,8 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       | Just (apply, rest) <- lookupPathFlag args = goTarget kind (apply opts) targetArgs rest
       | Just given <- registryFlag args =
           given >>= \(flag, rest) -> goTarget kind (withRegistryFlag flag opts) targetArgs rest
+      | Just given <- lockFlag UsesFlake args =
+          given >>= \(flag, rest) -> goTarget kind (opts {optLockFlags = optLockFlags opts ++ [flag]}) targetArgs rest
     goTarget kind opts targetArgs (flag : features : rest)
       | flag == extraFeaturesFlag = goTarget kind (withFeatures features opts) targetArgs rest
     goTarget kind opts targetArgs (flag : name : value : rest)
@@ -1234,7 +1236,15 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     flagWord = \case
       FileFlag -> "--file"
       ExprFlag -> "--expr"
-    finishTarget kind opts targetArgs = (\target -> opts {optCommand = targetCommand kind target targetArgs}) <$> targetOf kind targetArgs
+    finishTarget kind opts targetArgs = do
+      target <- targetOf kind targetArgs
+      unless (null (optLockFlags opts) || namesOutput target) $
+        Left (targetWord kind ++ ": a flag about a lock file, such as --no-write-lock-file, goes with a flake, as in '.#', and this target is not one")
+      Right opts {optCommand = targetCommand kind target targetArgs}
+    namesOutput = \case
+      FromFlake _ -> True
+      FromSource _ _ -> False
+      FromFile _ _ -> False
     -- Beside a flag that gives the source, the argument is an attribute path
     -- in it, as upstream's nix commands read one.
     targetOf kind targetArgs = case (baSource targetArgs, baArgument targetArgs, baAttrPath targetArgs) of

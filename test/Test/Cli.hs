@@ -5449,7 +5449,7 @@ cliShortfall flagName spelling values = case (flagName, values) of
 
 -- | What completes a command line once a flag is in it: the operands the
 -- command needs, but an expression when the flag gives one, as @--expr@ and
--- @--file@ do.
+-- @--file@ do, and a flake in its place when the flag is about a lock file.
 cliOperands :: Ref.CommandName -> Ref.FlagName -> [String]
 cliOperands name flagName = case name of
   Ref.EvalCommand -> expression
@@ -5489,7 +5489,10 @@ cliOperands name flagName = case name of
   Ref.SelfUninstallCommand -> ["--remove-store" | flagName == Ref.OwnerFlag]
   Ref.SelfInstallCommand -> ["--store-only" | flagName == Ref.OwnerFlag]
   where
-    expression = concat [["--expr", "1"] | flagName `notElem` [Ref.ExprFlag, Ref.FileFlag]]
+    expression
+      | flagName `elem` [Ref.ExprFlag, Ref.FileFlag] = []
+      | flagName `elem` [Ref.OverrideInputFlag, Ref.ReferenceLockFileFlag, Ref.OutputLockFileFlag, Ref.NoUpdateLockFileFlag, Ref.NoWriteLockFileFlag, Ref.CommitLockFileFlag, Ref.AllowDirtyLocksFlag, Ref.NoAllowDirtyLocksFlag] = [".#"]
+      | otherwise = ["--expr", "1"]
 
 -- | Whether a parsed command is the reference's command.
 cliSelects :: Ref.CommandName -> Cli.Command -> Bool

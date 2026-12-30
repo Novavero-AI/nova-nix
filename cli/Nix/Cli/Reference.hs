@@ -1070,7 +1070,7 @@ flakeNames = "An output of a flake is named by the flake's reference, a `#` and 
 
 -- | How a flake named as a target is evaluated.
 flakeEvaluation :: Text
-flakeEvaluation = "The flake is evaluated purely unless `--impure` is given, with its inputs as its `flake.lock` locks them. One whose `flake.lock` does not lock every input is refused, and `flake lock` writes one that does. `--arg`, `--argstr` and `-A` are refused beside a flake. The settings that the flake asks for in its `nixConfig` are used as `accept-flake-config` says, and a path among them is copied to the store once its setting is allowed."
+flakeEvaluation = "The flake is evaluated purely unless `--impure` is given, with its inputs as its `flake.lock` locks them. An input that the file does not lock is locked first, and the file is written, as `flake lock` does. With an input that is not locked, such as a Git work tree with changes, the file is not written, with a warning, unless `--allow-dirty-locks` is given. A flake that has no place for the file, such as one on GitHub or in the store, is refused where the file would have to change, unless a flag such as `--no-write-lock-file` or `--output-lock-file` keeps it from being written there. `--arg`, `--argstr` and `-A` are refused beside a flake. The settings that the flake asks for in its `nixConfig` are used as `accept-flake-config` says, and a path among them is copied to the store once its setting is allowed."
 
 -- | How @develop@ and @print-dev-env@ capture a build environment, as
 -- upstream's @nix develop@ does.
@@ -1151,6 +1151,7 @@ data FlagName
   | ReferenceLockFileFlag
   | OutputLockFileFlag
   | NoUpdateLockFileFlag
+  | NoWriteLockFileFlag
   | CommitLockFileFlag
   | AllowDirtyLocksFlag
   | NoAllowDirtyLocksFlag
@@ -1329,19 +1330,21 @@ flag name = case name of
   FlakeFlag ->
     long "flake" (Just "FLAKE") "Update the inputs of the flake `FLAKE` refers to in place of the working directory's" (CommandFlag (FlakeUpdateCommand :| []))
   OverrideInputFlag ->
-    long "override-input" (Just "INPUT FLAKE") "Lock the input at the path `INPUT`, such as `nixpkgs` or `home-manager/nixpkgs`, to what `FLAKE` refers to in place of what its flake says; the lock file keeps it until the input is updated" locking
+    long "override-input" (Just "INPUT FLAKE") "Lock the input at the path `INPUT`, such as `nixpkgs` or `home-manager/nixpkgs`, to what `FLAKE` refers to in place of what its flake says. `flake lock` and `flake update` write that to the lock file, which keeps it until the input is updated; any other command uses it for itself and writes no lock file" takingFlakes
   ReferenceLockFileFlag ->
-    long "reference-lock-file" (Just "FILE") "Read `FILE` in place of the flake's `flake.lock`; it needs the setting `allow-dirty`" locking
+    long "reference-lock-file" (Just "FILE") "Read `FILE` in place of the flake's `flake.lock`; it needs the setting `allow-dirty`" takingFlakes
   OutputLockFileFlag ->
-    long "output-lock-file" (Just "FILE") "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not" locking
+    long "output-lock-file" (Just "FILE") "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not" takingFlakes
   NoUpdateLockFileFlag ->
-    long "no-update-lock-file" Nothing "Fail when the lock file has to change" (CommandFlag (FlakeLockCommand :| []))
+    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, ProfileAddCommand]))
+  NoWriteLockFileFlag ->
+    long "no-write-lock-file" Nothing "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it" evaluating
   CommitLockFileFlag ->
-    long "commit-lock-file" Nothing "Commit the lock file, and nothing else, when it was written in a Git work tree; `commit-lock-file-summary` gives the summary" locking
+    long "commit-lock-file" Nothing "Commit the lock file, and nothing else, when it was written in a Git work tree; `commit-lock-file-summary` gives the summary" takingFlakes
   AllowDirtyLocksFlag ->
-    long "allow-dirty-locks" Nothing "Write a lock file with an input that is not locked but has a NAR hash, such as a Git work tree with changes, as `allow-dirty-locks = true` does" locking
+    long "allow-dirty-locks" Nothing "Write a lock file with an input that is not locked but has a NAR hash, such as a Git work tree with changes, as `allow-dirty-locks = true` does" takingFlakes
   NoAllowDirtyLocksFlag ->
-    long "no-allow-dirty-locks" Nothing "Write no such lock file, as `allow-dirty-locks = false` does" locking
+    long "no-allow-dirty-locks" Nothing "Write no such lock file, as `allow-dirty-locks = false` does" takingFlakes
   TraceVerboseFlag ->
     long "trace-verbose" Nothing "Make `builtins.traceVerbose` behave as `builtins.trace`; without it, the first argument is never forced" evaluating
   NoAllowImportFromDerivationFlag ->
@@ -1437,7 +1440,7 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
+    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files, locks a flake and writes its `flake.lock`, and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
   StoreOnlyFlag ->
     long "store-only" Nothing "Set up the store and install nothing" (CommandFlag (SelfInstallCommand :| []))
   EncryptFlag ->
@@ -1498,7 +1501,6 @@ flag name = case name of
     evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- Those that evaluate, or write a flake's lock file.
     takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, ProfileAddCommand])
-    locking = CommandFlag (FlakeLockCommand :| [FlakeUpdateCommand])
     -- The commands whose builds keep-failed can keep: trust builds only
     -- with builtins, which keep nothing.
     building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, ProfileAddCommand])
@@ -1596,7 +1598,7 @@ configuration =
                Setting "allow-dirty" "Whether a Git work tree whose tracked files differ from its last commit is fetched as it is; with `false` fetching it fails (default `true`)" Nothing,
                Setting "allow-dirty-locks" "Whether a `flake.lock` is written that has an input that is not locked but has a NAR hash, such as a Git work tree with changes (default `false`); ignored with a warning unless `flakes` is on, as `use-registries` is" (Just AllowDirtyLocksFlag),
                Setting "commit-lock-file-summary" "The summary of the commit that `--commit-lock-file` makes; empty for one that says whether `flake.lock` was added or updated (default); ignored with a warning unless `flakes` is on, as `use-registries` is" Nothing,
-               Setting "warn-dirty" "Whether a Git work tree whose tracked files differ from its last commit is warned of when it is fetched, and whether `flake update` warns of a lock file that it does not write for an input that is not locked (default `true`)" Nothing,
+               Setting "warn-dirty" "Whether a Git work tree whose tracked files differ from its last commit is warned of when it is fetched, and whether a command warns of a lock file that it does not write for an input that is not locked (default `true`)" Nothing,
                Setting "trust-tarballs-from-git-forges" "Whether the revision of a GitHub, GitLab or SourceHut input names its tree for good, the archive the forge serves of it being trusted to be that revision's; with `false` pure evaluation asks for its `narHash` too (default `true`)" Nothing,
                Setting "experimental-features" "Experimental features to turn on, by upstream's names (default: none); a name upstream does not know is dropped with a warning" (Just ExtraExperimentalFeaturesFlag),
                Setting "flake-registry" ("The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: " <> defaultFlakeRegistry <> "); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late") Nothing,

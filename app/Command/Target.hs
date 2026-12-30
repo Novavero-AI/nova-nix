@@ -46,7 +46,8 @@ module Command.Target
   )
 where
 
-import Command.NamedFlake (NamedFlake (..), openNamedFlake, readNamedFlake, registriesFor, settleFlake)
+import Command.Locking (LockOptions, lockFlakeWith, readLockFlags)
+import Command.NamedFlake (NamedFlake (..), openNamedFlake, readNamedFlake, settleFlake)
 import Command.Session (CommandStore, argumentText, commandLineBytes, evalOrExit, failError, failWith, pureEvalFor, sessionObjects, withCliSession, withSource)
 import Control.Exception (IOException, try)
 import Control.Monad (when, (>=>))
@@ -60,7 +61,8 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Cli.Args (Attribute (..), CliOpts, Source (..), Target (..))
+import Nix.Cli.Args (Attribute (..), CliOpts (..), Source (..), Target (..))
+import Nix.Cli.Locking (Locker (..))
 import Nix.Config (NixConfig)
 import Nix.Daemon.Protocol (OutputsSpec)
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
@@ -73,14 +75,11 @@ import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath
 import Nix.Eval.IO (EvalIO, EvalState, SessionStore (..), evalBaseEnv)
 import Nix.Eval.Types (clistThunks)
 import Nix.Flake.Attribute (Wanted, attributeCandidates, findAttribute, splitOutputs)
-import Nix.Flake.Callable (CallableFlake (..), FlakeStanding (..), LockTerms (..), callableValue, lockedFlake)
+import Nix.Flake.Callable (CallableFlake (..), callableValue)
 import Nix.Flake.Directory (FlakeSearch (..))
 import Nix.Flake.Installable (Installable (..), Package (..), flakeInstallable, lookUpOutput, spelledAttributePath, wantedOutputs)
-import Nix.Flake.Lock (LockFile, lockFileDiff)
-import Nix.Flake.Lock.Walk (LockRequest (..), UnlockedInputs (..), UpdatedInputs (..))
-import Nix.Flake.Open (OpenFlake (..), flakeLock, lockedReference)
+import Nix.Flake.Open (OpenFlake (..), lockedReference)
 import Nix.Flake.Ref (flakeRefToString)
-import Nix.Flake.Registry (RegistryUse (..))
 import Nix.HostPath (absolutePath, hostPathFromBytes)
 import Nix.Profile.Manifest (FlakeSource (..))
 import Nix.Push (isDerivationPath)
@@ -123,7 +122,9 @@ data FlakeTarget = FlakeTarget
     -- | The attribute paths it may be at, in the order they are looked for.
     ftCandidates :: !(NonEmpty T.Text),
     -- | The outputs that were asked for.
-    ftOutputs :: !(Maybe OutputsSpec)
+    ftOutputs :: !(Maybe OutputsSpec),
+    -- | What the command line says of its lock file.
+    ftLocking :: !LockOptions
   }
 
 -- | Read a command's target, given what the command wants of a flake.  An
@@ -137,7 +138,7 @@ readTarget config opts wanted = \case
   FromFile source attribute
     | pureEvalFor opts config -> failError "'--file' is not compatible with '--pure-eval'"
     | otherwise -> ReadSource <$> selected source Nothing attribute
-  FromFlake given -> ReadFlake <$> readFlakeTarget config wanted given
+  FromFlake given -> ReadFlake <$> readFlakeTarget config opts wanted given
   where
     selected source path attribute = (\(attrPath, outputs) -> SourceTarget source attrPath outputs path) <$> maybe (pure (Nothing, Nothing)) readAttribute attribute
     wholePath source attribute = case (source, attribute) of
@@ -158,13 +159,14 @@ readAttribute = \case
 
 -- | Read an argument that names an output of a flake: the outputs after its
 -- @^@, then its reference, then the attribute after its @#@.
-readFlakeTarget :: NixConfig -> Wanted -> String -> IO FlakeTarget
-readFlakeTarget config wanted given = do
+readFlakeTarget :: NixConfig -> CliOpts -> Wanted -> String -> IO FlakeTarget
+readFlakeTarget config opts wanted given = do
+  locking <- readLockFlags config UsesFlake (optLockFlags opts)
   (spelled, outputs) <- commandLineBytes "the flake reference" given >>= either failError pure . splitOutputs
   (flake, fragment) <- readNamedFlake config SearchUp spelled
   attribute <- either (const (failError "the attribute after the '#' is not valid UTF-8")) pure (TE.decodeUtf8' fragment)
   let candidates = attributeCandidates wanted currentSystemStr attribute
-  pure (FlakeTarget flake (nfShown flake <> "#" <> if T.null attribute then NE.head candidates else attribute) candidates outputs)
+  pure (FlakeTarget flake (nfShown flake <> "#" <> if T.null attribute then NE.head candidates else attribute) candidates outputs locking)
 
 -- | What messages call a target: a source's attribute path, and nothing for
 -- the whole of it, and a flake's reference and attribute.
@@ -271,15 +273,14 @@ withFlakeOutput :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath 
 withFlakeOutput config opts storeDir store dataDir regions target action = do
   cwd <- getCurrentDirectory
   withCliSession opts config storeDir store dataDir cwd regions $ \st ->
-    evalOrExit st (flakeOutput target) >>= action st
+    evalOrExit st (flakeOutput config target) >>= action st
 
--- | The output a flake target names: the flake is called with what its lock
--- file locks, and the first of the target's attribute paths that its outputs
--- have is the one.
-flakeOutput :: FlakeTarget -> EvalIO FlakeOutput
-flakeOutput target = do
-  registries <- registriesFor FlagsAndGlobal <$> evalPolicy
-  callable <- openNamedFlake (ftFlake target) >>= lockedFlake (LockTerms registries (LockRequest Map.empty (TheseInputs Set.empty) LockUnlocked) flakeLock (refuseChangedLock shown)) shown
+-- | The output a flake target names: the flake is locked as the command line
+-- says and called with what it is locked to, and the first of the target's
+-- attribute paths that its outputs have is the one.
+flakeOutput :: NixConfig -> FlakeTarget -> EvalIO FlakeOutput
+flakeOutput config target = do
+  callable <- openNamedFlake (ftFlake target) >>= lockFlakeWith config (ftLocking target) (ftFlake target)
   outputs <- callableValue callable >>= outputsOf
   (path, value) <- findAttribute (lookUpOutput outputs) shown (ftCandidates target) >>= either throwEvalError pure
   pure (FlakeOutput callable path value)
@@ -289,16 +290,6 @@ flakeOutput target = do
       VAttrs whole -> attrSetLookup "outputs" whole >>= maybe noOutputs pure
       _ -> noOutputs
     noOutputs = throwEvalError ("flake '" <> shown <> "' has no outputs")
-
--- | Refuse a flake, given as messages call it, whose lock file does not lock
--- what its @flake.nix@ says of its inputs, naming what would change and the
--- command that writes it.
-refuseChangedLock :: T.Text -> LockFile -> LockFile -> EvalIO FlakeStanding
-refuseChangedLock shown held lock
-  | lock == held = pure AsFetched
-  | otherwise = do
-      changes <- inputStep (\ctx -> lockFileDiff ctx held lock)
-      throwEvalError ("the lock file of flake '" <> shown <> "' has to change, which 'nova-nix flake lock' does:\n" <> T.stripEnd changes)
 
 -- | A derivation that a target holds.  What it tells is read when it is
 -- asked for, so that one that does not evaluate fails only then.
