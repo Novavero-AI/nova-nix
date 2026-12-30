@@ -64,6 +64,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Cli.Flake (FlakeCommand, flakeArgument, flakeCommands, flakeLocker)
+import Nix.Cli.JsonLayout (JsonLayout (..), layoutFlag)
 import Nix.Cli.Locking (LockFlag, Locker (UsesFlake), lockFlag)
 import Nix.Cli.RegistryFlag (RegistryFlag, registryFlag)
 import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), DaemonPart (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
@@ -686,19 +687,6 @@ data ListFormat
     ListJson !JsonLayout
   deriving (Eq, Show)
 
--- | How @profile list --json@, @print-dev-env --json@, @trust --json@ and
--- @derivation show@ lay out their JSON, as upstream chooses it:
--- @--pretty@ and @--no-pretty@ set it, the last one given winning.
-data JsonLayout
-  = -- | Indented when stdout is a terminal, on one line otherwise:
-    -- upstream's default.
-    IndentedOnTerminal
-  | -- | @--pretty@: indented.
-    Indented
-  | -- | @--no-pretty@: on one line.
-    Compact
-  deriving (Eq, Show)
-
 -- | What @profile list@ is printing while its line is parsed.
 data ListOutput = TextOutput | JsonOutput
 
@@ -1090,10 +1078,9 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goTarget _ opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goTarget kind opts targetArgs ("--store" : dir : rest) =
       goTarget kind (opts {optStore = Just dir}) targetArgs rest
-    goTarget kind opts targetArgs ("--substituter" : url : rest) =
-      goTarget kind (opts {optSubstituter = Just url}) targetArgs rest
-    goTarget kind opts targetArgs ("--trusted-key" : key : rest) =
-      goTarget kind (opts {optTrustedKey = Just key}) targetArgs rest
+    goTarget kind opts targetArgs args
+      | Just (change, rest) <- evaluationFlag args <|> if runsBuilders kind then builderFlag args else Nothing =
+          change opts >>= \changed -> goTarget kind changed targetArgs rest
     goTarget kind opts targetArgs args
       | Just (apply, rest) <- lookupPathFlag args = goTarget kind (apply opts) targetArgs rest
       | Just given <- registryFlag args =
@@ -1106,23 +1093,6 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       | Just arg <- autoArg flag value = goTarget kind (withAutoArg name arg opts) targetArgs rest
     goTarget kind opts targetArgs ("--exec-wrapper" : spec : rest)
       | buildsTarget kind = goTarget kind (opts {optExecWrappers = optExecWrappers opts ++ [spec]}) targetArgs rest
-    goTarget kind opts targetArgs ("--restrict-eval" : rest) =
-      goTarget kind (opts {optRestrictEval = True}) targetArgs rest
-    goTarget kind opts targetArgs (flag : rest)
-      | Just purity <- purityFlag flag = goTarget kind (opts {optPurity = purity}) targetArgs rest
-      | Just accepts <- acceptFlakeConfigFlag flag = goTarget kind (opts {optAcceptFlakeConfig = Just accepts}) targetArgs rest
-    goTarget kind opts targetArgs ("--trace-verbose" : rest) =
-      goTarget kind (opts {optTraceVerbose = True}) targetArgs rest
-    goTarget kind opts targetArgs ("--no-allow-import-from-derivation" : rest) =
-      goTarget kind (opts {optNoAllowImportFromDerivation = True}) targetArgs rest
-    goTarget kind opts targetArgs ("--fallback" : rest) =
-      goTarget kind (opts {optFallback = True}) targetArgs rest
-    goTarget kind opts targetArgs (flag : rest)
-      | flag `elem` keepFailedFlags, runsBuilders kind = goTarget kind (opts {optKeepFailed = True}) targetArgs rest
-    goTarget kind opts targetArgs (flag : value : rest)
-      | runsBuilders kind,
-        Just seconds <- secondsFlag flag value =
-          seconds opts >>= \given -> goTarget kind given targetArgs rest
     goTarget EvaluatesTarget opts targetArgs ("--strict" : rest) =
       goTarget EvaluatesTarget (opts {optStrict = True}) targetArgs rest
     goTarget EvaluatesTarget opts targetArgs ("--aterm" : rest) =
@@ -1135,10 +1105,6 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       goTarget BuildsTarget (opts {optCheck = True}) targetArgs rest
     goTarget BuildsTarget opts targetArgs ("--dry-run" : rest) =
       goTarget BuildsTarget opts (targetArgs {baChanges = DryRun}) rest
-    goTarget kind opts targetArgs (flag : rest)
-      | Just mode <- sandboxFlag flag = goTarget kind (opts {optSandbox = Just mode}) targetArgs rest
-    goTarget kind opts targetArgs (flag : rest)
-      | Just substitutes <- substituteFlag flag = goTarget kind (opts {optSubstitute = Just substitutes}) targetArgs rest
     goTarget kind opts targetArgs ("--expr" : expr : rest) =
       withSource kind opts targetArgs ExprFlag (TargetExpr expr) rest
     goTarget kind opts targetArgs (flag : path : rest)
@@ -1214,7 +1180,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     -- The layout flags of the commands that print JSON.
     goTarget kind opts targetArgs (flag : rest)
       | printsJson kind,
-        Just layout <- lookup flag layoutFlags =
+        Just layout <- layoutFlag flag =
           goTarget kind opts (targetArgs {baJsonLayout = layout}) rest
     goTarget _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
@@ -1663,6 +1629,28 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     answered "--help" = Just CmdHelp
     answered "--version" = Just CmdVersion
     answered _ = Nothing
+    -- The flags of every command that evaluates, each with what it changes
+    -- and the arguments after it.
+    evaluationFlag arguments = case arguments of
+      "--substituter" : url : rest -> changed (\opts -> opts {optSubstituter = Just url}) rest
+      "--trusted-key" : key : rest -> changed (\opts -> opts {optTrustedKey = Just key}) rest
+      "--restrict-eval" : rest -> changed (\opts -> opts {optRestrictEval = True}) rest
+      "--trace-verbose" : rest -> changed (\opts -> opts {optTraceVerbose = True}) rest
+      "--no-allow-import-from-derivation" : rest -> changed (\opts -> opts {optNoAllowImportFromDerivation = True}) rest
+      "--fallback" : rest -> changed (\opts -> opts {optFallback = True}) rest
+      flag : rest
+        | Just purity <- purityFlag flag -> changed (\opts -> opts {optPurity = purity}) rest
+        | Just accepts <- acceptFlakeConfigFlag flag -> changed (\opts -> opts {optAcceptFlakeConfig = Just accepts}) rest
+        | Just mode <- sandboxFlag flag -> changed (\opts -> opts {optSandbox = Just mode}) rest
+        | Just substitutes <- substituteFlag flag -> changed (\opts -> opts {optSubstitute = Just substitutes}) rest
+      _ -> Nothing
+      where
+        changed change rest = Just (Right . change, rest)
+    -- Those of a command whose evaluation or build can run a builder.
+    builderFlag arguments = case arguments of
+      flag : rest | flag `elem` keepFailedFlags -> Just (\opts -> Right opts {optKeepFailed = True}, rest)
+      flag : value : rest | Just seconds <- secondsFlag flag value -> Just (seconds, rest)
+      _ -> Nothing
     -- What each of eval's other output flags sets.  --raw, --xml and --json
     -- assign the one output kind --aterm does, so the last given stands,
     -- and --no-location is read whatever the kind is, as upstream reads it.
@@ -1754,8 +1742,6 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     keepFailedFlags = ["-K", "--keep-failed"]
     -- The two spellings of derivation show's --recursive.
     recursiveFlags = ["-r", "--recursive"]
-    -- The flags that set how JSON is laid out, and the layout each sets.
-    layoutFlags = [("--pretty", Indented), ("--no-pretty", Compact)]
     -- develop's flags, under each of upstream's spellings: the short one,
     -- the long one and the name 2.24.9 gave it (the MixEnvironment
     -- constructor in command.cc and the CmdDevelop constructor in develop.cc,
