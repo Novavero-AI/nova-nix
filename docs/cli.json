@@ -1890,6 +1890,11 @@
         "name": "warn-dirty"
       },
       {
+        "description": "Whether the revision of a GitHub, GitLab or SourceHut input names its tree for good, the archive the forge serves of it being trusted to be that revision's; with `false` pure evaluation asks for its `narHash` too (default `true`)",
+        "flag": null,
+        "name": "trust-tarballs-from-git-forges"
+      },
+      {
         "description": "Experimental features to turn on, by upstream's names (default: none); a name upstream does not know is dropped with a warning",
         "flag": "--extra-experimental-features",
         "name": "experimental-features"

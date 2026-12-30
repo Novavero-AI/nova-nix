@@ -26,7 +26,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (OutputName (..), OutputsSpec (AllOutputs), namedOutputs)
-import Nix.Eval.Policy (PathRules (..))
+import Nix.Eval.Policy (ForgeArchives (..), PathRules (..))
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Fetch.Input (InputContext (..), TreeRequirement (..))
 import Nix.Fetch.Url (bytesToTextLossy, runChecked)
@@ -74,7 +74,7 @@ home =
     ]
 
 flakesOn :: PathRules -> InputContext
-flakesOn = InputContext (parseFeatures "flakes")
+flakesOn rules = InputContext (parseFeatures "flakes") rules TrustForgeArchives
 
 -- | A reference read against a directory on a file system: its string and
 -- its fragment, and what was remarked.
@@ -204,7 +204,7 @@ testFlakeDirectories = do
         assertEqual
           "read"
           [Left "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it", Left "path \"/h/plain/notes\" is not a flake (because it's not a directory)"]
-          (map (fmap fst . fst . readWith (InputContext noFeatures PosixPaths) home SearchUp "/h") ["./plain", "./plain/notes"]),
+          (map (fmap fst . fst . readWith (InputContext noFeatures PosixPaths TrustForgeArchives) home SearchUp "/h") ["./plain", "./plain/notes"]),
       runTest "what a reading remarks comes before what refuses it, in order" $
         assertEqual
           "read"

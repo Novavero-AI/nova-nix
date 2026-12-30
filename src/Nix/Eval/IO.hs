@@ -1100,7 +1100,7 @@ resolveFlakeEntry ref = do
 flakeInputContext :: EvalIO InputContext
 flakeInputContext = do
   st <- EvalIO ask
-  pure (InputContext (epExperimentalFeatures (esPolicy st)) hostPathRules)
+  pure (InputContext (epExperimentalFeatures (esPolicy st)) hostPathRules (epForgeArchives (esPolicy st)))
 
 -- | An input fetched as its scheme fetches one ('schemeTree').  A final
 -- input's tree that the store holds under its NAR hash already is taken with

@@ -1,0 +1,2 @@
+- **The `trust-tarballs-from-git-forges` setting is read.** With `false`, pure evaluation takes a GitHub, GitLab or SourceHut input's revision only with its `narHash`, since nothing in the archive a forge serves of a revision shows that it is that revision's.
+- **Library API:** `NixConfig` has `ncTrustTarballsFromGitForges`, and `EvalPolicy` has `epForgeArchives`, a `ForgeArchives` of `Nix.Eval.Policy`, and so has `InputContext` as `icForgeArchives`, for `Nix.Fetch.Input.inputLocked`.

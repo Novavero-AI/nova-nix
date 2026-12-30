@@ -6302,6 +6302,7 @@ testNixConfig = do
                   ("trace-import-from-derivation", "true"),
                   ("allow-dirty", "false"),
                   ("warn-dirty", "false"),
+                  ("trust-tarballs-from-git-forges", "false"),
                   ("bash-prompt", "p"),
                   ("bash-prompt-prefix", "p"),
                   ("bash-prompt-suffix", "p"),
@@ -6607,6 +6608,9 @@ testEvalPolicyCLI = do
       -- string is coerced to a path on every platform.
       outsideFile = T.unpack (canonPathValue (T.pack (root </> "outside.txt")))
       helpFirstLine = maybe "" T.unpack (listToMaybe Ref.helpLines)
+      forgeIn = "experimental-features = flakes\npure-eval = true\nrestrict-eval = true\n"
+      forgeUrl = "github:owner/repo/" <> replicate 40 '1'
+      forgeRevision = "builtins.fetchTree \"" <> forgeUrl <> "\""
       isolate extraConfig =
         ("NIX_CONFIG", noCachesConfig <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
@@ -6719,6 +6723,10 @@ testEvalPolicyCLI = do
         -- and a lookup gives the file below it without looking.
         expectAbsentDataDir "restricted evaluation does not warn of an absent data dir" ["eval", "--restrict-eval", "--expr", "1"] ["1"],
         expectAbsentDataDir "a <nix/...> lookup through an absent data dir does not warn of it" ["eval", "--expr", "builtins.pathExists <nix/fetchurl.nix>"] ["false"],
+        -- What refuses the second is reached only past what refuses the first,
+        -- and stops it before anything is asked of the forge.
+        expectRun "in pure mode a forge's revision is refused where the setting says its forge is not trusted" (forgeIn <> "trust-tarballs-from-git-forges = false\n") ["eval", "--expr", forgeRevision] (ExitFailure 1, [], ["error: in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '" <> forgeUrl <> "'"]),
+        expectRun "in pure mode a forge's revision may be fetched where the forge is trusted, as it is by default" forgeIn ["eval", "--expr", forgeRevision] (ExitFailure 1, [], ["error: access to URI '" <> forgeUrl <> "' is forbidden in restricted mode"]),
         -- Upstream resolves each root as it allows it under restricted
         -- evaluation (EvalState's constructor, eval.cc), each on its own,
         -- and keeps the answer for every lookup.  Each is compared with
