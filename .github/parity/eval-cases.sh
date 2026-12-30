@@ -4496,6 +4496,21 @@ NIX_DATA_DIR="$repoRoot/data" withConfig "pure-eval = true" check "under pure-ev
 NIX_DATA_DIR="$repoRoot/data" withConfig "restrict-eval = true" check "under restrict-eval the bundled file reads" 'builtins.typeOf (import (builtins.findFile [ ] "nix/fetchurl.nix"))'
 echo
 
+echo "== how a path is named that restricted or pure evaluation refuses =="
+# 2.34.9 and 2.36.1 name the whole path, and follow no link in a directory
+# that may not be read.  2.24.9 names the first such directory.
+if upstreamAtLeast 2.34.9; then
+  for mode in restrict-eval pure-eval; do
+    withConfig "$mode = true" refused "under $mode a file outside is named by its path" "builtins.readFile $fixture/sub/data.txt"
+    withConfig "$mode = true" refused "under $mode a directory outside is named by its path" "builtins.readDir $fixture/sub"
+    withConfig "$mode = true" refused "under $mode an import from outside is named by its file" "import $fixture/sub/inner.nix"
+    withConfig "$mode = true" refused "under $mode a copy from outside is named by its file" "\"\${$fixture/sub/data.txt}\""
+    withConfig "$mode = true" refused "under $mode a file outside behind a link is named by the link" "builtins.readFile $fixture/link-to-dir/data.txt"
+  done
+  NIX_PATH="s=$fixture/lookup-root" withConfig "restrict-eval = true" refused "under restrict-eval a file is named by where a link leads out of the roots" "builtins.readFile $fixture/lookup-root/esc/data.txt"
+fi
+echo
+
 echo "== what the fetchers check under restricted and pure evaluation =="
 # fetchTarball checks the URL a channel: URL resolves to, and names the
 # tree by that URL's base name when the name given is empty.

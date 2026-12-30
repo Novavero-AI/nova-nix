@@ -368,6 +368,14 @@ that starts a process as any account. [Who builds as a
 slot](../reference/windows-sandbox.md#who-builds-as-a-slot) says what a
 service whose token lacks one of the two privileges does.
 
+### Restricted and pure evaluation
+
+A read that follows a symbolic link whose target passes through a directory
+that may not be read and leaves it again with `..`, such as
+`../other/../src/data.txt`, is refused, and the message names that directory.
+Upstream reads the file. An `import` of the link itself takes the target by
+name, and reads the file here too.
+
 ### Fetching a Git work tree
 
 `builtins.fetchGit` of a local repository named with neither a ref nor a

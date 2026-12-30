@@ -521,7 +521,7 @@ import qualified Nix.Fetch.Url as Url
 import Nix.Fetch.WorkTree (Admission (..), Comparison (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeFiles (..), WorkTreeNode (..), WorkTreeSettings (..), admission, blobAnswers, blobsHoldingCr, entryComparison, indexDiffersFromHead, indexEntries, pathAttributes, readBlobAnswers, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Host (Host (..), currentHost)
+import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine)
@@ -18213,10 +18213,14 @@ testWalkPathRules = do
       checks "ancestors are followed and the last component's link is left alone" ResolveAncestors [("/a/b/d", "/a/b/e"), ("/a/b/e/l", "/a/b/m")] "/a/b/d/l" (["/a", "/a/b", "/a/b/d", "/a", "/a/b", "/a/b/e"], Right "/a/b/e/l"),
       checks "a full walk follows the last component's link too" ResolveFull [("/a/b/l", "x")] "/a/b/l" (["/a", "/a/b", "/a/b/l", "/a/b/x"], Right "/a/b/x"),
       -- The check is asked about each prefix before its link is read,
-      -- so a prefix it refuses is never read, and a link's target is
-      -- checked where the walk comes to it.
-      checks "a walk is refused at the first prefix the check refuses, which is not read" ResolveFull [] "/a/x/f" (["/a"], Left (WalkRefused "/a/x")),
-      checks "a link's target is checked where the walk follows it" ResolveFull [("/a/b/out", "/etc")] "/a/b/out/f" (["/a", "/a/b", "/a/b/out"], Left (WalkRefused "/etc")),
+      -- so a prefix it refuses is never read, nor is one below it, and a
+      -- link's target is checked where the walk comes to it.  The refusal
+      -- is of the whole path, as it stands where the walk stops.
+      checks "a walk stops at the first prefix the check refuses, reads no link there or below, and is refused the whole path" ResolveFull [("/a/x", "/a/b"), ("/a/x/l", "/a/b/f")] "/a/x/l/f" (["/a"], Left (WalkRefused "/a/x/l/f")),
+      checks "a link's target is checked where the walk follows it" ResolveFull [("/a/b/out", "/etc")] "/a/b/out/f" (["/a", "/a/b", "/a/b/out"], Left (WalkRefused "/etc/f")),
+      checks "the names after a refused prefix are taken as they are written" ResolveFull [("/a/b/out", "../x/./y/../z")] "/a/b/out/f" (["/a", "/a/b", "/a/b/out"], Left (WalkRefused "/a/x/z/f")),
+      checks "a prefix is refused by itself where the names after it lead back to what is allowed" ResolveFull [("/a/b/out", "../x/../b/f")] "/a/b/out" (["/a", "/a/b", "/a/b/out"], Left (WalkRefused "/a/x")),
+      checks "under ancestors a refused directory is no reason to leave out the last name" ResolveAncestors [] "/a/x/f" (["/a"], Left (WalkRefused "/a/x/f")),
       checks "under ancestors the last component is checked in place and its target is not" ResolveAncestors [("/a/b/out", "/etc")] "/a/b/out" (["/a", "/a/b"], Right "/a/b/out"),
       checks "a target with no UTF-8 reading is checked by its bytes" ResolveFull [("/a/b/out", "/a/" <> nameOne)] "/a/b/out" (["/a", "/a/b", "/a/b/out", "/a"], Left (WalkRefused ("/a/" <> nameOne))),
       -- A link the host holds no bytes for is never no link.
@@ -18272,19 +18276,16 @@ testWalkPathRules = do
 
 -- | The links an import follows in its path are pure over the path's
 -- bytes, as a walk is, so they are followed here over a table of links,
--- under Windows' rules too on every host.  The directory above a path is
--- found by a walk over the same table.
+-- under Windows' rules too on every host.  A path is found in place by a walk
+-- over the same table.
 testImportLinkRules :: IO [Bool]
 testImportLinkRules = do
   putStrLn "eval/import-link-rules"
-  let followOver rules links path = runIdentity (followExprLinks rules (Identity . directory) (Identity . linkAt) path)
+  let followOver rules links path = runIdentity (followExprLinks rules (Identity . inPlace) (Identity . linkAt) path)
         where
           linkAt = (`Map.lookup` Map.fromList links)
-          -- The directory above, its links followed.  A rooted path
-          -- that names no drive is read on the store's drive, here C:.
-          directory above
-            | rules == WindowsPaths, above == "/" = "C:/"
-            | otherwise = fromRight above (runIdentity (walkPath rules ResolveFull (\_ _ -> Right ()) (Identity . linkAt) above) :: Either (WalkStop Void) BS.ByteString)
+          -- The path with the links of the directory above it followed.
+          inPlace at = fromRight at (runIdentity (walkPath rules ResolveAncestors (\_ _ -> Right ()) (Identity . linkAt) at) :: Either (WalkStop Void) BS.ByteString)
       follows label rules links path named found =
         runTest label (assertEqual label (Right (ExprPath named found)) (followOver rules links path))
       refusedAt label links path stopped =
@@ -18935,10 +18936,10 @@ evalPolicyIO policy roots searchPaths baseDir source = do
 -- expression here was run through nix-instantiate under restrict-eval and
 -- pure-eval, and the expected text is what upstream printed, except where
 -- the oracle version (2.24.9) differs from the installed 2.33.2 and the
--- oracle's source wins (which prefix a refusal names, the fetchGit
--- wording).  The fixture lives at a symlink-free root: a root behind a
--- symlinked directory is refused by upstream too, since its allow list
--- holds the spelling given and the walk resolves the link.
+-- oracle's source wins (the fetchGit wording).  The fixture lives at a
+-- symlink-free root: a root behind a symlinked directory is refused by
+-- upstream too, since its allow list holds the spelling given and the walk
+-- resolves the link.
 testEvalPolicyIO :: IO [Bool]
 testEvalPolicyIO = do
   putStrLn "eval/policy-io"
@@ -18954,9 +18955,6 @@ testEvalPolicyIO = do
       modeText policy
         | epPureEval policy = "in pure evaluation mode (use '--impure' to override)"
         | otherwise = "in restricted mode"
-      -- The first prefix the walk pushes: /tmp on Linux, /private on
-      -- macOS, the drive root C:/ on Windows.
-      firstComponent = joinComponents currentHost (take 1 (pathComponents currentHost (pathText allowed)))
       -- A fixture path as a path literal, relative to the base directory
       -- (allowed): the one spelling that lexes as a path on every
       -- platform, since a drive-letter path (C:/...) is a URI token to
@@ -19045,6 +19043,7 @@ testEvalPolicyIO = do
           Dir.createFileLink "nowhere" (allowed </> "dangling")
           createDirectoryIfMissing True (allowed </> "dir")
           Dir.createFileLink (outside </> "x.nix") (allowed </> "dir" </> "default.nix")
+          Dir.createDirectoryLink allowed (outside </> "back")
         createDirectoryIfMissing True repo
         _ <- fixtureGit repo ["init", "--quiet"]
         BS.writeFile (repo </> "f.txt") "in repo\n"
@@ -19104,7 +19103,7 @@ testEvalPolicyIO = do
                 other -> Fail ("expected the collision refusal, got: " <> T.pack (show other)),
             expectRight "a file left out of a copy is not in it" (VBool False) (restricted ("builtins.pathExists \"${" <> lit root <> "}/outside/secret.txt\"")),
             expectRight "a file deeper under an allowed root reads" (mkStr "inner\n") (restricted ("builtins.readFile " <> lit (allowed </> "sub" </> "data.txt"))),
-            expectLeft "a file beside the allowed root is refused, naming the first prefix outside the list" (forbidden restrictedPolicy outside) (restricted ("builtins.readFile " <> lit (outside </> "secret.txt"))),
+            expectLeft "a file beside the allowed root is refused by its whole path" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.readFile " <> lit (outside </> "secret.txt"))),
             -- A search path entry the policy refuses is refused, there or
             -- not, as upstream's checkAccess refuses it.
             expectLeft "a search path entry outside the allowed root is refused, though it is not there" (forbidden restrictedPolicy (outside </> "missing")) (restricted ("builtins.findFile [ { path = " <> quoted (outside </> "missing") <> "; } { prefix = \"foo\"; path = " <> quoted allowed <> "; } ] \"foo\"")),
@@ -19118,10 +19117,10 @@ testEvalPolicyIO = do
               expectLeft label (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.findFile [ { prefix = \"s\"; path = " <> quoted allowed <> "; } ] \"s/dirlink/secret.txt\"")),
             linked "a search path candidate behind a link out of the roots is refused though nothing is there" $ \label ->
               expectLeft label (forbidden restrictedPolicy (outside </> "nothere")) (restricted ("builtins.findFile [ { prefix = \"s\"; path = " <> quoted allowed <> "; } ] \"s/dirlink/nothere\"")),
-            expectLeft "with nothing allowed the refusal names the first component" (forbidden restrictedPolicy (T.unpack firstComponent)) (run restrictedPolicy [] ("builtins.readFile " <> lit (allowed </> "data.txt"))),
-            expectLeft "a string spelling the path is refused the same way" (forbidden restrictedPolicy outside) (restricted ("builtins.readFile " <> quoted (outside </> "secret.txt"))),
+            expectLeft "with nothing allowed the refusal names the whole path" (forbidden restrictedPolicy (allowed </> "data.txt")) (run restrictedPolicy [] ("builtins.readFile " <> lit (allowed </> "data.txt"))),
+            expectLeft "a string spelling the path is refused the same way" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.readFile " <> quoted (outside </> "secret.txt"))),
             expectRight "import under the root works" (VInt 7) (restricted ("import " <> lit (allowed </> "y.nix"))),
-            expectLeft "import beside the root is refused" (forbidden restrictedPolicy outside) (restricted ("import " <> lit (outside </> "x.nix"))),
+            expectLeft "import beside the root is refused" (forbidden restrictedPolicy (outside </> "x.nix")) (restricted ("import " <> lit (outside </> "x.nix"))),
             expectRight "pathExists is true under the root" (VBool True) (restricted ("builtins.pathExists " <> lit (allowed </> "data.txt"))),
             expectRight "pathExists is false beside it, not an error" (VBool False) (restricted ("builtins.pathExists " <> lit (outside </> "secret.txt"))),
             runTestM "readDir under the root lists" $
@@ -19130,15 +19129,32 @@ testEvalPolicyIO = do
                 other -> pure (Fail (T.pack (show other))),
             expectLeft "readDir beside the root is refused" (forbidden restrictedPolicy outside) (restricted ("builtins.readDir " <> lit outside)),
             expectLeft "readFileType names the path asked for, no walk" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.readFileType " <> lit (outside </> "secret.txt"))),
-            expectLeft "hashFile walks like readFile" (forbidden restrictedPolicy outside) (restricted ("builtins.hashFile \"sha256\" " <> lit (outside </> "secret.txt"))),
+            expectLeft "hashFile walks like readFile" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.hashFile \"sha256\" " <> lit (outside </> "secret.txt"))),
             expectRight "getEnv answers empty" (mkStr "") (restricted "builtins.getEnv \"PATH\""),
             expectRight "a toFile result is readable afterwards" (mkStr "y") (restricted "builtins.readFile (builtins.toFile \"x\" \"y\")"),
             expectRightWith "a source copy under the root is allowed" (\case VStr s _ -> assertEqual "store" True (BS.isPrefixOf "/nix/store/" s); other -> Fail (T.pack (show other))) (restricted "\"${./data.txt}\""),
-            expectLeft "a source copy beside the root is refused" (forbidden restrictedPolicy outside) (restricted ("\"${" <> lit (outside </> "secret.txt") <> "}\"")),
-            expectLeft "builtins.path beside the root is refused" (forbidden restrictedPolicy outside) (restricted ("builtins.path { path = " <> lit (outside </> "secret.txt") <> "; }")),
+            expectLeft "a source copy beside the root is refused" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("\"${" <> lit (outside </> "secret.txt") <> "}\"")),
+            expectLeft "builtins.path beside the root is refused" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.path { path = " <> lit (outside </> "secret.txt") <> "; }")),
             expectLeft "filterSource beside the root is refused" (forbidden restrictedPolicy outside) (restricted ("builtins.filterSource (p: t: true) " <> lit outside)),
-            expectLeft "tryEval does not catch a refusal" (forbidden restrictedPolicy outside) (restricted ("builtins.tryEval (builtins.readFile " <> lit (outside </> "secret.txt") <> ")")),
-            linked "a symlink under the root pointing outside is refused at its target" (\label -> expectLeft label (forbidden restrictedPolicy outside) (restricted ("builtins.readFile " <> lit (allowed </> "link")))),
+            expectLeft "tryEval does not catch a refusal" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.tryEval (builtins.readFile " <> lit (outside </> "secret.txt") <> ")")),
+            -- The link below the refused directory leads back to the allowed
+            -- root, so a read that followed it would not be refused.
+            linked "no link below a refused directory is followed, and the path is named with it" $ \label -> do
+              let back name = outside </> "back" </> name
+                  reading start =
+                    [ (back "data.txt", "builtins.readFile " <> lit (start </> "back" </> "data.txt")),
+                      (back "data.txt", "builtins.hashFile \"sha256\" " <> lit (start </> "back" </> "data.txt")),
+                      (back "data.txt", "\"${" <> lit (start </> "back" </> "data.txt") <> "}\""),
+                      (back "y.nix", "import " <> lit (start </> "back" </> "y.nix")),
+                      (back "sub", "builtins.readDir " <> lit (start </> "back" </> "sub"))
+                    ]
+              outcomes <- forM (concatMap reading [outside, allowed </> "dirlink"]) $ \(named, source) -> (,) (forbidden restrictedPolicy named) <$> restricted source
+              runTest label $
+                foldr
+                  (\(expected, outcome) -> andThen (either (assertEqual label expected) (Fail . ("read: " <>) . T.pack . show) outcome))
+                  Pass
+                  outcomes,
+            linked "a symlink under the root pointing outside is refused at its target" (\label -> expectLeft label (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.readFile " <> lit (allowed </> "link")))),
             -- A coerced path's own link is read in place, as 2.34.9 and
             -- newer copy it, and only its ancestors are walked: the link
             -- is copied whatever it points to, while a link above the path
@@ -19158,9 +19174,9 @@ testEvalPolicyIO = do
                     )
                     (restricted ("\"${" <> lit (allowed </> "link") <> "}\""))
                 _ -> runTest label (Fail "the fixture link does not dump as a link"),
-            linked "interpolating a path below a symlinked directory pointing outside is refused at its target" (\label -> expectLeft label (forbidden restrictedPolicy outside) (restricted ("\"${" <> lit (allowed </> "dirlink" </> "x.nix") <> "}\""))),
-            linked "a directory import whose default.nix is a symlink outside the root is refused at the link's target" (\label -> expectLeft label (forbidden restrictedPolicy outside) (restricted ("import " <> lit (allowed </> "dir")))),
-            linked "scopedImport of that directory is refused the same way" (\label -> expectLeft label (forbidden restrictedPolicy outside) (restricted ("builtins.scopedImport {} " <> lit (allowed </> "dir")))),
+            linked "interpolating a path below a symlinked directory pointing outside is refused at its target" (\label -> expectLeft label (forbidden restrictedPolicy (outside </> "x.nix")) (restricted ("\"${" <> lit (allowed </> "dirlink" </> "x.nix") <> "}\""))),
+            linked "a directory import whose default.nix is a symlink outside the root is refused at the link's target" (\label -> expectLeft label (forbidden restrictedPolicy (outside </> "x.nix")) (restricted ("import " <> lit (allowed </> "dir")))),
+            linked "scopedImport of that directory is refused the same way" (\label -> expectLeft label (forbidden restrictedPolicy (outside </> "x.nix")) (restricted ("builtins.scopedImport {} " <> lit (allowed </> "dir")))),
             linked "pathExists checks a symlink to a forbidden file in place: true" (\label -> expectRight label (VBool True) (restricted ("builtins.pathExists " <> lit (allowed </> "link")))),
             linked "pathExists checks a symlink to a forbidden directory in place: true" (\label -> expectRight label (VBool True) (restricted ("builtins.pathExists " <> lit (allowed </> "dirlink")))),
             linked "pathExists of a dangling symlink is true" (\label -> expectRight label (VBool True) (restricted ("builtins.pathExists " <> lit (allowed </> "dangling")))),
@@ -19219,7 +19235,7 @@ testEvalPolicyIO = do
             expectLeft "a search path miss carries the NIX_PATH hint and is catchable" "file 'nope' was not found in the Nix search path (add it using $NIX_PATH or -I)" (restricted "<nope>"),
             expectRight "tryEval catches the miss" (VBool False) (restricted "(builtins.tryEval <nope>).success"),
             -- pure
-            expectLeft "pure mode refuses with its own clause" (forbidden purePolicy outside) (pureRun ("builtins.readFile " <> lit (outside </> "secret.txt"))),
+            expectLeft "pure mode refuses with its own clause" (forbidden purePolicy (outside </> "secret.txt")) (pureRun ("builtins.readFile " <> lit (outside </> "secret.txt"))),
             expectRight "pure mode still reads under an allowed root" (mkStr "hello\n") (pureRun ("builtins.readFile " <> lit (allowed </> "data.txt"))),
             expectRight "pure mode has no currentTime" (VBool False) (pureRun "builtins ? currentTime"),
             expectLeft "pure mode refuses storePath before it forces the argument" "'builtins.storePath' is not allowed in pure evaluation mode" (pureRun "builtins.storePath (throw \"later\")"),

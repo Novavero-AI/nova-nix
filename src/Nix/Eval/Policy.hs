@@ -80,6 +80,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
+import Data.Either (fromLeft)
 import Data.List (inits, isPrefixOf, unsnoc)
 import Data.Maybe (isJust)
 import Data.Set (Set)
@@ -447,8 +448,8 @@ isLinkRead (LinkTo _) = True
 isLinkRead LinkInPlace = True
 isLinkRead LinkUnspelled = True
 
--- | Why a walk stopped short of a path: the check's refusal of a prefix,
--- or a chain of links past upstream's bound.
+-- | Why a walk stopped short of a path: the check's refusal, or a chain of
+-- links past upstream's bound.
 data WalkStop e = WalkRefused e | WalkLoops
   deriving (Eq, Show)
 
@@ -469,6 +470,12 @@ data WalkStop e = WalkRefused e | WalkLoops
 -- resolve.  For a path in the store the canonical store directory and
 -- its ancestors stand for the store an evaluation was given, wherever
 -- that is, so no link is read there ('storeRootPrefix').
+--
+-- A walk stops at the first prefix the check refuses, and reads nothing at it
+-- or below it.  The refusal is of the whole path from there, the names that
+-- remain taken as they are written, as upstream names it.  Where a @..@ among
+-- them leads back to a path the check admits, the prefix is refused by itself.
+-- Upstream passes over the prefix unread and reads that path.
 walkPath ::
   (Monad m) =>
   PathRules ->
@@ -515,7 +522,7 @@ walkOver walked rules mode refusalAt readLink path = go mostLinks [] (bytesCompo
     go linksLeft done (component : rest)
       | component == "." = go linksLeft done rest
       | component == ".." = go linksLeft (parentReversed rules done) rest
-      | Left refusal <- refusalAt prefix (joined prefix) = pure (Left (WalkRefused refusal))
+      | Left refusal <- check prefix = pure (Left (WalkRefused (fromLeft refusal (check (lexicallyFrom rules prefix rest)))))
       | otherwise = do
           target <- if followsLinkAt prefix rest then readLink (joined prefix) else pure Nothing
           case target >>= linkTarget rules of
@@ -531,6 +538,7 @@ walkOver walked rules mode refusalAt readLink path = go mostLinks [] (bytesCompo
     standsForStore = case walked of
       ValuePath -> storeRootPrefix
       HostPath -> \_ _ -> False
+    check components = refusalAt components (joined components)
     joined = joinUnder rules
 
 -- | The components above the last, of a path kept last component first.
@@ -606,11 +614,10 @@ data ExprPath = ExprPath
 -- ('bytesComponents'): while the
 -- path is itself a link it becomes the link's target, so that the
 -- relative paths in the file start beside the file and not beside a
--- link to it.  Only the last component is ever followed.  A round takes
--- the directory above the path with its links followed (the first
--- action, upstream's @path.parent().resolveSymlinks()@) and reads the
--- link at the path's name in it (the second, upstream's @lstat@ and
--- @readLink@ there, which fail when nothing is there).  The target is
+-- link to it.  Only the last component is ever followed.  A round finds
+-- the path in place, in the directory above it with its links followed
+-- (the first action), and reads the link there (the second, which fails when
+-- nothing is there).  The target is
 -- taken lexically, as @CanonPath@ takes one, against the directory above
 -- as it is named and not as it was found: a @..@ in it leaves a
 -- directory by the name it was reached by, where a walk
@@ -630,18 +637,17 @@ followExprLinks ::
   (ByteString -> m (Maybe ByteString)) ->
   ByteString ->
   m (Either ByteString ExprPath)
-followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexicallyFrom rules [] . bytesComponents
+followExprLinks rules findInPlace readLink = go (1 :: Int) . lexicallyFrom rules [] . bytesComponents
   where
     go rounds components = case unsnoc components of
       Nothing -> pure (Right (ExprPath named named))
       Just ([], drive)
         | WindowsPaths <- rules, isDriveBytes drive -> pure (Right (ExprPath named named))
-      Just (above, name)
+      Just (above, _)
         | rounds >= exprLinkRounds -> pure (Left named)
         | otherwise -> do
-            directory <- resolveDirectory (joinUnder rules above)
-            let foundComponents = bytesComponents directory ++ [name]
-                found = joinUnder rules foundComponents
+            found <- findInPlace named
+            let foundComponents = bytesComponents found
             target <- if storeRootPrefix foundComponents foundComponents then pure Nothing else readLink found
             case target >>= linkTarget rules of
               Nothing -> pure (Right (ExprPath named found))

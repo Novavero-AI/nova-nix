@@ -101,7 +101,7 @@ import Data.Either (fromRight, isRight, lefts)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
-import Data.List (find, inits, sortOn)
+import Data.List (find, inits, sortOn, unsnoc)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -2432,13 +2432,10 @@ allowClosures queries outputs = do
         Right paths -> Right () <$ mapM_ (allowPath . canonicalStorePathText) (Set.toList paths)
 
 -- | Refuse a read unless the whole path, symlinks resolved, lies in the
--- allowed prefixes.  Upstream's accessor checks every prefix as its
--- symlink walk pushes it (@SourceAccessor::resolveSymlinks@ through
--- @FilteringSourceAccessor::maybeLstat@, which throws at 2.24.9), so the
--- refusal names the first prefix outside the allow list - @/etc@ for
--- @/etc/passwd@ when nothing under @/etc@ is allowed - and a symlink's
--- target is checked where the walk follows it.  A no-op when nothing
--- restricts access.
+-- allowed prefixes.  Every prefix is checked before the walk looks at it, and
+-- a symlink's target where the walk follows it.  The refusal names the whole
+-- path ('walkPath'): @/etc/passwd@, where nothing under @/etc@ may be read.  A
+-- no-op when nothing restricts access.
 accessPath :: Text -> EvalIO ()
 accessPath = accessPathResolving ResolveFull
 
@@ -2575,9 +2572,8 @@ relativePathMessage path = "string '" <> path <> "' doesn't represent an absolut
 
 -- | The allow list consulted along upstream's symlink walk
 -- ('walkLinks'): the prefix so far must be allowed, and 'Left' carries
--- the refusal for the first prefix outside it.  The path is walked on
--- the drive its read opens ('locatedPath'), the form the allow list
--- holds.
+-- the refusal where one is not.  The path is walked on the drive its
+-- read opens ('locatedPath'), the form the allow list holds.
 walkAllowed :: SymlinkResolution -> EvalState -> AllowedPaths -> Text -> EvalIO (Either Text ())
 walkAllowed mode st allowed path
   | not (isAbsolutePath currentHost canonical) = pure (Left (relativePathMessage path))
@@ -2602,11 +2598,15 @@ neverRefused _ _ = Right ()
 -- past upstream's bound is refused as upstream refuses it, naming the
 -- path by its UTF-8 reading, U+FFFD where it has none.
 walkLinksWith :: (BS.ByteString -> EvalIO (Maybe BS.ByteString)) -> SymlinkResolution -> ([BS.ByteString] -> BS.ByteString -> Either e ()) -> BS.ByteString -> EvalIO (Either e BS.ByteString)
-walkLinksWith readLink mode refusalAt path =
-  walkPath hostPathRules mode refusalAt readLink path >>= \case
-    Left WalkLoops -> throwEvalError ("infinite symlink recursion in path '" <> bytesToTextLossy path <> "'")
-    Left (WalkRefused refusal) -> pure (Left refusal)
-    Right resolved -> pure (Right resolved)
+walkLinksWith readLink mode refusalAt path = walkPath hostPathRules mode refusalAt readLink path >>= walkedFrom path
+
+-- | How a walk ended: a chain of links past upstream's bound is an error that
+-- names the path given.
+walkedFrom :: BS.ByteString -> Either (WalkStop e) BS.ByteString -> EvalIO (Either e BS.ByteString)
+walkedFrom path = \case
+  Left WalkLoops -> throwEvalError ("infinite symlink recursion in path '" <> bytesToTextLossy path <> "'")
+  Left (WalkRefused refusal) -> pure (Left refusal)
+  Right resolved -> pure (Right resolved)
 
 -- | A registry file's path as upstream reads one: canonical, with every
 -- symlink in it followed on the host's file system, past the access
@@ -2976,7 +2976,7 @@ data ImportTarget = ImportTarget
 -- does from then on.
 --
 -- The path is followed while it is itself a link ('followExprLinks'),
--- each directory above it found with its links followed ('walkLinks')
+-- each directory above it found with its links followed ('walkPath')
 -- but kept by the name it was given, so a file reached through a link
 -- to its directory is named through that link.  The following is over
 -- the path's bytes, as a walk is, so a link whose target no text spells
@@ -2994,21 +2994,31 @@ resolveImportTarget baseDir givenPath = do
   st <- EvalIO ask
   let raw = T.unpack givenPath
       given = TE.encodeUtf8 (locatedPath st (T.pack (if isRelative raw then baseDir </> raw else raw)))
-  followed <- followExprLinks hostPathRules directoryAbove linkOf given
+  refusalAt <-
+    if pathsRestricted (esPolicy st)
+      then refusalOutside st <$> EvalIO (liftIO (readIORef (esAllowedPaths st)))
+      else pure (\_ _ -> Right ())
+  -- The path in place is checked as a whole, so that a refusal names the
+  -- file.  A loop is reported of the directory, whose links alone upstream
+  -- follows.
+  let inPlace path =
+        walkPath hostPathRules ResolveAncestors refusalAt linkAt path
+          >>= walkedFrom (joinUnder hostPathRules (dropLast (bytesComponents path)))
+          >>= either throwEvalError pure
+  followed <- followExprLinks hostPathRules inPlace linkOf given
   ExprPath named found <- either (throwEvalError . tooManyLinks) pure followed
   isDirectory <- walkedHolds Dir.doesDirectoryExist found
   -- Joined as components are, so the root's file is /default.nix.
   let target = if isDirectory then joinUnder hostPathRules (bytesComponents named ++ ["default.nix"]) else named
   ImportTarget target (importTargetPath (bytesToTextLossy target)) <$ accessWalked target
   where
-    directoryAbove above = accessWalked above >> (either absurd id <$> walkLinks ResolveFull neverRefused above)
+    dropLast components = maybe components fst (unsnoc components)
     -- Upstream lstats the path where its directory was found, which
     -- fails for one that is not there (@SourceAccessor::lstat@), and
     -- reads the link it finds.  The lstat is the walk's own
     -- ('statWalked'), so what a walk passes over as no link is none
     -- here, and a failure is worded as a walk's is.
-    linkOf found = do
-      accessWalkedDirect found
+    linkOf found =
       statWalked hostLink found >>= maybe (throwEvalError ("path '" <> bytesToTextLossy found <> "' does not exist")) (followedLink found)
     tooManyLinks path = "too many symbolic links encountered while traversing the path '" <> bytesToTextLossy path <> "'"
 
