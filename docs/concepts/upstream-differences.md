@@ -489,6 +489,17 @@ With `submodules = true`, nova-nix fetches some submodules upstream refuses:
 An `include` in a commit's `.gitmodules`, which could name a file on this
 machine, is not read, where upstream reads it.
 
+### Fetching a tarball
+
+A server can name, in a `Link` header with `rel="immutable"`, the URL a tarball
+stays at. `builtins.fetchTree` heeds it as upstream does, and
+`builtins.fetchTarball` does not read it. So the tree has the `name` it was
+asked for, where upstream 2.36.1 stores it as `source`, and a tarball whose
+header names something else than a tarball is fetched, where upstream refuses it.
+A search path entry that is a plain URL does not read the header either: one
+whose header names something else than a tarball is found, where upstream warns
+and passes it over.
+
 ### Fetching a flake of the search path
 
 A `flake:` search path entry that has a `narHash` is held to it, unless it names

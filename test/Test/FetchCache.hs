@@ -41,9 +41,9 @@ import qualified System.OsPath as OP
 import Test.Harness (TestResult (..), assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, testEvalState, textLogger, withEnvVar)
 import qualified Test.QuickCheck as QC
 
--- | An entry of any times, validator and digest the format holds.
+-- | An entry of any times, validator, digest and URL the format holds.
 genEntry :: QC.Gen Entry
-genEntry = Entry <$> QC.arbitrary <*> (etagFromBytes . BS.pack <$> QC.listOf QC.arbitrary) <*> (Downloaded . BS.pack <$> QC.vectorOf 32 QC.arbitrary <*> QC.arbitrary)
+genEntry = Entry <$> QC.arbitrary <*> (etagFromBytes . BS.pack <$> QC.listOf QC.arbitrary) <*> (Downloaded . BS.pack <$> QC.vectorOf 32 QC.arbitrary <*> QC.arbitrary <*> QC.liftArbitrary (T.pack <$> QC.listOf (QC.elements "h:/?=\n%\233")))
 
 -- | A time an entry could be stored at, from the epoch to a long way past
 -- now, so sums and differences with a TTL stay in range for the cases
@@ -72,7 +72,7 @@ genText = T.pack <$> QC.listOf (QC.elements "ab:/1 \n")
 testFetchCacheExpiry :: IO [Bool]
 testFetchCacheExpiry = do
   putStrLn "fetch/cache-expiry"
-  let storedAt time = Entry time Nothing (Downloaded (BS.replicate 32 0) 0)
+  let storedAt time = Entry time Nothing (Downloaded (BS.replicate 32 0) 0 Nothing)
   sequence
     [ runTest "an entry is fresh for exactly the ttl, the second it turns that old included" $
         assertEqual
@@ -122,11 +122,11 @@ testFetchCacheExpiry = do
 testFetchCacheEntries :: IO [Bool]
 testFetchCacheEntries = do
   putStrLn "fetch/cache-entries"
-  let entry = Entry 1700000000 (etagFromBytes "\"abc\"") (Downloaded (BS.replicate 32 7) 1600000000)
+  let entry = Entry 1700000000 (etagFromBytes "\"abc\"") (Downloaded (BS.replicate 32 7) 1600000000 Nothing)
       key = FileKey "https://example.org/a" "a"
       hexOf = TE.encodeUtf8 . bytesToHexText
       -- A file as 'encodeEntry' writes one, whose validator line is given.
-      withValidatorLine line = BS8.unlines ["nova-nix-download-cache 2", "1700000000", hexOf (BS.replicate 32 7), line, "1600000000"]
+      withValidatorLine line = BS8.unlines ["nova-nix-download-cache 2", "1700000000", hexOf (BS.replicate 32 7), line, "1600000000", ""]
   sequence
     [ runTestM "an entry is decoded as it was encoded" . quickCheckPasses $
         QC.forAll genEntry $
@@ -152,7 +152,7 @@ testFetchCacheEntries = do
       runTest "a file of another format is none" $
         assertEqual "magic" Nothing (decodeEntry (BS.drop 1 (encodeEntry entry))),
       runTest "a digest of another length is none" $
-        assertEqual "digest" Nothing (decodeEntry (encodeEntry entry {entryDownloaded = Downloaded (BS.replicate 31 7) 0})),
+        assertEqual "digest" Nothing (decodeEntry (encodeEntry entry {entryDownloaded = Downloaded (BS.replicate 31 7) 0 Nothing})),
       runTest "an entry of the format that says nothing of when the download was last modified is none" $
         assertEqual "earlier" Nothing (decodeEntry (BS8.unlines ["nova-nix-download-cache 1", "1700000000", hexOf (BS.replicate 32 7), hexOf "\"abc\""])),
       runTestM "keys that differ in a part are named differently" . quickCheckPasses $
@@ -203,8 +203,8 @@ testFetchCacheStorage = do
       cache = DownloadCache (root </> "cache") defaultTarballTtl
       key = TarballKey "https://example.org/a.tar.gz"
       directoryKey = FileKey "https://example.org/dir" "dir"
-      entry = Entry 1700000000 Nothing (Downloaded (BS.replicate 32 1) 1600000000)
-      other = Entry 1700000100 (etagFromBytes "W/\"x\"") (Downloaded (BS.replicate 32 2) 0)
+      entry = Entry 1700000000 Nothing (Downloaded (BS.replicate 32 1) 1600000000 Nothing)
+      other = Entry 1700000100 (etagFromBytes "W/\"x\"") (Downloaded (BS.replicate 32 2) 0 (Just "https://example.org/a-1.tar.gz"))
   bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
     sequence
       [ runTestM "an entry that was never stored is none" $

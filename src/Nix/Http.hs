@@ -37,6 +37,7 @@ module Nix.Http
     etagFromBytes,
     etagBytes,
     Provenance (..),
+    immutableLink,
     Delivery (..),
     deliveredBody,
     downloadUrlConditional,
@@ -82,6 +83,7 @@ import Control.Monad (guard, mfilter)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.Char (toLower)
 import Data.Foldable (asum)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
@@ -296,7 +298,9 @@ data Provenance = Provenance
     -- the one before it left out.  Every one of them names the same body.
     pvUrls :: !(NonEmpty Text),
     -- | The @ETag@ of the last response, when it gave one.
-    pvETag :: !(Maybe ETag)
+    pvETag :: !(Maybe ETag),
+    -- | The URL a response said the body stays at ('immutableLink').
+    pvImmutable :: !(Maybe Text)
   }
   deriving (Eq, Show)
 
@@ -333,7 +337,8 @@ downloadUrlConditional timeouts credential held url consume
       request <- withUserAgent . withValidator (fst <$> held) <$> HTTP.parseRequest (T.unpack url)
       withTransferHistory request (maybe id (`presenting` request) credential manager) $ \history -> do
         let response = HTTP.hrFinalResponse history
-        answered response (Provenance (redirectChain url history) (responseETag response))
+            headers = concatMap (HTTP.responseHeaders . snd) (HTTP.hrRedirects history) ++ HTTP.responseHeaders response
+        answered response (Provenance (redirectChain url history) (responseETag response) (immutableLink headers))
     answered response provenance
       | status == HTTP.status200 = fmap (Delivered provenance) <$> consume (HTTP.responseBody response)
       | status == HTTP.status304, Just (_, stored) <- held = pure (Right (NotModified stored provenance))
@@ -352,6 +357,19 @@ withValidator held request = case held of
 -- none when it is absent or empty.
 responseETag :: HTTP.Response body -> Maybe ETag
 responseETag response = lookup hETag (HTTP.responseHeaders response) >>= etagFromBytes . BS8.strip
+
+-- | The URL that the responses of a transfer, given their headers in order,
+-- say the body stays at whatever the URL asked for goes on to serve: that of
+-- the last header @Link: \<URL\>; rel="immutable"@, spelled so but for the
+-- case of its letters.  A store of files that lets its owner set no @Link@
+-- header gives it as @x-amz-meta-link@.
+immutableLink :: [Header] -> Maybe Text
+immutableLink headers = listToMaybe (reverse (mapMaybe (linkOf . BS8.strip . snd) (filter ((`elem` ["Link", "x-amz-meta-link"]) . fst) headers)))
+  where
+    linkOf value = do
+      (target, relation) <- BS8.break (== '>') <$> BS8.stripPrefix "<" value
+      guard (BS8.map toLower relation == ">; rel=\"immutable\"")
+      either (const Nothing) Just (TE.decodeUtf8' target)
 
 -- | Every URL a transfer went through, the first as it was requested.
 -- The client follows a redirect itself, so each one's request is in the
