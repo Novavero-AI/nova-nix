@@ -36,6 +36,7 @@ jobs:
   check-tag:
     name: Check the tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
@@ -77,6 +78,7 @@ jobs:
             name: windows
             ext: zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -263,6 +265,7 @@ jobs:
     name: GitHub release
     needs: [check-tag, package]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -364,6 +367,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: Novavero-AI/install-nova-nix@v1
         with:
@@ -409,6 +413,7 @@ jobs:
     name: Build a package with install-nova-nix@v1
     needs: [check-tag, release]
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
