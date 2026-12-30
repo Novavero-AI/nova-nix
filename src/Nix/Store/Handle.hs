@@ -16,7 +16,9 @@
 -- The lease is this handle's own descriptor, and the OS treats each
 -- descriptor as a separate holder: a process that opens two handles on
 -- one store directory and collects through either waits forever on its
--- own other lease.  One handle per store per process is the rule.
+-- own other lease.  So a process that collects opens one handle on a store
+-- directory.  One that never collects may have more, as @profile upgrade@
+-- has.
 --
 -- == The daemon
 --

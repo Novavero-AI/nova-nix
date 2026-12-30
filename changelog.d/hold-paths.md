@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Store.Ops` exports `holdPaths`, which keeps paths from a collection for as long as a store is open.
