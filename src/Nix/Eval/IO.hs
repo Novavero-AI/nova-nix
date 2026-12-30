@@ -13,7 +13,7 @@
 --
 -- @
 -- withLocalStore logger (defaultBuildConfig storeDir) {bcSubstitution = RefuseSubstitution} $ \\ops ->
---   withEvalSession (SessionSettings unrestrictedPolicy nixPathSearchPath Nothing [] storeDir "/path/to/project" RegionsCollect (ReadOnlySession (localQueries storeDir) ops) logger) $ \\st ->
+--   withEvalSession (SessionSettings unrestrictedPolicy nixPathSearchPath Nothing Map.empty storeDir "/path/to/project" RegionsCollect (ReadOnlySession (localQueries storeDir) ops) logger) $ \\st ->
 --     runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
 -- @
 module Nix.Eval.IO
@@ -316,8 +316,10 @@ import Nix.Fetch.Url (isZipUrl, resolvePseudoUrl, runChecked)
 import Nix.Fetch.WorkTree (Admission (..), WorkTreeFiles (..), WorkTreeNode (..), admission)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry
-  ( RegistryEntry,
+  ( Registries,
+    RegistryKind,
     RegistrySource (..),
+    RegistryUse (..),
     lookupInRegistries,
     readRegistry,
     showInput,
@@ -567,10 +569,10 @@ data EvalState = EvalState
     -- is there ('resolveSearchPathEntry').
     esSearchPathEntries :: !(IORef (Map BS.ByteString (Maybe BS.ByteString))),
     -- | The flake registries a @flake:@ search path entry is looked up in
-    -- ('sessionFlakeRegistries'), and the entries of each read so far, by
-    -- its place among them ('flakeRegistries').
-    esFlakeRegistries :: ![RegistrySource],
-    esRegistryEntries :: !(IORef (Map Int [RegistryEntry])),
+    -- ('sessionFlakeRegistries'), and those read so far
+    -- ('flakeRegistries').
+    esFlakeRegistries :: !(Map RegistryKind RegistrySource),
+    esRegistryEntries :: !(IORef Registries),
     -- | The store paths of the writes a fetcher made, which upstream's
     -- fetchers add to the store in any mode, so a read-only session
     -- reads them where it refuses what evaluation computed.
@@ -655,10 +657,9 @@ data SessionSettings = SessionSettings
     -- 'resolveSearchPathRoots' allows it, as upstream's corepkgs are
     -- always readable.
     sessionCorepkgs :: !(Maybe BS.ByteString),
-    -- | The flake registries a @flake:@ search path entry is looked up in,
-    -- in upstream's order: the user's, the system's, and the global one
+    -- | The flake registries a @flake:@ search path entry is looked up in
     -- ("Nix.Flake.Registry").
-    sessionFlakeRegistries :: ![RegistrySource],
+    sessionFlakeRegistries :: !(Map RegistryKind RegistrySource),
     -- | Where store objects live.
     sessionStoreDir :: !SP.StoreDir,
     -- | The directory relative paths in the evaluated source resolve
@@ -765,12 +766,12 @@ nixPathValue =
 -- the base environment joins, and the search path with it, through
 -- @builtins.nixPath@.
 newEvalStateWith :: Logger -> EvalPolicy -> [Thunk] -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
-newEvalStateWith logger policy searchPaths = newSessionState logger policy searchPaths Nothing []
+newEvalStateWith logger policy searchPaths = newSessionState logger policy searchPaths Nothing Map.empty
 
 -- | 'newEvalStateWith' with the directory of the bundled expressions, if
 -- there is one ('sessionCorepkgs'), and the flake registries
 -- ('sessionFlakeRegistries').
-newSessionState :: Logger -> EvalPolicy -> [Thunk] -> Maybe BS.ByteString -> [RegistrySource] -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
+newSessionState :: Logger -> EvalPolicy -> [Thunk] -> Maybe BS.ByteString -> Map RegistryKind RegistrySource -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
 newSessionState logger policy searchPaths corepkgs registries store storeDir baseDir = do
   registryEntries <- newIORef Map.empty
   cache <- newIORef Map.empty
@@ -1065,13 +1066,14 @@ allowSpellings given = do
 -- libcmd at 2.36.0): the entry's flake reference ('parseFlakeEntry'),
 -- looked up in the flake registries ('lookupInRegistries'), and fetched
 -- into the store, where what is fetched is allowed ('fetchFlakeInput').
+-- The entry is the flake's tree, whatever directory of it holds the flake.
 resolveFlakeEntry :: BS.ByteString -> BS.ByteString -> EvalIO BS.ByteString
 resolveFlakeEntry entry ref = do
   flakeRef <- parseFlakeEntry ref
   registries <- flakeRegistries
   ctx <- flakeInputContext
-  input <- either throwEvalError pure (lookupInRegistries ctx registries (flakeInput flakeRef))
-  TE.encodeUtf8 <$> fetchFlakeInput entry input
+  resolved <- either throwEvalError pure (lookupInRegistries ctx AllRegistries registries flakeRef)
+  TE.encodeUtf8 <$> fetchFlakeInput entry (flakeInput resolved)
 
 -- | What the session reads an input under: its experimental features, and
 -- the host's rules for what a path is.
@@ -1181,8 +1183,8 @@ forgeCommit ctx credential repository input =
     checked = either throwEvalError pure . fst . runChecked
 
 -- | The entries of every flake registry the session names
--- ('sessionFlakeRegistries'), in its order, each read once a session, as
--- upstream reads each once a process (registry.cc).  A registry file is
+-- ('sessionFlakeRegistries'), in their order, each read once a session, as
+-- upstream reads each once a process.  A registry file is
 -- named, and read, by its path with its symlinks followed
 -- ('resolvedRegistryPath'), as upstream reads it: one that is not there
 -- holds none, and one whose status cannot be read fails the lookup; one
@@ -1195,19 +1197,20 @@ forgeCommit ctx credential repository input =
 -- store; a download that fails fails the lookup and is tried again by
 -- the next.  A registry is read past the access checks, as upstream reads
 -- it through the host's accessor.
-flakeRegistries :: EvalIO [[RegistryEntry]]
+flakeRegistries :: EvalIO Registries
 flakeRegistries = do
   st <- EvalIO ask
   ctx <- flakeInputContext
-  forM (zip [0 :: Int ..] (esFlakeRegistries st)) $ \(place, source) -> do
+  flip Map.traverseWithKey (esFlakeRegistries st) $ \kind source -> do
     known <- EvalIO (liftIO (readIORef (esRegistryEntries st)))
-    case Map.lookup place known of
+    case Map.lookup kind known of
       Just entries -> pure entries
       Nothing -> do
         entries <- registryEntries ctx source
-        EvalIO (liftIO (modifyIORef' (esRegistryEntries st) (Map.insert place entries)))
+        EvalIO (liftIO (modifyIORef' (esRegistryEntries st) (Map.insert kind entries)))
         pure entries
   where
+    registryEntries _ (RegistryEntries given) = pure given
     registryEntries ctx (RegistryFile given) = do
       (path, found) <- resolvedRegistryPath given
       -- Bytes that name no file on this host name a registry that is

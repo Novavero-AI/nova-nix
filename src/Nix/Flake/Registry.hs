@@ -3,12 +3,16 @@
 -- flake reference names once every registry has been consulted.
 module Nix.Flake.Registry
   ( -- * Registries
+    RegistryKind (..),
+    Registries,
     RegistrySource (..),
     globalRegistrySource,
     RegistryEntry (..),
+    registryEntry,
     readRegistry,
 
     -- * Lookup
+    RegistryUse (..),
     lookupInRegistries,
     showInput,
   )
@@ -18,8 +22,10 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Int (Int32)
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -27,16 +33,31 @@ import Nix.Eval.Policy (PathRules (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeStrAttr)
 import Nix.Fetch.Input (Input (..), InputContext, Scheme (..), inputFromAttrs, inputToUrlString)
 import Nix.Fetch.Url (bytesToTextLossy, isAbsoluteHostPath, runChecked)
+import Nix.Flake.Ref (FlakeRef (..))
 import Nix.HostPath (hostPathFromBytes)
 import Nix.Json (Json (..), jsonTypeName, parseJsonBytes, refusalText)
 import System.OsPath (OsPath)
 
--- | Where a flake registry is read from.  Upstream consults the user's,
--- then the system's, then the global one the @flake-registry@ setting
--- names (@getRegistries@ in registry.cc), and a caller lists them in that
--- order.
+-- | Which registry an entry is in.  Registries are consulted in this order.
+data RegistryKind
+  = -- | What the command line's flags map, as @--override-flake@ does.
+    FlagRegistry
+  | -- | The user's own.
+    UserRegistry
+  | -- | The machine's.
+    SystemRegistry
+  | -- | The one the @flake-registry@ setting names.
+    GlobalRegistry
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | The entries of each registry there is.
+type Registries = Map RegistryKind [RegistryEntry]
+
+-- | Where the entries of a flake registry come from.
 data RegistrySource
-  = -- | A registry file: the user's, the system's, or a global one the
+  = -- | The entries themselves, as the command line's flags give them.
+    RegistryEntries ![RegistryEntry]
+  | -- | A registry file: the user's, the system's, or a global one the
     -- setting names by an absolute path.  One that is not there holds
     -- no entry.
     RegistryFile !OsPath
@@ -73,6 +94,23 @@ data RegistryEntry = RegistryEntry
   }
   deriving (Eq, Show)
 
+-- | The entry that maps one flake reference to another, as a flag or a
+-- command gives the two.  It maps the first one's input whatever directory
+-- that reference names, and also with a @ref@ or a @rev@ added to it.
+registryEntry :: FlakeRef -> FlakeRef -> RegistryEntry
+registryEntry from to =
+  RegistryEntry
+    { reFrom = flakeInput from,
+      reTo = flakeInput to,
+      reExtraAttrs = Map.fromList [(dirAttr, AttrString (flakeSubdir to)) | not (BS.null (flakeSubdir to))],
+      reExact = False
+    }
+
+-- | The attribute of an entry's target that names the flake's directory in
+-- it, which is no attribute of the input.
+dirAttr :: Text
+dirAttr = "dir"
+
 -- | A registry's entries from its file's bytes, with the warnings reading
 -- them gave, as upstream's @Registry::read@ reads them through nlohmann's
 -- JSON (registry.cc): the document's @version@ (@json.value("version", 0)@,
@@ -106,12 +144,12 @@ readRegistry ctx shown bytes = case parseJsonBytes bytes of
       toAttrs <- jsonToAttrs (Map.findWithDefault JsonNull "to" fields)
       fromAttrs <- jsonToAttrs (Map.findWithDefault JsonNull "from" fields)
       from <- asInput fromAttrs
-      to <- asInput (Map.delete "dir" toAttrs)
+      to <- asInput (Map.delete dirAttr toAttrs)
       exact <- case Map.lookup "exact" fields of
         Nothing -> Right False
         Just (JsonBool b) -> Right b
         Just other -> Left (cannotParse (typeError302 "boolean" other))
-      pure (RegistryEntry from to (Map.filterWithKey (\name _ -> name == "dir") toAttrs) exact)
+      pure (RegistryEntry from to (Map.filterWithKey (\name _ -> name == dirAttr) toAttrs) exact)
     jsonToAttrs value = traverse attrValue (Map.fromList (items value))
     attrValue (JsonInt n) = Right (AttrInt (fromInteger n))
     attrValue (JsonFloat d) = Right (AttrInt (fromInteger (truncate d)))
@@ -173,26 +211,46 @@ items value = case value of
   JsonArray elements -> zip (map (T.pack . show) [0 :: Int ..]) elements
   other -> [("", other)]
 
--- | The input a flake reference's input names once every registry has
--- been consulted, as upstream's @lookupInRegistries@ consults them
--- (registry.cc): the first entry, in registry order, that maps the input
--- replaces it, and the consulting starts again; an entry not marked exact
--- also maps the input with a @ref@ or @rev@ its @from@ lacks, which the
--- replacement then takes, as its scheme takes them.  An input still
--- indirect once no entry maps it is refused, as one replaced more than a
--- hundred times is.  Registries apply to a direct input too.  The @dir@
--- the last replacing entry set aside must be a string, as
--- @FlakeRef::resolve@ reads it; a search path entry uses no @dir@.
-lookupInRegistries :: InputContext -> [[RegistryEntry]] -> Input -> Either Text Input
-lookupInRegistries ctx registries = go (1 :: Int) Map.empty
+-- | Which registries a lookup may use.  A flake's inputs are looked up in
+-- those that are the same for every user of the flake.
+data RegistryUse
+  = -- | Every one, for a reference the user gives.
+    AllRegistries
+  | -- | The command line's flags and the global one, for a reference a flake
+    -- or an expression gives.
+    FlagsAndGlobal
+  | -- | None, where lookups are turned off.
+    NoRegistries
+  deriving (Eq, Show)
+
+-- | The flake a reference names once the registries that may be used have
+-- been consulted: the first entry, in registry order, that maps the
+-- reference's input replaces it, and the consulting starts again; an entry
+-- not marked exact also maps the input with a @ref@ or @rev@ its @from@
+-- lacks, which the replacement then takes, as its scheme takes them.  An
+-- input still indirect once no entry maps it is refused, as one replaced
+-- more than a hundred times is.  Registries apply to a direct input too.
+-- The directory is the one the last replacing entry names, which must be a
+-- string, and the reference's own where that entry names none.  With no
+-- registry to use, a direct reference is itself and an indirect one is
+-- refused.
+lookupInRegistries :: InputContext -> RegistryUse -> Registries -> FlakeRef -> Either Text FlakeRef
+lookupInRegistries ctx use registries reference = case use of
+  AllRegistries -> consulting registries
+  FlagsAndGlobal -> consulting (Map.restrictKeys registries (Set.fromList [FlagRegistry, GlobalRegistry]))
+  NoRegistries
+    | isIndirect (flakeInput reference) -> shown (flakeInput reference) >>= \text -> Left ("'" <> text <> "' is an indirect flake reference, but registry lookups are not allowed")
+    | otherwise -> Right reference
   where
-    go pass extra input
+    consulting consulted = go (concat consulted) (1 :: Int) Map.empty (flakeInput reference)
+    go entries pass extra input
       | pass > 100 = shown input >>= \text -> Left ("cycle detected in flake registry for '" <> text <> "'")
-      | otherwise = case firstMatch input (concat registries) of
-          Just (mapped, extra') -> mapped >>= go (pass + 1) extra'
+      | otherwise = case firstMatch input entries of
+          Just (mapped, setAside) -> mapped >>= go entries (pass + 1) setAside
           Nothing
-            | inputScheme input == Just SchemeIndirect -> shown input >>= \text -> Left ("cannot find flake '" <> text <> "' in the flake registries")
-            | otherwise -> input <$ fst (runChecked (maybeStrAttr "dir" extra))
+            | isIndirect input -> shown input >>= \text -> Left ("cannot find flake '" <> text <> "' in the flake registries")
+            | otherwise -> FlakeRef input . fromMaybe (flakeSubdir reference) <$> fst (runChecked (maybeStrAttr dirAttr extra))
+    isIndirect input = inputScheme input == Just SchemeIndirect
     firstMatch _ [] = Nothing
     firstMatch input (entry : rest)
       | reExact entry = if reFrom entry == input then Just (Right (reTo entry), reExtraAttrs entry) else firstMatch input rest
