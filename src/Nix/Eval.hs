@@ -5297,7 +5297,8 @@ compareIndexEntry path settings attributes entry = do
   node <- workTreeNode path (iePath entry)
   outcome <- case entryComparison settings entry node of
     Decided state -> pure (Settled state)
-    StoredTarget target -> pure (Settled (storedAs target))
+    -- git stores and reads a Windows link's target with slashes.
+    StoredTarget target -> pure (Settled (storedAs (narLinkTarget hostNarTargets target)))
     StoredFile -> Settled . storedAs <$> workTreeFile path (iePath entry)
     StoredCleaned -> do
       let rules = cleaning (wsLines settings) (Map.findWithDefault unspecifiedAttributes (iePath entry) attributes)
