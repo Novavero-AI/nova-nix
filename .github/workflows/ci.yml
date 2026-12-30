@@ -5142,8 +5142,8 @@ jobs:
       # under a drive root takes the root's, which lets every signed-in
       # user modify it.  The store's grants full control to this user,
       # SYSTEM and Administrators and read and execute to Users, as
-      # install-nova-nix's does on C:\nix; the parent's, made at the drive
-      # root as C:\nix is without the installer, grants the same with
+      # self install's does on C:\nix; the parent's, made at the drive
+      # root as C:\nix is without an install, grants the same with
       # Users' read and execute on the parent itself alone, which lets a
       # build resolve a path below it; and a build directory's grants full
       # control to this user alone, each passed down (OI)(CI) but Users'
@@ -5911,22 +5911,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The installer the README points users to, at one of its releases.
-      - name: Check out install-nova-nix
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Novavero-AI/install-nova-nix
-          ref: 40a518b5c457f08288fe238b81e3d12140177417 # v1.9.2
-          path: install-nova-nix
-
-      # The store as the installer and its action set it up: /nix given to
-      # the runner's user on Linux, and on macOS, whose root volume is
-      # read-only, an APFS volume of its own mounted at /nix without a
-      # restart.  No runner image carries upstream Nix, whose database
-      # would make nova-nix refuse the store.
-      - name: Set up /nix/store
-        run: sh install-nova-nix/install.sh --store-only
-
       # GHC as the Build job sets it up, for the reasons given there.
       - name: Use the Command Line Tools linker
         if: runner.os == 'macOS'
@@ -5963,6 +5947,13 @@ jobs:
       # fetchurl.nix.
       - name: Install nova-nix and its sandbox helper
         run: cabal install exe:nova-nix exe:nova-nix-sandbox --install-method=copy --installdir="$RUNNER_TEMP/bin" --overwrite-policy=always
+
+      # /nix given to the runner's user on Linux, and on macOS, whose root
+      # volume is read-only, an APFS volume of its own mounted at /nix without
+      # a restart.  No runner image carries upstream Nix, whose database would
+      # make nova-nix refuse the store.
+      - name: Set up /nix/store
+        run: '"$RUNNER_TEMP/bin/nova-nix" self install --store-only --yes'
 
       - name: Drop the apt sources nothing here installs from (Linux)
         if: runner.os == 'Linux'
@@ -6323,7 +6314,8 @@ jobs:
           name: stage0-nova-nix
           path: ${{ runner.temp }}
 
-      # The installer the README points users to, at one of its releases.
+      # The last version of the installer that installed nova-nix by itself,
+      # whose installs a release takes over, upgrades and removes.
       - name: Check out install-nova-nix
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
