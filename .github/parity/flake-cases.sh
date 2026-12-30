@@ -886,19 +886,16 @@ lookupCases() {
   lookup value "a lookup of a GitHub repository of the NAR hash given" "$forge?narHash=$(encoded "$githubHash")"
   # Neither side holds a revision to the hash its reference gives.
   lookup value "a lookup of a revision of another NAR hash" "git+file://$repo?rev=$rev&narHash=$wrong"
-  # The status is a bug of nova-nix's: a hash that differs has one of its
-  # own, 102, and nova-nix ends the lookup with that of any error.
-  apart "102:$(mismatch "$archive?narHash=$wrong" "$archiveHash")" "1:$(mismatch "$archive?narHash=$wrong" "$archiveHash")" \
-    lookup meant "a lookup of a tarball of another NAR hash" "$archive?narHash=$wrong"
+  lookup refused "a lookup of a tarball of another NAR hash" "$archive?narHash=$wrong"
   # Releases from 2.34.9 on do not hold these three to the hash.  nova-nix
   # does as they do for a path, and still holds a forge's archive, and a Git
   # repository to the hash a registry gives it.
   if upstreamAtLeast 2.34.9; then
     lookup value "a lookup of a path of another NAR hash" "path:$tree?narHash=$wrong"
-    apart '0:"/nix/store/' "1:$(mismatch "$forge?narHash=$wrong" "$githubHash")" \
+    apart '0:"/nix/store/' "102:$(mismatch "$forge?narHash=$wrong" "$githubHash")" \
       lookup meant "a lookup of a GitHub repository of another NAR hash" "$forge?narHash=$wrong"
     printf '{"flakes":[{"from":{"id":"held","type":"indirect"},"to":{"narHash":"%s","ref":"main","rev":"%s","type":"git","url":"file://%s"}}],"version":2}\n' "$wrongHash" "$rev" "$repo" >"$fixture/held.json"
-    apart '0:"/nix/store/' "1:$(mismatch "git+file://$repo?ref=main&rev=$rev" "$repoHash")" \
+    apart '0:"/nix/store/' "102:$(mismatch "git+file://$repo?ref=main&rev=$rev" "$repoHash")" \
       withConfig "flake-registry = $fixture/held.json" lookup meant "a lookup of a flake ID the registry maps to a revision of another NAR hash" held
   fi
   echo

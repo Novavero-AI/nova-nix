@@ -595,7 +595,7 @@ testFlakeRegistry = do
           resolved <- lookupInRegistries flakesOn AllRegistries (Map.singleton FlagRegistry [registryEntry source target]) source
           pure (resolved, if BS.null (flakeSubdir target) then target {flakeSubdir = flakeSubdir source} else target)
      in fmap (uncurry (==)) looked == Right True
-  searchPathRefusal <- traverse searchPathFlake (sequenceA [mapping "probe" "hg+https://flags.invalid/r", mapping "probe" "hg+https://user.invalid/r"])
+  searchPathRefusal <- traverse searchPathFlake (sequenceA [mapping "probe" "path:flags", mapping "probe" "path:user"])
   let pathTo dir = "{\"type\":\"path\",\"path\":\"" <> dir <> "\"}"
       toA = registryJson [mapsId "foo" (pathTo "/a")]
       cannotParse reason = "cannot parse flake registry 'r': " <> reason
@@ -666,7 +666,7 @@ testFlakeRegistry = do
       runTest "a search path entry's flake is looked up among the flags' entries before the user's" $
         assertEqual
           "refusal"
-          (Right (Left "search path entry 'flake:probe' names the flake 'hg+https://flags.invalid/r', which nova-nix does not fetch"))
+          (Right (Left "cannot fetch input 'path:flags' because it uses a relative path"))
           searchPathRefusal,
       runTest "a document's version is read as nlohmann reads json.value(\"version\", 0) into a C int, and must be 2" $
         assertEqual

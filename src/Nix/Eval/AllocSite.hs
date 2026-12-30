@@ -112,8 +112,8 @@ data SetSite
     SetFromTOML
   | -- | @readDir@.
     SetReadDir
-  | -- | @fetchGit@.
-    SetFetchGit
+  | -- | What describes a fetched tree, as @fetchGit@ gives it.
+    SetFetchedTree
   | -- | @parseFlakeRef@.
     SetParseFlakeRef
   | -- | @derivationStrict@.
@@ -150,7 +150,7 @@ setSiteName site = case site of
   SetFromJSON -> "fromJSON"
   SetFromTOML -> "fromTOML"
   SetReadDir -> "readDir"
-  SetFetchGit -> "fetchGit"
+  SetFetchedTree -> "fetchedTree"
   SetParseFlakeRef -> "parseFlakeRef"
   SetDerivationStrict -> "derivationStrict"
   SetPosition -> "position"

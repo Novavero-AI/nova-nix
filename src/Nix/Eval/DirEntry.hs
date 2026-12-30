@@ -21,6 +21,7 @@ module Nix.Eval.DirEntry
     classifyPath,
     NodeKind (..),
     classifyNode,
+    nodeModified,
     entryIsLink,
   )
 where
@@ -30,6 +31,7 @@ import Control.Exception (catchJust, throwIO, try)
 #else
 import Control.Exception (bracket, catchJust, throwIO, try)
 #endif
+import Data.Int (Int64)
 import Data.Text (Text)
 import Nix.Eval.SourceError (absentPath, refusedSearch)
 import qualified System.Directory as Dir
@@ -38,6 +40,7 @@ import System.OsPath (OsPath)
 #if defined(mingw32_HOST_OS)
 import Data.Bits ((.&.))
 import Data.Maybe (fromMaybe)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Foreign.C.String (CString, CWString, peekCString, withCWString)
 import Foreign.C.Types (CULong (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -51,10 +54,11 @@ import qualified System.OsPath as OP
 import System.Win32.File (fILE_ATTRIBUTE_REPARSE_POINT)
 import System.Win32.Types (ErrCode, failWith)
 #else
+import Foreign.C.Types (CTime (..))
 import qualified System.Directory.OsPath as OsDir
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Directory.Internals (DirType, dirEntName, dirEntType, isBlockDeviceType, isCharacterDeviceType, isDirectoryType, isNamedPipeType, isRegularFileType, isSocketType, isSymbolicLinkType, readDirStreamWith)
-import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink)
+import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTime)
 import System.Posix.Internals (peekFilePath)
 #endif
 
@@ -168,6 +172,21 @@ classifyNode fp = nodeKind <$> getSymbolicLinkStatus fp
       | isDirectory status = DirectoryNode
       | isSymbolicLink status = SymlinkNode
       | otherwise = OtherNode
+#endif
+
+-- | When the node at a path was last modified, in seconds since the epoch,
+-- by an lstat of it.  The directory package reads the time of what a link
+-- leads to, so on Windows a link has none here, which is the epoch.
+nodeModified :: FilePath -> IO Int64
+#if defined(mingw32_HOST_OS)
+nodeModified fp =
+  Dir.pathIsSymbolicLink fp >>= \case
+    True -> pure 0
+    False -> floor . utcTimeToPOSIXSeconds <$> Dir.getModificationTime fp
+#else
+nodeModified fp = seconds . modificationTime <$> getSymbolicLinkStatus fp
+  where
+    seconds (CTime since) = fromIntegral since
 #endif
 
 -- | Whether an entry is at a host path and whether it is a link, by an

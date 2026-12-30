@@ -14,6 +14,7 @@ module Nix.Flake.Registry
     -- * Lookup
     RegistryUse (..),
     lookupInRegistries,
+    lookupNotAllowed,
     showInput,
   )
 where
@@ -223,6 +224,11 @@ data RegistryUse
     NoRegistries
   deriving (Eq, Show)
 
+-- | The refusal of a reference, shown as its URL, that only a registry could
+-- say the flake of, where no registry may be used.
+lookupNotAllowed :: Text -> Text
+lookupNotAllowed shown = "'" <> shown <> "' is an indirect flake reference, but registry lookups are not allowed"
+
 -- | The flake a reference names once the registries that may be used have
 -- been consulted: the first entry, in registry order, that maps the
 -- reference's input replaces it, and the consulting starts again; an entry
@@ -239,7 +245,7 @@ lookupInRegistries ctx use registries reference = case use of
   AllRegistries -> consulting registries
   FlagsAndGlobal -> consulting (Map.restrictKeys registries (Set.fromList [FlagRegistry, GlobalRegistry]))
   NoRegistries
-    | isIndirect (flakeInput reference) -> shown (flakeInput reference) >>= \text -> Left ("'" <> text <> "' is an indirect flake reference, but registry lookups are not allowed")
+    | isIndirect (flakeInput reference) -> shown (flakeInput reference) >>= Left . lookupNotAllowed
     | otherwise -> Right reference
   where
     consulting consulted = go (concat consulted) (1 :: Int) Map.empty (flakeInput reference)

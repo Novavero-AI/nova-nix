@@ -117,6 +117,7 @@ module Test.Eval
     testGitSubmoduleRules,
     testForgeRules,
     testForgeFlakeIO,
+    testLockedInputsIO,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -209,6 +210,7 @@ import Control.Monad
   )
 import Control.Monad.State.Strict (State, modify', runState)
 import DaemonLink (isolatedStoreEnvironment)
+import qualified Data.Bifunctor as Bifunctor
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
@@ -234,7 +236,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import qualified Data.Text.Read as TR
 import qualified Data.Time.Clock as Clock
-import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Data.Void (Void, absurd)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
@@ -294,6 +296,8 @@ import Nix.Eval
     evalParsed,
     evaluated,
     fetchCacheKey,
+    fetchGitTree,
+    fetchInput,
     force,
     gitFetchUrl,
     gitRemote,
@@ -500,6 +504,7 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
 import Nix.Expr.Types
+import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Cache (DownloadCache (..), Downloaded (..), Entry (..), Key (..), recordEntry)
 import Nix.Fetch.FileUrl
   ( FileRead (..),
@@ -8852,12 +8857,12 @@ testSearchPathEntriesIO = do
           "URL 'github:' is invalid"
           (withFlakes "builtins.findFile [ { path = \"flake:github:\"; } ] \"foo\""),
         refusedWith
-          "a flake: entry naming a flake nova-nix does not fetch is refused, naming the entry and the flake"
-          "search path entry 'flake:hg+https://nova-nix.invalid/repo' names the flake 'hg+https://nova-nix.invalid/repo', which nova-nix does not fetch"
+          "a flake: entry naming a Mercurial flake is refused"
+          "nova-nix does not fetch Mercurial repositories"
           (withFlakes "builtins.findFile [ { path = \"flake:hg+https://nova-nix.invalid/repo\"; } ] \"foo\""),
         refusedWith
-          "a flake: entry naming a Git flake by an attribute nova-nix does not implement is refused, naming the flake"
-          "nova-nix does not implement the git attribute 'lfs' of 'git+https://nova-nix.invalid/repo?lfs=1'"
+          "a flake: entry naming a Git flake by an attribute nova-nix does not implement is refused"
+          "nova-nix does not implement the git attribute 'lfs'"
           (withFlakes "builtins.findFile [ { path = \"flake:git+https://nova-nix.invalid/repo?lfs=1\"; } ] \"foo\""),
         runTestIO
           "a flake: entry no lookup reaches is not read"
@@ -9875,10 +9880,14 @@ testBatchF = do
       -- unknown name after it is the one refused.
       runTest "fetchGit passes over __final when it refuses an unknown name" $
         assertEvalError "fetchGit-final" "builtins.fetchGit { url = \"https://example.org/r.git\"; __final = true; fetchGitFinalZ = 1; }" "input attribute 'fetchGitFinalZ' not supported by scheme 'git'",
-      runTest "fetchGit refuses a git attribute it does not implement" $
-        assertEvalError "fetchGit-lfs" "builtins.fetchGit { url = \"https://example.org/r.git\"; lfs = true; }" "nova-nix does not implement the git attribute 'lfs' of 'git+https://example.org/r.git?exportIgnore=1&lfs=1'"
-          `andThen` assertEvalError "fetchGit-lfs-off" "builtins.fetchGit { url = \"https://example.org/r.git\"; lfs = false; narHash = \"x\"; }" "hash 'x' is not SRI"
-          `andThen` assertEvalError "fetchGit-dirtyRev" "builtins.fetchGit { url = \"https://example.org/r.git\"; dirtyRev = false; }" "nova-nix does not implement the git attribute 'dirtyRev' of 'git+https://example.org/r.git?exportIgnore=1'",
+      runTestM "fetchGit refuses a git attribute it does not implement, unless it is a flag that is off" $ do
+        let fetched extra = evalNixIOTraced "." ("builtins.fetchGit { url = \"https://example.org/r.git\"; " <> extra <> "}")
+            refused = either id (evalFailed [] . T.pack . show)
+        on <- refused <$> fetched "lfs = true; "
+        off <- refused <$> fetched "lfs = false; narHash = \"x\"; "
+        pure $
+          assertEqual "on" (EvalFailure ["while fetching the input 'git+https://example.org/r.git?exportIgnore=1&lfs=1'"] "nova-nix does not implement the git attribute 'lfs'" ordinaryFailureStatus) on
+            `andThen` assertEqual "off" (EvalFailure ["while fetching the input 'git+https://example.org/r.git?exportIgnore=1'"] "hash 'x' is not SRI" ordinaryFailureStatus) off,
       -- The input is read from the attributes fetchTree collects, with
       -- the exportIgnore fetchGit adds, as the git scheme reads one
       -- (fetchers.cc, git.cc at 2.36.0).
@@ -11430,13 +11439,14 @@ testFetchCache = do
           (fetchCacheKey "https://example.com/r" "source" "abc" True True)
           (fetchCacheKey "https://example.com/r" "source" "abc" True True),
       runTest "an entry round-trips through encode and decode" $
-        assertEqual "decode . encode" (Just sampleFetchCache) (decodeFetchCache (encodeFetchCache sampleFetchCache)),
+        let samples = [sampleFetchCache, sampleFetchCache {fcDefaultRef = Just "refs/heads/\xff"}]
+         in assertEqual "decode . encode" (map Just samples) (map (decodeFetchCache . encodeFetchCache) samples),
       runTest "a torn entry decodes to nothing" $
         let whole = encodeFetchCache sampleFetchCache
             -- Every prefix, so the cut lands in each field in turn.  The
             -- last field is the one that matters: a cut before it leaves
-            -- fewer than five lines and is rejected on shape alone, while
-            -- a cut inside narHash still leaves five.
+            -- fewer than six lines and is rejected on shape alone, while
+            -- a cut inside narHash still leaves six.
             torn = [T.take n whole | n <- [0 .. T.length whole - 1]]
          in assertEqual "prefixes that decoded" [] (filter (isJust . decodeFetchCache) torn),
       runTest "a non-decimal count is not an entry" $
@@ -11458,7 +11468,7 @@ testFetchCache = do
               [ ("outPath", storePathStringValue sampleStorePath),
                 ("rev", mkStr (fcRev sampleFetchCache)),
                 ("revCount", VInt 1234),
-                ("narHash", mkStr ("sha256-" <> fcNarHash sampleFetchCache))
+                ("narHash", mkStr ("sha256-" <> B64.encode (fcNarHash sampleFetchCache)))
               ]
               <$> fetchGitFields val ["outPath", "rev", "revCount", "narHash"],
       -- The guard on the hit, on the axis that matters.  doesPathExist is
@@ -11487,21 +11497,16 @@ testFetchCache = do
         assertEqual
           "narHash"
           [Nothing, Nothing, Nothing]
-          ( map
-              (decodeFetchCache . encodeFetchCache)
-              [ sampleFetchCache {fcNarHash = T.take 43 (fcNarHash sampleFetchCache)},
-                sampleFetchCache {fcNarHash = T.replicate 44 "="},
-                sampleFetchCache {fcNarHash = T.take 43 (fcNarHash sampleFetchCache) <> "A"}
-              ]
-          )
+          (map (decodeFetchCache . replaceHash (encodeFetchCache sampleFetchCache)) [T.replicate 43 "A" <> "A", T.replicate 44 "=", "AAAA"])
     ]
   where
     -- Swap the encoded revCount line, which encodeFetchCache cannot
     -- produce: the field is an Integer on the way in.
     replaceCount encoded replacement = case T.splitOn "\n" encoded of
-      [storePath, rev, _, lastModified, narHash] ->
-        T.intercalate "\n" [storePath, rev, replacement, lastModified, narHash]
+      storePath : rev : _ : rest -> T.intercalate "\n" (storePath : rev : replacement : rest)
       _ -> encoded
+    -- Swap the hash's line, the last, for one that is no hash.
+    replaceHash encoded replacement = fst (T.breakOnEnd "\n" encoded) <> replacement
 
 -- | A stub store whose cache is warm for 'evalWarmFetchGit'\'s fetch, and
 -- which will adopt exactly the given store paths.
@@ -11546,7 +11551,8 @@ sampleFetchCache =
       fcRev = T.replicate 40 "b",
       fcRevCount = 1234,
       fcLastModified = 1700000000,
-      fcNarHash = T.replicate 43 "A" <> "="
+      fcDefaultRef = Nothing,
+      fcNarHash = BS.replicate 32 0
     }
 
 testFetchGitTransport :: IO [Bool]
@@ -11577,28 +11583,28 @@ testFetchGitTransport = do
       runTest "scheme match is case-insensitive" $
         assertEqual "upper" (Right "HTTPS://example.com/r") (checkGitUrl "HTTPS://example.com/r"),
       runTest "an unknown scheme is rejected" $
-        assertEqual "hg" (Left "builtins.fetchGit: transport 'hg' is not allowed in url: hg://example.com/repo") (checkGitUrl "hg://example.com/repo")
-          `andThen` assertEqual "ftp" (Left "builtins.fetchGit: transport 'ftp' is not allowed in url: ftp://example.com/repo") (checkGitUrl "ftp://example.com/repo"),
+        assertEqual "hg" (Left "transport 'hg' is not allowed in url: hg://example.com/repo") (checkGitUrl "hg://example.com/repo")
+          `andThen` assertEqual "ftp" (Left "transport 'ftp' is not allowed in url: ftp://example.com/repo") (checkGitUrl "ftp://example.com/repo"),
       -- A helper's syntax parses as a URL whose scheme is the helper's
       -- name, an allowed scheme's included, and git would run that
       -- helper: it is refused, named by what precedes its address.
       runTest "helper transports are rejected" $
         assertEqual
           "helpers"
-          [ Left "builtins.fetchGit: transport 'ext::file' is not allowed in url: ext::file:///x",
-            Left "builtins.fetchGit: transport 'http' is not allowed in url: http::x",
-            Left "builtins.fetchGit: transport 'https::http' is not allowed in url: https::http://h/r",
-            Left "builtins.fetchGit: transport 'ssh' is not allowed in url: ssh::x",
-            Left "builtins.fetchGit: transport 'git' is not allowed in url: git::x",
-            Left "builtins.fetchGit: transport '' is not allowed in url: ::x",
-            Left "builtins.fetchGit: transport 'fd' is not allowed in url: fd::17",
-            Left "builtins.fetchGit: transport 'my-helper_2' is not allowed in url: my-helper_2::payload"
+          [ Left "transport 'ext::file' is not allowed in url: ext::file:///x",
+            Left "transport 'http' is not allowed in url: http::x",
+            Left "transport 'https::http' is not allowed in url: https::http://h/r",
+            Left "transport 'ssh' is not allowed in url: ssh::x",
+            Left "transport 'git' is not allowed in url: git::x",
+            Left "transport '' is not allowed in url: ::x",
+            Left "transport 'fd' is not allowed in url: fd::17",
+            Left "transport 'my-helper_2' is not allowed in url: my-helper_2::payload"
           ]
           (map checkGitUrl ["ext::file:///x", "http::x", "https::http://h/r", "ssh::x", "git::x", "::x", "fd::17", "my-helper_2::payload"]),
       runTestM "fetchGit refuses a helper named as an allowed scheme before git runs" $ do
         outcome <- evalNixIO "." "builtins.fetchGit \"https::file:///nova-nix-test-no-such-repo\""
         pure $ case outcome of
-          Left err -> assertEqual "helper" "builtins.fetchGit: transport 'https::file' is not allowed in url: https::file:///nova-nix-test-no-such-repo" err
+          Left err -> assertEqual "helper" "transport 'https::file' is not allowed in url: https::file:///nova-nix-test-no-such-repo" err
           Right _ -> Fail "helper transport url evaluated",
       -- fixGitURL reads a helper's syntax with no :// after it, as
       -- ext::printf x is, as an SCP-style URL (url.cc at 2.36.0), so that
@@ -11618,15 +11624,17 @@ testFetchGitTransport = do
                 "-o",
                 "--exec=sh",
                 "",
+                "-dash/in/front",
                 "branch with spaces",
-                "semi;colon",
+                "colon:ed",
+                "up..down",
                 "back\\slash"
               ]
          in case [ref | ref <- rejected, either (const False) (const True) (checkGitRef ref)] of
               [] -> Pass
               slipped -> Fail ("refs accepted: " <> T.pack (show slipped)),
       runTest "ordinary ref names are accepted" $
-        let accepted = ["main", "HEAD", "release/1.0", "v2.3.4", "user/topic-1", "@", "a+b"]
+        let accepted = ["main", "HEAD", "release/1.0", "v2.3.4", "user/topic-1", "@one", "a+b", "a#b", "+plus", "semi;colon", "na\239ve", "in/-dash"]
          in case [ref | ref <- accepted, either (const True) (const False) (checkGitRef ref)] of
               [] -> Pass
               refused -> Fail ("refs refused: " <> T.pack (show refused)),
@@ -11885,9 +11893,15 @@ testFetchGitPins = do
       bareDir = tmpBase </> "nova-nix-test-pins-bare"
       misnamedDir = tmpBase </> "nova-nix-test-pins-misnamed"
       linkedDir = tmpBase </> "nova-nix-test-pins-linked"
+      namedDir = tmpBase </> "nova-nix-test-pins-named"
+      shallowDir = tmpBase </> "nova-nix-test-pins-shallow"
+      taggedDir = tmpBase </> "nova-nix-test-pins-tagged"
       cacheHome = tmpBase </> "nova-nix-test-pins-cache"
       nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
       urlText = nixEscape repoDir
+      -- A repository as messages name it, by the path the fetch reads,
+      -- which a file URL spells with forward slashes.
+      named dir = T.replace "\\" "/" (T.pack dir)
       -- The repository's file URL, its path encoded as fixGitURL encodes
       -- one.
       fileUrl = bytesText (Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack repoDir))) Map.empty ""))
@@ -11904,6 +11918,9 @@ testFetchGitPins = do
   forceRemoveIfExists bareDir
   forceRemoveIfExists misnamedDir
   forceRemoveIfExists linkedDir
+  forceRemoveIfExists namedDir
+  forceRemoveIfExists shallowDir
+  forceRemoveIfExists taggedDir
   forceRemoveIfExists cacheHome
   savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
   setEnv "XDG_CACHE_HOME" cacheHome
@@ -11984,13 +12001,13 @@ testFetchGitPins = do
         runTestM "a mismatched narHash pin is an error naming the input" $ case shas of
           (sha : _) -> do
             let pin = "sha256-" <> T.replicate 43 "A" <> "="
-            outcome <- fetchWith ("rev = \"" <> sha <> "\"; narHash = \"" <> pin <> "\"; ")
-            pure $ case outcome of
-              Left err
+            outcome <- evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; rev = \"" <> sha <> "\"; narHash = \"" <> pin <> "\"; }")
+            pure $ case Bifunctor.first (\failure -> (failureTrace failure, failureStatus failure, failureMessage failure)) outcome of
+              Left ([], 102, err)
                 | ("NAR hash mismatch in input 'git+" <> fileUrl <> "?exportIgnore=1&rev=" <> sha <> "', expected 'sha256-") `T.isPrefixOf` err,
                   ("' but got '" <> pin <> "'") `T.isSuffixOf` err ->
                     Pass
-                | otherwise -> Fail ("wrong error: " <> err)
+              Left other -> Fail ("wrong error: " <> T.pack (show other))
               Right _ -> Fail "a bogus narHash pin was silently ignored"
           [] -> pure (Fail "fixture returned no commits"),
         -- The NAR hash is read under upstream's line naming the input, and
@@ -12202,16 +12219,89 @@ testFetchGitPins = do
               either (Fail . ("the plain fetch failed: " <>)) (const Pass) honest
                 `andThen` assertEqual "tree" honest misnamed
           [] -> pure (Fail "fixture returned no commits"),
+        -- A ref may be any name Git takes for one, whatever git's command
+        -- line would make of it: a plus sign first in what a fetch asks for
+        -- is no part of a name there, and tag is a word of its own.
+        runTestM "fetchGit fetches a branch whatever characters its name has" $ do
+          let names = ["a#b", "+plus", "tag", "semi;colon", "in/-dash"] :: [Text]
+          forM_ names $ \name -> fixtureGit repoDir ["update-ref", "refs/heads/" <> T.unpack name, T.unpack sideSha]
+          _ <- fixtureGit tmpBase ["clone", "--quiet", "--mirror", "--", repoDir, namedDir]
+          let revOf dir extra name = factsAt dir ("ref = \"" <> name <> "\"; " <> extra) ["rev"]
+          inPlace <- traverse (revOf repoDir "") names
+          amongAll <- traverse (revOf repoDir "allRefs = true; ") names
+          fetched <- traverse (revOf namedDir "") names
+          forM_ names $ \name -> fixtureGit repoDir ["update-ref", "-d", "refs/heads/" <> T.unpack name]
+          let side = replicate (length names) (Right [("rev", mkStr sideSha)])
+          pure $
+            assertEqual "in place" side inPlace
+              `andThen` assertEqual "with every ref" side amongAll
+              `andThen` assertEqual "fetched" side fetched,
+        runTestM "a ref that starts with a dash is refused and never reaches git" $ do
+          outcome <- evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; ref = \"--upload-pack=touch/pwned\"; }")
+          pure $ case outcome of
+            Left failure -> assertEqual "message" "invalid Git branch/tag name '--upload-pack=touch/pwned'" (failureMessage failure)
+            Right val -> Fail ("expected a refusal, got " <> T.pack (show val)),
+        runTestM "a ref and a revision a repository read in place has not are refused in the words of upstream's git library" $ do
+          let absent = T.replicate 40 "1"
+              refused extra = either failureMessage (T.pack . show) <$> evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; " <> extra <> "}")
+          ref <- refused "ref = \"absent\"; "
+          rev <- refused ("rev = \"" <> absent <> "\"; ")
+          pure $
+            assertEqual "ref" "resolving Git reference 'absent': revspec 'absent' not found (libgit2 error code = 4)" ref
+              `andThen` assertEqual "rev" ("getting Git object '" <> absent <> "': object not found - no match for id (" <> absent <> ") (libgit2 error code = 9)") rev,
+        runTestM "a revision that is the object of an annotated tag is the commit it tags" $ do
+          _ <- fixtureGit repoDir ["tag", "--annotate", "-m", "tagged", "tagged", "side"]
+          tag <- fixtureGit repoDir ["rev-parse", "tagged"]
+          let treeOf dir rev = factsAt dir ("rev = \"" <> rev <> "\"; ") ["narHash", "revCount", "lastModified"]
+          -- One repository is read where it is, and the other fetched from.
+          _ <- fixtureGit tmpBase ["clone", "--quiet", "--bare", "--", repoDir, taggedDir]
+          commits <- traverse (`treeOf` sideSha) [repoDir, taggedDir]
+          tags <- traverse (`treeOf` tag) [repoDir, taggedDir]
+          pure (assertEqual "tagged" True (tag /= sideSha) `andThen` assertEqual "read" (replicate 2 True) (map isRight commits) `andThen` assertEqual "trees" commits tags),
+        -- A shallow clone has not all of a commit's history, so its count
+        -- would be the clone's depth.
+        runTestM "fetchGit of a shallow clone gives its tree, and fails for its revCount alone" $ do
+          _ <- fixtureGit repoDir ["checkout", "-q", "side"]
+          _ <- fixtureGit tmpBase ["clone", "--quiet", "--depth", "1", "--", "file://" <> repoDir, shallowDir]
+          _ <- fixtureGit repoDir ["checkout", "-q", T.unpack baseBranch]
+          let asked extra which = void . Bifunctor.first failureMessage <$> evalNixIOTraced "." ("let r = builtins.fetchGit { url = \"" <> nixEscape shallowDir <> "\"; " <> extra <> "}; in builtins.tryEval " <> which)
+              refusal = Left ("'" <> named shallowDir <> "' is a shallow Git repository, so 'revCount' is not available")
+              askedEach extra = traverse (asked extra) ["(r.outPath + r.rev)", "r.revCount"]
+          workTree <- askedEach ""
+          commit <- askedEach "ref = \"side\"; "
+          pinned <- askedEach ("rev = \"" <> sideSha <> "\"; ")
+          asShallow <- askedEach "shallow = true; "
+          given <- factsAt shallowDir ("rev = \"" <> sideSha <> "\"; revCount = 7; ") ["revCount"]
+          pure $
+            assertEqual "a work tree" [Right (), refusal] workTree
+              `andThen` assertEqual "a ref" [Right (), refusal] commit
+              `andThen` assertEqual "a revision" [Right (), refusal] pinned
+              `andThen` assertEqual "fetched as shallow" [Right (), Right ()] asShallow
+              `andThen` assertEqual "a count given" (Right [("revCount", VInt 7)]) given,
+        runTestM "the short revision of a dirty tree is given beside the long one alone" $ do
+          let dirtyFacts extra = factsAt repoDir extra ["dirtyRev", "dirtyShortRev"]
+          short <- dirtyFacts "dirtyShortRev = \"b\"; "
+          both <- dirtyFacts "dirtyRev = \"a\"; dirtyShortRev = \"b\"; "
+          pure (assertEqual "alone" (Right []) short `andThen` assertEqual "both" (Right [("dirtyRev", mkStr "a"), ("dirtyShortRev", mkStr "b")]) both),
+        runTestM "an input fetched twice in an evaluation is fetched once" $ do
+          BS.writeFile (repoDir </> "a.txt") "changed\n"
+          warnings <- newIORef []
+          st <- newEvalStateWith (textLogger (\_ message -> modifyIORef' warnings (message :)) (const (pure ()))) unrestrictedPolicy [] (testSessionStore (StoreDir tmpStore)) (StoreDir tmpStore) "."
+          outcome <- evalNixIOIn st "." ("let fetched = _: (builtins.fetchGit \"" <> urlText <> "\").narHash; in fetched 1 == fetched 2")
+          BS.writeFile (repoDir </> "a.txt") "one\n"
+          warned <- readIORef warnings
+          pure (assertEqual "the same tree, warned of once" (Right (VBool True), ["warning: Git tree '" <> named repoDir <> "' is dirty"]) (outcome, warned)),
         -- A ref makes the fetch clone, as a work tree's would not, so the
         -- clone's own fetch is what fails.
         runTestM "a failing fetch leaves no scratch clone behind" $ do
           before <- filter ("nova-nix-fetchgit-" `T.isPrefixOf`) . map T.pack <$> Dir.listDirectory tmpBase
-          outcome <- evalHere ("builtins.fetchGit { url = \"" <> urlText <> "-no-such-repo\"; ref = \"main\"; }")
+          -- A directory that is there and holds no .git is one git fetches.
+          outcome <- evalHere ("builtins.fetchGit { url = \"" <> nixEscape cacheHome <> "\"; ref = \"main\"; }")
           after <- filter ("nova-nix-fetchgit-" `T.isPrefixOf`) . map T.pack <$> Dir.listDirectory tmpBase
           pure $ case outcome of
             Right _ -> Fail "a fetch of a missing repo succeeded"
             Left err
-              | not ("git fetch" `T.isInfixOf` err) -> Fail ("the fetch failed before it cloned: " <> err)
+              | not ("Failed to fetch git repository" `T.isPrefixOf` err) -> Fail ("the fetch failed before it cloned: " <> err)
               | length after == length before -> Pass
               | otherwise -> Fail ("scratch clones leaked: " <> T.pack (show (length after - length before)))
       ]
@@ -12221,6 +12311,9 @@ testFetchGitPins = do
   forceRemoveIfExists bareDir
   forceRemoveIfExists misnamedDir
   forceRemoveIfExists linkedDir
+  forceRemoveIfExists namedDir
+  forceRemoveIfExists shallowDir
+  forceRemoveIfExists taggedDir
   forceRemoveIfExists cacheHome
   pure results
 
@@ -13194,6 +13287,207 @@ testForgeRules = do
           ]
     ]
 
+-- | What fetching an input answers beside its tree: the input as a lock
+-- file names it, by scheme.
+testLockedInputsIO :: IO [Bool]
+testLockedInputsIO = do
+  putStrLn "eval/locked-inputs"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-locked-inputs"
+      storeDir = StoreDir (root </> "store")
+      repo = root </> "repo"
+      bare = root </> "bare"
+      tree = root </> "tree"
+      archive = root </> "tree.tar.gz"
+      pathText = TE.encodeUtf8 . T.pack
+      text = AttrString
+      fileUrl path = Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (pathText path)) Map.empty "")
+      context = Input.InputContext (parseFeatures "flakes") hostPathRules
+      asInput attrs = either (ioError . userError . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs context (Map.fromList attrs))))
+      session = newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] (testSessionStore storeDir) storeDir root
+      fetchedIn st = runEvalIOTraced st . fetchInput
+      -- The input fetched in an evaluation of its own.
+      fetched input = session >>= (`fetchedIn` input)
+      -- What names the input once it is fetched, but for its NAR hash,
+      -- which is held to be its tree's.
+      lockedAs label attrs expected = runTestM label $ do
+        input <- asInput attrs
+        fetched input <&> \case
+          Left failure -> Fail (failureMessage failure)
+          Right found ->
+            let locked = Input.inputAttrs (Input.lockedInput found)
+             in assertEqual "attributes" (Map.fromList expected) (Map.delete "narHash" locked)
+                  `andThen` assertEqual "NAR hash" (Just (text (Input.narHashText (Input.fetchedNarHash found)))) (Map.lookup "narHash" locked)
+      gitRepo path = [("type", text "git"), ("url", text (fileUrl path))]
+      tarball = [("type", text "tarball"), ("url", text (fileUrl archive))]
+  forceRemoveIfExists root
+  createDirectoryIfMissing True (tree </> "directory")
+  commits <- makeGitFixture repo [("a.txt", "one\n"), ("b.txt", "two\n")]
+  branch <- TE.encodeUtf8 <$> fixtureGit repo ["symbolic-ref", "HEAD"]
+  _ <- fixtureGit root ["clone", "--quiet", "--bare", "--", repo, bare]
+  times <- traverse (\commit -> fixtureGit repo ["show", "-s", "--format=%ct", T.unpack commit] >>= either (ioError . userError) (pure . AttrInt . fst) . TR.decimal) commits
+  -- A directory's own time is the newest of the tree, and is set last.
+  BS.writeFile (tree </> "f") "x"
+  Dir.setModificationTime (tree </> "f") (posixSecondsToUTCTime 1500000000)
+  Dir.setModificationTime (tree </> "directory") (posixSecondsToUTCTime 1600000000)
+  Dir.setModificationTime tree (posixSecondsToUTCTime 1400000000)
+  entries <- either (ioError . userError) (\path -> pure [(TarEntry.fileEntry path "x") {TarEntry.entryTime = 1300000000}]) (TarEntry.toTarPath False "top/f")
+  BS.writeFile archive (BL.toStrict (GZip.compress (Tar.write entries)))
+  results <- case (map TE.encodeUtf8 commits, times) of
+    ([firstSha, tip], [firstTime, tipTime]) -> do
+      treeInput <- asInput [("type", text "path"), ("path", text (pathText tree))]
+      treeHash <- fetched treeInput
+      let pinned hash = either (const []) (\found -> [("narHash", text (Input.narHashText (hash (Input.fetchedNarHash found))))]) treeHash
+          final attrs = Input.finalInput <$> asInput attrs
+          absent = [("type", text "tarball"), ("url", text (fileUrl (root </> "absent.tar.gz")))]
+      sequence
+        [ lockedAs
+            "a clean work tree is its branch's commit"
+            (gitRepo repo)
+            (gitRepo repo ++ [("ref", text branch), ("rev", text tip), ("revCount", AttrInt 2), ("lastModified", tipTime)]),
+          lockedAs
+            "a repository that names no ref is the commit of the branch its HEAD names"
+            (gitRepo bare)
+            (gitRepo bare ++ [("ref", text branch), ("rev", text tip), ("revCount", AttrInt 2), ("lastModified", tipTime)]),
+          lockedAs
+            "a revision with no ref is one of HEAD, and a flag that is given stays"
+            (gitRepo repo ++ [("rev", text firstSha), ("submodules", AttrBool True)])
+            (gitRepo repo ++ [("ref", text "HEAD"), ("rev", text firstSha), ("revCount", AttrInt 1), ("lastModified", firstTime), ("submodules", AttrBool True)]),
+          runTestM "a revision's ref is the same whether its fetch is made or remembered" $ do
+            let remembered = root </> "remembered"
+                short = BS.drop (BS.length "refs/heads/") branch
+                asked = map (++ [("rev", text firstSha)]) [[("ref", text short)], [("allRefs", AttrBool True)], []]
+            _ <- fixtureGit root ["clone", "--quiet", "--bare", "--", repo, remembered]
+            inputs <- traverse (asInput . (gitRepo remembered ++)) asked
+            made <- traverse fetched inputs
+            -- With the repository gone only what is remembered can answer.
+            Dir.renameDirectory remembered (root </> "moved")
+            again <- traverse fetched inputs
+            let known given ref = Right (Map.fromList (gitRepo remembered ++ given ++ [("ref", text ref), ("revCount", AttrInt 1), ("lastModified", firstTime)]))
+                attributes = fmap (Input.inputAttrs . Input.fetchedInput)
+            pure $
+              assertEqual "made" (zipWith known asked [short, branch, "HEAD"]) (map attributes made)
+                `andThen` assertEqual "remembered" (map attributes made) (map attributes again),
+          runTestM "a tree of another NAR hash than its input gives is refused before any of it is stored" $ do
+            let fresh = root </> "fresh"
+                wrong = ("narHash", text (Input.narHashText (BS.replicate 32 0)))
+            createDirectoryIfMissing True fresh
+            st <- newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] (testSessionStore (StoreDir fresh)) (StoreDir fresh) root
+            inputs <- traverse (asInput . (wrong :)) [[("type", text "path"), ("path", text (pathText tree))], tarball, [("type", text "file"), ("url", text (fileUrl (tree </> "f")))]]
+            outcomes <- traverse (fetchedIn st) (inputs ++ map Input.finalInput inputs)
+            -- A store object's name begins with its hash, and the store's own
+            -- directories with a dot.
+            stored <- filter (not . ("." `isPrefixOf`)) <$> Dir.listDirectory fresh
+            pure
+              ( assertEqual "statuses" (map Left [102, 102, 102, 102, 1, 1]) (map (Bifunctor.first failureStatus . void) outcomes)
+                  `andThen` assertEqual "told under no line" (map Left [True, False, False, True, False, False]) (map (Bifunctor.first (null . failureTrace) . void) outcomes)
+                  `andThen` assertEqual "stored" [] stored
+              ),
+          runTestM "a path a search path entry names is named with the hash it gives, though not held to it" $ do
+            let zeros = ("narHash", text (Input.narHashText (BS.replicate 32 0)))
+                entry path = do
+                  input <- asInput [("type", text "path"), ("path", text (pathText path)), zeros]
+                  either (ioError . userError . T.unpack) (pure . bytesText) (fst (Url.runChecked (Input.inputToUrlString context [] input)))
+                found st shown = evalTracedIn st root ("builtins.findFile [ { prefix = \"p\"; path = \"flake:" <> shown <> "\"; } ] \"p\"")
+            st <- session
+            there <- entry tree >>= found st
+            gone <- entry (root </> "gone")
+            missing <- found st gone
+            pure (assertEqual "found" True (isRight there) `andThen` assertEqual "lines" (Left ["while fetching the input '" <> gone <> "'"]) (Bifunctor.first failureTrace (void missing))),
+          runTestM "a held download of another NAR hash than its input gives is refused as one that is made" $ do
+            let once = root </> "once.tar.gz"
+                input hash = asInput ([("type", text "tarball"), ("url", text (fileUrl once))] ++ hash)
+            Dir.copyFile archive once
+            st <- session <&> \made -> made {esDownloadCache = pure (Just (DownloadCache (root </> "downloads") 3600))}
+            made <- input [] >>= fetchedIn st
+            -- No archive now, so only what is held can answer.
+            BS.writeFile once "no archive"
+            held <- input [("narHash", text (Input.narHashText (BS.replicate 32 0)))] >>= fetchedIn st
+            pure (assertEqual "statuses" [Right (), Left 102] (map (Bifunctor.first failureStatus . void) [made, held])),
+          runTestM "a final input that differs in an attribute is refused naming the hash it gives with what was found" $ do
+            outcome <- final (gitRepo repo ++ [("lastModified", AttrInt 5), ("narHash", text "")]) >>= fetched
+            let noHash = "\"narHash\":\"" <> bytesText (Input.narHashText (BS.replicate 32 0)) <> "\""
+                described time = "{\"__final\":true,\"lastModified\":" <> time <> "," <> noHash
+                foundTime = case tipTime of
+                  AttrInt seconds -> T.pack (show seconds)
+                  other -> T.pack (show other)
+            pure $ case outcome of
+              Left failure
+                | ("mismatch in field 'lastModified' of input '" <> described "5") `T.isPrefixOf` failureMessage failure,
+                  ("', got '" <> described foundTime) `T.isInfixOf` failureMessage failure ->
+                    Pass
+                | otherwise -> Fail (failureMessage failure)
+              Right found -> Fail (T.pack (show found)),
+          runTestM "a shallow clone's work tree gives no count for one it is given, and a final input of it none at all" $ do
+            let shallow = root </> "shallow"
+            _ <- fixtureGit root ["clone", "--quiet", "--depth", "1", "--", T.unpack (bytesText (fileUrl repo)), shallow]
+            given <- asInput (gitRepo shallow ++ [("revCount", AttrInt 7)]) >>= fetched
+            locked <- final (gitRepo shallow ++ [("rev", text tip)]) >>= fetched
+            let counts found = (Map.lookup "revCount" (Input.inputAttrs (Input.fetchedInput found)), isJust (Input.fetchedUncounted found))
+            pure (assertEqual "counts" [Right (Nothing, True), Right (Nothing, False)] (map (fmap counts) [given, locked])),
+          runTestM "a clean work tree on a branch whose name is no UTF-8 is fetched, the ref its bytes" $ do
+            let oddly = root </> "odd"
+            _ <- fixtureGit root ["clone", "--quiet", "--", T.unpack (bytesText (fileUrl repo)), oddly]
+            -- Named in the files a repository keeps its refs in, since a file
+            -- system may take no such name and a command line may not carry it.
+            BS.writeFile (oddly </> ".git" </> "packed-refs") ("# pack-refs with: peeled fully-peeled sorted \n" <> tip <> " refs/heads/\xff\n")
+            BS.writeFile (oddly </> ".git" </> "HEAD") "ref: refs/heads/\xff\n"
+            readable <- try (fixtureGit oddly ["rev-parse", "HEAD"]) :: IO (Either IOException Text)
+            case readable of
+              Left _ -> Pass <$ putStrLn "  SKIP  git cannot look for a branch of that name on this volume"
+              Right _ -> do
+                found <- asInput (gitRepo oddly) >>= fetched
+                pure (assertEqual "ref and revision" (Right (Just (text "refs/heads/\xff"), Just (text tip))) ((\taken -> let attrs = Input.inputAttrs (Input.fetchedInput taken) in (Map.lookup "ref" attrs, Map.lookup "rev" attrs)) <$> found)),
+          lockedAs
+            "a shallow fetch counts no revisions"
+            (gitRepo bare ++ [("shallow", AttrBool True)])
+            (gitRepo bare ++ [("shallow", AttrBool True), ("ref", text branch), ("rev", text tip), ("lastModified", tipTime)]),
+          runTestM "a dirty work tree has the commit it is of, dirty, in place of a revision" $ do
+            BS.writeFile (repo </> "a.txt") "changed\n"
+            found <- asInput (gitRepo repo) >>= fetched
+            BS.writeFile (repo </> "a.txt") "one\n"
+            pure $
+              assertEqual
+                "attributes"
+                (Right (Map.fromList (gitRepo repo ++ [("dirtyRev", text (tip <> "-dirty")), ("dirtyShortRev", text (BS.take 7 tip <> "-dirty")), ("lastModified", tipTime)])))
+                (Input.inputAttrs . Input.fetchedInput <$> found),
+          lockedAs "a tarball is as new as its archive's newest entry" tarball (tarball ++ [("lastModified", AttrInt 1300000000)]),
+          lockedAs "a tarball keeps the time and the revision it is given" (tarball ++ [("lastModified", AttrInt 5), ("rev", text tip)]) (tarball ++ [("lastModified", AttrInt 5), ("rev", text tip)]),
+          let file = [("type", text "file"), ("url", text (fileUrl (tree </> "f")))] in lockedAs "a file has no time" file file,
+          let path = [("type", text "path"), ("path", text (pathText tree))] in lockedAs "a path is as new as the newest node of its tree" path (path ++ [("lastModified", AttrInt 1600000000)]),
+          runTestM "a path the store holds as a source has no time, and is read from the store" $
+            session >>= \st ->
+              fetchedIn st treeInput >>= \case
+                Left failure -> pure (Fail (failureMessage failure))
+                Right found -> do
+                  again <- asInput [("type", text "path"), ("path", text (TE.encodeUtf8 (Input.fetchedPath found)))] >>= fetchedIn st
+                  pure (assertEqual "path and time" (Right (Input.fetchedPath found, Just (AttrInt 0))) ((\taken -> (Input.fetchedPath taken, Map.lookup "lastModified" (Input.inputAttrs (Input.fetchedInput taken)))) <$> again)),
+          -- A final input, as a lock file gives one.
+          runTestM "a final input's tree that the store holds under its NAR hash is taken with no fetch, its attributes as they are" $ do
+            input <- final (absent ++ pinned id)
+            st <- session
+            _ <- fetchedIn st treeInput
+            found <- fetchedIn st input
+            pure (assertEqual "the input" (Right (Input.notFinalInput input, Right True)) ((\taken -> (Input.fetchedInput taken, (== Input.fetchedPath taken) . Input.fetchedPath <$> Bifunctor.first failureMessage treeHash)) <$> found)),
+          runTestM "a final input that is fetched keeps its attributes alone" $ do
+            input <- final (gitRepo repo ++ [("rev", text firstSha)])
+            found <- fetched input
+            pure (assertEqual "the input" (Right (Input.notFinalInput input)) (Input.fetchedInput <$> found)),
+          runTestM "a final input whose fetch finds another value of an attribute is refused, naming both" $ do
+            outcome <- final (tarball ++ [("narHash", text (Input.narHashText (BS.replicate 32 0)))]) >>= fetched
+            pure $ case outcome of
+              Left failure
+                | "mismatch in field 'narHash' of input '{\"__final\":true,\"narHash\":\"sha256-AAAA" `T.isPrefixOf` failureMessage failure -> Pass
+                | otherwise -> Fail (failureMessage failure)
+              Right found -> Fail (T.pack (show found)),
+          runTestM "a final input of another NAR hash than its tree is refused where its scheme hashes no tree" $ do
+            outcome <- final (gitRepo repo ++ [("rev", text firstSha)] ++ pinned (BS.map (+ 1))) >>= fetched
+            pure (assertEqual "status" (Left 102) (Bifunctor.first failureStatus (void outcome)))
+        ]
+    _ -> sequence [runTest "the fixture has two commits" (Fail (T.pack (show commits)))]
+  forceRemoveIfExists root
+  pure results
+
 -- | A forge's flake, fetched with no network from what the download cache
 -- and the store hold: the page that names its default branch's commit, and
 -- the tree of that commit's archive.  The host is one no resolver answers
@@ -13239,6 +13533,23 @@ testForgeFlakeIO = do
         (pagePath, asked) <- page (TE.encodeUtf8 ("{\"sha\":\"" <> commit <> "\"}"))
         (recorded, answer) <- fetched "default" [tree, pagePath] [asked (api <> "commits/HEAD"), archive] (flake "?")
         pure (assertEqual "path" isTree (either (Left . T.pack . displayException) (const answer) recorded)),
+      runTestM "what fails besides the hash as a forge's tree is fetched is told under the line naming the input" $ do
+        (ops, _) <- fakeRealiseStore (const False) Nothing
+        st <- newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] (readOnlyOver ops) storeDir root
+        let input = "github:owner/repo/" <> commit <> "?host=forge.invalid"
+        answer <- evalTracedIn st {esDownloadCache = ioError (userError "no cache")} root ("builtins.findFile [ { prefix = \"p\"; path = \"flake:" <> input <> "\"; } ] \"p\"")
+        pure (assertEqual "failure" (Left (["while fetching the input '" <> input <> "'"], "no cache")) (Bifunctor.first (\failure -> (failureTrace failure, failureMessage failure)) (void answer))),
+      runTestM "a final input is held to its attributes before its hash" $ do
+        let cache = DownloadCache (root </> "final") 3600
+            named = [("type", AttrString "github"), ("owner", AttrString "owner"), ("repo", AttrString "repo"), ("host", AttrString "forge.invalid"), ("rev", AttrString (TE.encodeUtf8 commit))]
+            wrongHash = ("narHash", AttrString (Input.narHashText (BS.replicate 32 0)))
+            wrongTime = ("lastModified", AttrInt 5)
+        recorded <- uncurry (recordEntry cache) archive
+        (ops, _) <- fakeRealiseStore (== tree) Nothing
+        st <- newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] (readOnlyOver ops) storeDir root
+        outcomes <- forM [[wrongHash], [wrongHash, wrongTime]] $ \wrong ->
+          runEvalIOTraced st {esDownloadCache = pure (Just cache)} (fetchInput (Input.finalInput (Input.Input (Just Input.SchemeGitHub) (Map.fromList (named ++ wrong)))))
+        pure (assertEqual "recorded" True (isRight recorded) `andThen` assertEqual "statuses" (map Left [102, 1]) (map (Bifunctor.first failureStatus . void) outcomes)),
       runTestM "a page that names no commit is refused, whatever is held" $ do
         (pagePath, asked) <- page "{\"sha\":\"main\"}"
         (_, answer) <- fetched "no-commit" [tree, pagePath] [asked (api <> "commits/HEAD"), archive] (flake "?")
@@ -13266,6 +13577,21 @@ testForgeFlakeIO = do
         (pagePath, asked) <- page ""
         (_, answer) <- fetched "head" [pagePath] [asked "https://forge.invalid/~owner/repo/HEAD"] "flake:sourcehut:~owner/repo?host=forge.invalid"
         pure (refusedWith "in 'sourcehut:~owner/repo/HEAD?host=forge.invalid', couldn't resolve HEAD ref 'HEAD'" answer),
+      runTestM "a forge's input is locked by the commit its ref names, with no ref and its archive's time" $ do
+        (pagePath, asked) <- page (TE.encodeUtf8 ("{\"sha\":\"" <> commit <> "\"}"))
+        let cache = DownloadCache (root </> "locked") 3600
+            features = parseFeatures "flakes"
+            named = [("type", AttrString "github"), ("owner", AttrString "owner"), ("repo", AttrString "repo"), ("host", AttrString "forge.invalid")]
+        traverse_ (uncurry (recordEntry cache)) [asked (api <> "commits/main"), archive]
+        (ops, _) <- fakeRealiseStore (`elem` [tree, pagePath]) Nothing
+        st <- newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = features} [] (readOnlyOver ops) storeDir root
+        input <- either (fail . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs (Input.InputContext features hostPathRules) (Map.fromList (("ref", AttrString "main") : named)))))
+        found <- runEvalIOTraced st {esDownloadCache = pure (Just cache)} (fetchInput input)
+        pure $
+          assertEqual
+            "attributes"
+            (Right (Map.fromList (named ++ [("rev", AttrString (TE.encodeUtf8 commit)), ("lastModified", AttrInt 1600000000), ("narHash", AttrString (TE.encodeUtf8 (sri treeDigest)))])))
+            (Input.inputAttrs . Input.lockedInput <$> found),
       runTestM "a forge's tree is read under restrict-eval, as every fetched one is" $ do
         BS.writeFile (storePathToFilePath storeDir tree </> "file") "read\n"
         (_, answer) <- answered testLogger restrictedPolicy (\found -> "builtins.readFile (" <> found <> " + \"/file\")") "restricted" [tree] [archive] (flake ("/" <> commit <> "?"))
@@ -17509,6 +17835,7 @@ instance MonadEval StubStoreEval where
   resolveSymlinks path = stubAnswer (Map.findWithDefault path path . seLinks)
   addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
+  inputTree = fetchGitTree
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"

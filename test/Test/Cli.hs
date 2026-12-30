@@ -6783,9 +6783,10 @@ testSearchPathFetchCLI = do
       skipping reason = Pass <$ putStrLn ("  SKIP  " <> reason)
       -- A refusal under the line naming the input, whose leading
       -- ellipsis is left out: how a pipe decodes it is the platform's.
-      underFetch input message = \case
-        (ExitFailure 1, [], ["error:", traceLine, "", refusal]) ->
-          ("while fetching the input '" <> input <> "'") `isSuffixOf` traceLine && refusal == "       error: " <> message
+      underFetch = underFetchExiting 1
+      underFetchExiting status input message = \case
+        (ExitFailure code, [], ["error:", traceLine, "", refusal]) ->
+          code == status && ("while fetching the input '" <> input <> "'") `isSuffixOf` traceLine && refusal == "       error: " <> message
         _ -> False
       zeroHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       -- The hash of the tree the Git repository's first branch holds.
@@ -6884,7 +6885,13 @@ testSearchPathFetchCLI = do
             "a tarball flake whose file URL names a host is refused as the URL parser refuses it"
             (readThrough "probe-host" "f")
             (ExitFailure 1, [], ["error: file:// URL '" <> localhostUrl archive <> "' has unexpected authority 'localhost'"]),
-          expectRun "a flake nova-nix does not fetch is refused, naming the entry as written and the flake" ["-I", "p=flake:probe-hg", "--expr", "<p>"] (ExitFailure 1, [], ["error: search path entry 'flake:probe-hg' names the flake 'hg+https://nova-nix.invalid/repo', which nova-nix does not fetch"]),
+          expectThat
+            "a Mercurial flake is refused, under the line naming the flake"
+            "flake-registry =\n"
+            []
+            ["-I", "p=flake:probe-hg", "--expr", "<p>"]
+            "the refusal"
+            (underFetch "hg+https://nova-nix.invalid/repo" "nova-nix does not fetch Mercurial repositories"),
           prints "a flake a registry maps to a Git repository is fetched" (readThrough "probe-git" "g.txt") "\"committed\\n\"",
           prints "a flake reference's branch is the one a Git repository is fetched at" (readThrough "probe-git/other" "g.txt") "\"on the other branch\\n\"",
           prints "a Git repository whose tree is the one the registry's narHash names is fetched" (readThrough "probe-git-pinned" "g.txt") "\"committed\\n\"",
@@ -6894,7 +6901,7 @@ testSearchPathFetchCLI = do
             []
             (readThrough "probe-git-mispinned" "g.txt")
             "the NAR hash mismatch"
-            (underFetch ("git+" <> fileUrl repository) ("NAR hash mismatch in input 'git+" <> fileUrl repository <> "', expected '" <> zeroHash <> "' but got '" <> committedHash <> "'")),
+            (underFetchExiting 102 ("git+" <> fileUrl repository) ("NAR hash mismatch in input 'git+" <> fileUrl repository <> "', expected '" <> zeroHash <> "' but got '" <> committedHash <> "'")),
           prints "a Git repository's tree that the store holds under the registry's narHash is taken with no fetch" (readThrough "probe-git-held" "g.txt") "\"committed\\n\"",
           expectRun "a flake reference's branch is set on what the registry maps it to, as upstream sets it" ["-I", "p=flake:probe/main", "--expr", "<p>"] (ExitFailure 1, [], ["error: don't know how to set branch/tag name of input '" <> pathUrl fx <> "' to 'main'"]),
           expectRunWith
@@ -7009,7 +7016,7 @@ testSearchPathFetchCLI = do
             ["-I", "p=flake:" <> fileUrl plain <> zeroPin, "--expr", "<p>"]
             "the NAR hash mismatch"
             ( \case
-                (ExitFailure 1, [], ["error:", traceLine, "", mismatch]) ->
+                (ExitFailure 102, [], ["error:", traceLine, "", mismatch]) ->
                   "while fetching the input '" `isInfixOf` traceLine
                     && "       error: NAR hash mismatch in input '" `isPrefixOf` mismatch
                     && ("', expected '" <> zeroHash <> "' but got 'sha256-HDfQGvQL4ugGkd48w99EN3ppmvuxfGjwgJZLL9Bx/BM='") `isSuffixOf` mismatch
@@ -7022,7 +7029,7 @@ testSearchPathFetchCLI = do
             ["-I", "p=flake:" <> fileUrl archive <> zeroPin, "--expr", "<p>"]
             "the NAR hash mismatch"
             ( \case
-                (ExitFailure 1, [], ["error:", traceLine, "", mismatch]) ->
+                (ExitFailure 102, [], ["error:", traceLine, "", mismatch]) ->
                   "while fetching the input '" `isInfixOf` traceLine
                     && "       error: NAR hash mismatch in input '" `isPrefixOf` mismatch
                     && ("', expected '" <> zeroHash <> "' but got 'sha256-") `isInfixOf` mismatch

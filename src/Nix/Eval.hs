@@ -85,8 +85,19 @@ module Nix.Eval
     throwRefusal,
 
     -- * Fetching an input
-    fetchGitFlake,
+    fetchInput,
+    fetchedTreeSet,
+    fetchGitTree,
     heldPinnedPath,
+    inputStep,
+    inputAttr,
+    inputFeatureAttr,
+    inputUrlText,
+    fetchingInput,
+    ExpectedHash (..),
+    holdToNarHash,
+    throwFetchFailure,
+    defaultFetchRef,
 
     -- * Fetcher transport validation (pure, exported for tests)
     checkGitUrl,
@@ -131,6 +142,7 @@ module Nix.Eval
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Monad (foldM, foldM_, forM_, guard, mfilter, unless, void, when, (>=>))
 import qualified Crypto.Hash as CH
 import qualified Data.Array as Array
@@ -140,7 +152,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.Char (isDigit)
 import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -172,10 +184,11 @@ import Nix.Eval.Builtin (Builtin, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, cbcStringText, shownpartPath, shownpartText, strpartInterp, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CData (MonadCData)
+import Nix.Eval.CFailure (FailureKind (FailureError), cfailureNew)
 import Nix.Eval.CLambda (LambdaCode (..))
 import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
-import Nix.Eval.CThunk (CThunkPtr, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkFailed, cthunkState)
 import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodeName, lambdaCodePos, nameLambdaCode, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
@@ -289,18 +302,19 @@ import Nix.Expr.Types
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
 import Nix.Fetch.GitConvert (PathAttributes, asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex, tarballInputUrl, tarballUrl)
+import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputName, inputNarHash, inputRev, inputToUrlString, isFinalInput, isLegalRefName, isNullRev, narHashText, tarballInputUrl, tarballUrl)
 import Nix.Fetch.Submodule (Submodule (..), commitSubmodules, isRelativeUrl, submoduleAttrs, submoduleUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, hexToBytes, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.Host (currentHost)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Logger (Level (..))
 import Nix.Parser (InternedNames (..), ParsedSource)
+import Nix.Realise (hashMismatchStatus, ordinaryFailureStatus)
 import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
@@ -2828,6 +2842,14 @@ deferApply func argThunk = do
   fnThunk <- evaluated func
   mkApplyThunk fnThunk argThunk
 
+-- | A thunk whose force fails with the message, for an attribute of a set
+-- that is there and cannot be had: a deferred application that has failed.
+failingThunk :: (MonadCData m) => Text -> m Thunk
+failingThunk message = do
+  nothing <- evaluated VNull
+  Thunk cell <- mkApplyThunk nothing nothing
+  Thunk cell <$ (cfailureNew FailureError ordinaryFailureStatus message [] >>= cthunkMarkFailed cell)
+
 -- | A thunk deferring @f name value@, the name passed as a string, as
 -- upstream's @mapAttrs@ and @zipAttrsWith@ build one from two nested
 -- @mkApp@s ('mkApply2Thunk').
@@ -4544,16 +4566,9 @@ fetchAndExtractTarball url pin name = do
 fetchTarballInput :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchTarballInput url pin name = do
   parsed <- inputStep (const (tarballUrl url))
-  let shown = bytesToTextLossy (tarballInputUrl (TE.encodeUtf8 . sri <$> pin) parsed)
-      inputLine = fetchingInput shown
-      mismatch expected got =
-        "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri expected <> "' but got '" <> sri got <> "'"
-  fetched <- fetchArchiveToStore parsed name ((\expected -> (expected, mismatch expected)) <$> pin)
-  case fetched of
-    Right storePath -> pure (storePathString storePath)
-    Left (FetchFailure traces message) -> foldr addErrorTrace (throwEvalError message) (inputLine : traces)
-  where
-    sri digest = "sha256-" <> bytesToBase64 digest
+  let shown = bytesToTextLossy (tarballInputUrl (narHashText <$> pin) parsed)
+      pinned = (\expected -> (expected, narHashMismatch shown expected)) <$> pin
+  storePathString <$> addErrorTrace (fetchingInput shown) (fetchArchiveToStore parsed name pinned >>= either throwFetchFailure pure)
 
 -- | Transports 'builtinFetchGit' accepts.  Also spelled into the
 -- clone's @protocol.*.allow@ config, so git enforces the same set
@@ -4574,7 +4589,7 @@ checkGitUrl :: Text -> Either Text Text
 checkGitUrl url
   | T.toLower scheme == "file" = Right url
   | T.toLower scheme `elem` allowedGitSchemes, "//" `T.isPrefixOf` T.drop 1 afterScheme = Right url
-  | otherwise = Left ("builtins.fetchGit: transport '" <> transport <> "' is not allowed in url: " <> url)
+  | otherwise = Left ("transport '" <> transport <> "' is not allowed in url: " <> url)
   where
     (scheme, afterScheme) = T.breakOn ":" url
     transport = case T.breakOn "://" url of
@@ -4586,21 +4601,16 @@ checkGitUrl url
 defaultFetchRef :: Text
 defaultFetchRef = "HEAD"
 
--- | What @git checkout@ resolves when the caller pinned no @rev@: the
--- tip of whatever the fetch just brought down.
-fetchHeadRef :: Text
-fetchHeadRef = "FETCH_HEAD"
-
--- | Validate a @ref@ against upstream's @refRegexS@
--- (@[a-zA-Z0-9\@][a-zA-Z0-9_.\/\@+-]*@, 'matchesRefRegex').  The leading
--- class excludes @-@, and that is the load-bearing part: git parses
--- options after the remote name, so a @ref@ of @--upload-pack=\<cmd\>@
--- names the command git runs as the transport.  Left carries the
--- eval-error text.
+-- | Validate a @ref@ before git is handed it: a name Git accepts for a
+-- branch or a tag, and one that starts with no dash, which the input's own
+-- reading allows a name of several levels.  The dash is the load-bearing
+-- part: git parses options after the remote's name, so a @ref@ of
+-- @--upload-pack=\<cmd\>@ names the command git runs as the transport.
+-- Left carries the eval-error text.
 checkGitRef :: Text -> Either Text Text
 checkGitRef ref
-  | matchesRefRegex (TE.encodeUtf8 ref) = Right ref
-  | otherwise = Left ("builtins.fetchGit: ref is not a valid git ref name: " <> ref)
+  | isLegalRefName (TE.encodeUtf8 ref) && not ("-" `T.isPrefixOf` ref) = Right ref
+  | otherwise = Left ("invalid Git branch/tag name '" <> ref <> "'")
 
 -- | The object ID git is handed for an input's revision, the algorithm
 -- and the digest 'inputRev' read of it: the digest in hex, when the
@@ -4644,11 +4654,9 @@ gitTransportConfig =
 
 -- | What nova-nix's fetch reads of a git input ('fetchGitArgs'): the
 -- input's URL as @fixGitURL@ makes it, the store name, the ref, the
--- revision in the hex git is handed, the three flags, the declared NAR
--- hash in SRI, and the commit's @lastModified@ and @revCount@ where the
--- input gives them ('givenFacts').  A record rather than positional
--- threading: ten independent knobs invite transposition, and the names
--- keep every site readable.
+-- revision in the hex git is handed, and the three flags.  A record rather
+-- than positional threading: seven independent knobs invite transposition,
+-- and the names keep every site readable.
 data FetchGitArgs = FetchGitArgs
   { fgaUrl :: !Text,
     fgaName :: !Text,
@@ -4656,18 +4664,14 @@ data FetchGitArgs = FetchGitArgs
     fgaRev :: !(Maybe Text),
     fgaSubmodules :: !Bool,
     fgaShallow :: !Bool,
-    fgaAllRefs :: !Bool,
-    fgaNarHash :: !(Maybe Text),
-    fgaLastModified :: !(Maybe Integer),
-    fgaRevCount :: !(Maybe Integer)
+    fgaAllRefs :: !Bool
   }
 
--- | The attributes @builtins.fetchGit@ implements, @__final@ among them,
--- refused when true as upstream refuses it.  Anything outside the set is
--- refused rather than dropped, since an ignored attribute is exactly how
--- an unhonored pin stays invisible.
-fetchGitSupportedAttrs :: [Text]
-fetchGitSupportedAttrs = ["url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash", "exportIgnore", "lastModified", "revCount", "__final"]
+-- | The attributes of a git input nova-nix implements.  Anything outside
+-- the set is refused rather than dropped, since an ignored attribute is
+-- exactly how an unhonored pin stays invisible.
+supportedGitAttrs :: [Text]
+supportedGitAttrs = ["type", "url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash", "exportIgnore", "lastModified", "revCount", "dirtyRev", "dirtyShortRev", "__final"]
 
 -- | A set is read for its attributes, and any other argument is the URL,
 -- coerced as upstream's @fetchTree@ coerces it (fetchTree.cc at 2.36.0):
@@ -4727,7 +4731,7 @@ collectFetchGitArgument collected symbol entry = do
 -- on ('qualifyPath'), as a path is wherever it reaches the file system.
 gitUrlAttribute :: (MonadEval m) => PathRules -> BS.ByteString -> m BS.ByteString
 gitUrlAttribute rules url = do
-  qualified <- qualifyPath =<< decodedText "builtins.fetchGit" url
+  qualified <- qualifyPath =<< decodedText gitFetching url
   inputStep (const (renderUrl <$> Url.fetchGitUrl rules (TE.encodeUtf8 qualified)))
 
 -- | @builtins.fetchGit@ once its argument is collected into attributes
@@ -4735,9 +4739,8 @@ gitUrlAttribute rules url = do
 -- ('withExportIgnore'), and the input read from them as the git scheme
 -- reads one ('inputFromAttrs') and fetched ('fetchGit').
 fetchGitInput :: (MonadEval m) => Attrs -> m NixValue
-fetchGitInput given = do
-  input <- inputStep (\ctx -> withExportIgnore given >>= inputFromAttrs ctx . Map.insert "type" (AttrString "git"))
-  fetchGit input
+fetchGitInput given =
+  inputStep (\ctx -> withExportIgnore given >>= inputFromAttrs ctx . Map.insert "type" (AttrString "git")) >>= fetchGit
 
 -- | @fetchGit@'s own default (fetchTree.cc): @exportIgnore@ on, unless
 -- it is given or submodules are asked for.
@@ -4752,15 +4755,8 @@ withExportIgnore attrs
 -- (fetchTree.cc at 2.36.0), named by its URL ('inputUrlText'): in pure
 -- mode one that is not locked is refused, or fetched with a warning when a
 -- NAR hash checks it; the URL passes the URI gate; and one that says it
--- is final is refused ('refuseFinalInput').  Then the fetch starts,
--- under upstream's line naming the input (@Input::getAccessor@ in
--- fetchers.cc): the revision is refused first when its algorithm is not
--- one Git has ('checkGitRev'), as upstream's fetch begins with that
--- check, and then @exportIgnore@ asked for with @submodules@; a name the
--- call gave that nova-nix does not implement is refused, under no line;
--- the NAR hash is read under the line; then the rest of what the fetch
--- reads ('fetchGitArgs'), and the revision is fetched
--- ('fetchGitRevision').
+-- is final is refused ('refuseFinalInput').  Then it is fetched
+-- ('fetchInput'), and gives the set of its tree ('fetchedTreeSet').
 fetchGit :: (MonadEval m) => Input -> m NixValue
 fetchGit input = do
   policy <- evalPolicy
@@ -4776,39 +4772,93 @@ fetchGit input = do
         else throwEvalError ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> shown <> "'")
   checkUri =<< inputUrlText input
   inputStep (`refuseFinalInput` input)
-  (args, tree, fields) <- fetchGitInputTree input
-  fetchGitResult (fgaSubmodules args) tree (givenFacts args tree fields)
+  fetchInput input >>= fetchedTreeSet
 
--- | The fetch of a git input, once it is one that may be fetched: what it
--- asked for, the tree it named and the facts about it.  An attribute
--- nova-nix does not implement is refused, unless it is a flag that is off.
-fetchGitInputTree :: (MonadEval m) => Input -> m (FetchGitArgs, FetchedTree, FetchCache)
-fetchGitInputTree input = do
+-- ---------------------------------------------------------------------------
+-- Fetching an input
+-- ---------------------------------------------------------------------------
+
+-- | An input fetched into the store ('inputTree'), its tree held to the NAR
+-- hash the input gives.  Upstream holds a tree to it twice: as it is
+-- fetched, where the scheme hashes the tree itself, and once an evaluation
+-- is given it, whatever the scheme.  The second is this one, which upstream
+-- reports under no line of context, naming what the fetch produced as
+-- expected and the hash the input gives as what it got.
+fetchInput :: (MonadEval m) => Input -> m FetchedInput
+fetchInput input = do
+  fetched <- inputTree input
+  declared <- inputFeatureAttr inputNarHash input
   shown <- inputUrlText input
-  rev <- addErrorTrace (fetchingInput shown) (inputFeatureAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev))
-  -- Upstream has no rule for whether a repository's export-ignore
-  -- entries reach into its submodules, so it refuses the two together.
-  exportIgnore <- inputAttr (maybeBoolAttr "exportIgnore") input
-  submodules <- inputAttr (maybeBoolAttr "submodules") input
-  when (exportIgnore == Just True && submodules == Just True) $
-    addErrorTrace (fetchingInput shown) (throwEvalError "exportIgnore and submodules are not supported together yet")
-  case Map.keys (Map.filterWithKey asksUnimplemented (inputAttrs input)) of
-    unimplemented : _ -> throwEvalError ("nova-nix does not implement the git attribute '" <> unimplemented <> "' of '" <> shown <> "'")
-    [] -> pure ()
-  narHash <- addErrorTrace (fetchingInput shown) (inputFeatureAttr inputNarHash input >>= traverse (decodedText "builtins.fetchGit"))
-  args <- fetchGitArgs rev narHash input
-  (fields, tree) <- fetchGitRevision shown args
-  pure (args, tree, fields)
-  where
-    asksUnimplemented name value =
-      name `notElem` ("type" : fetchGitSupportedAttrs) && not (name `elem` ["lfs", "verifyCommit"] && value == AttrBool False)
+  fetched <$ holdToNarHash ExpectsFetched shown declared (fetchedNarHash fetched)
 
--- | The tree of a flake's git input: its store path, and its NAR hash in
--- SRI.
-fetchGitFlake :: (MonadEval m) => Input -> m (Text, Text)
-fetchGitFlake input = facts <$> fetchGitInputTree input
+-- | Which of the two hashes upstream says it expected of a tree that has
+-- another than its input gives: the input's, as its schemes that hash a tree
+-- as they fetch it say, or the one the tree has.
+data ExpectedHash = ExpectsGiven | ExpectsFetched
+  deriving (Eq, Show)
+
+-- | Hold a tree, by the digest of its NAR, to the hash its input, named by
+-- its URL, gives, if it gives one.
+holdToNarHash :: (MonadEval m) => ExpectedHash -> Text -> Maybe BS.ByteString -> BS.ByteString -> m ()
+holdToNarHash expected shown given digest =
+  forM_ given $ \hash ->
+    unless (hash == digest) . throwEvalErrorWithStatus hashMismatchStatus $ case expected of
+      ExpectsGiven -> narHashMismatch shown hash digest
+      ExpectsFetched -> narHashMismatch shown digest hash
+
+-- | Upstream's words for a tree of another NAR hash than its input, named by
+-- its URL, gives: the digest that is said to be expected, then the one that
+-- is said to be what it got.
+narHashMismatch :: Text -> BS.ByteString -> BS.ByteString -> Text
+narHashMismatch shown expected got = "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri expected <> "' but got '" <> sri got <> "'"
   where
-    facts (_, _, fields) = (fcStorePath fields, "sha256-" <> fcNarHash fields)
+    sri = TE.decodeUtf8Lenient . narHashText
+
+-- | Fail as a fetch failed, under the lines of context it carries.
+throwFetchFailure :: (MonadEval m) => FetchFailure -> m a
+throwFetchFailure (FetchFailure traces message) = foldr addErrorTrace (throwEvalError message) traces
+
+-- | The set upstream describes a fetched tree by, as the fetchers that take
+-- any input return it and a flake's outputs are given it: its path and NAR
+-- hash, and what its input's attributes say of its revision, its count of
+-- revisions and when it was last modified.  A git input's has its
+-- @submodules@ flag too, and the commit a dirty work tree is of.  A tree that
+-- has no revision is given that of no commit and a count of 0, as @fetchGit@
+-- gives them.
+fetchedTreeSet :: (MonadEval m) => FetchedInput -> m NixValue
+fetchedTreeSet fetched = do
+  rev <- inputFeatureAttr inputRev input
+  revCount <- inputAttr (maybeIntAttr "revCount") input
+  lastModified <- inputAttr (maybeIntAttr "lastModified") input
+  submodules <- inputAttr (maybeBoolAttr "submodules") input
+  dirty <- inputAttr dirtyAttrs input
+  count <- case (revCount, fetchedUncounted fetched) of
+    (Nothing, Just reason) -> failingThunk reason
+    _ -> evaluated (VInt (maybe 0 fromIntegral revCount))
+  known <-
+    traverse evaluated . Map.fromList $
+      [ ("outPath", storePathString (canonPathValue (fetchedPath fetched))),
+        ("narHash", mkStrBytes (narHashText (fetchedNarHash fetched)))
+      ]
+        ++ [("submodules", VBool (submodules == Just True)) | inputScheme input == Just SchemeGit]
+        ++ revision (maybe nullRevision (bytesToHexText . snd) rev)
+        ++ dirty
+        ++ foldMap modified lastModified
+  VAttrs <$> attrSetFromMap SetFetchedTree (Map.insert "revCount" count known)
+  where
+    input = fetchedInput fetched
+    -- The short one is given beside the long one alone.
+    dirtyAttrs attrs =
+      maybeStrAttr "dirtyRev" attrs >>= \case
+        Nothing -> pure []
+        Just long -> do
+          short <- maybeStrAttr "dirtyShortRev" attrs
+          pure (("dirtyRev", mkStrBytes long) : [("dirtyShortRev", mkStrBytes given) | given <- toList short])
+    revision hex = [("rev", mkStr hex), ("shortRev", mkStr (shortRevision hex))]
+    modified seconds =
+      [ ("lastModified", VInt (fromIntegral seconds)),
+        ("lastModifiedDate", mkStr (T.pack (formatTime defaultTimeLocale "%Y%m%d%H%M%S" (posixSecondsToUTCTime (fromIntegral seconds)))))
+      ]
 
 -- | What an input's attributes give under a reader of them.
 inputAttr :: (MonadEval m) => (Attrs -> Checked a) -> Input -> m a
@@ -4834,28 +4884,98 @@ fetchingInput shown = "while fetching the input '" <> shown <> "'"
 -- refused as the input's attributes refuse one.
 refuseFinalInput :: InputContext -> Input -> Checked ()
 refuseFinalInput ctx input = do
-  final <- maybeBoolAttr "__final" (inputAttrs input)
-  when (final == Just True) $ do
+  final <- isFinalInput (inputAttrs input)
+  when final $ do
     url <- inputToUrlString ctx [] input
     refuse ("input '" <> bytesToTextLossy url <> "' is not allowed to use the '__final' attribute")
 
+-- ---------------------------------------------------------------------------
+-- Fetching a git input
+-- ---------------------------------------------------------------------------
+
+-- | What reads a git input's bytes as text, as an error names it.
+gitFetching :: Text
+gitFetching = "fetching a Git repository"
+
+-- | The tree of a git input, fetched as upstream's git scheme fetches one:
+-- the revision is refused first when its algorithm is not one Git has
+-- ('checkGitRev'), as upstream's fetch begins with that check, and then
+-- @exportIgnore@ asked for with @submodules@; an attribute nova-nix does
+-- not implement is refused, unless it is a flag that is off; the rest of
+-- what the fetch reads is read ('fetchGitArgs'), and the revision is fetched
+-- ('fetchGitRevision').
+fetchGitTree :: (MonadEval m) => Input -> m FetchedInput
+fetchGitTree input = do
+  rev <- inputFeatureAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev)
+  -- Upstream has no rule for whether a repository's export-ignore
+  -- entries reach into its submodules, so it refuses the two together.
+  exportIgnore <- inputAttr (maybeBoolAttr "exportIgnore") input
+  submodules <- inputAttr (maybeBoolAttr "submodules") input
+  when (exportIgnore == Just True && submodules == Just True) $
+    throwEvalError "exportIgnore and submodules are not supported together yet"
+  case Map.keys (Map.filterWithKey asksUnimplemented (inputAttrs input)) of
+    unimplemented : _ -> throwEvalError ("nova-nix does not implement the git attribute '" <> unimplemented <> "'")
+    [] -> pure ()
+  -- The tree is held to the NAR hash once it is fetched; one that does not
+  -- read is refused here, ahead of the name, as upstream refuses it.
+  void (inputFeatureAttr inputNarHash input)
+  args <- fetchGitArgs rev input
+  tree <- fetchGitRevision args
+  pure
+    FetchedInput
+      { fetchedPath = fcStorePath (gtFacts tree),
+        fetchedNarHash = fcNarHash (gtFacts tree),
+        fetchedInput = input {inputAttrs = gitFacts args tree (inputAttrs input)},
+        fetchedUncounted = gtUncounted tree
+      }
+  where
+    asksUnimplemented name value =
+      name `notElem` supportedGitAttrs && not (name `elem` ["lfs", "verifyCommit"] && value == AttrBool False)
+
+-- | A git input's attributes with what its fetch found out, as upstream's
+-- git scheme sets them.  A commit's keep what the input gives of it: a lock
+-- file states them, and they are not checked, since unlike the NAR hash
+-- they pin nothing.  A work tree's are its own whatever is given; a dirty
+-- one has no revision, and names the commit it is of, when there is one,
+-- as dirty.  A shallow fetch counts no revisions, and nor does a dirty
+-- tree, so a count given stands for them, but not for those of a clean work
+-- tree that could not be counted.
+gitFacts :: FetchGitArgs -> GitTree -> Attrs -> Attrs
+gitFacts args tree = case gtSource tree of
+  CommitTree ref -> found keepGiven (Just ref) . keepGiven "lastModified" modified
+  WorkTree ref CleanWorkTree -> found Map.insert ref . Map.insert "lastModified" modified . (if isJust (gtUncounted tree) then Map.delete "revCount" else id)
+  WorkTree _ (DirtyWorkTree commit) -> maybe id dirty commit . Map.insert "lastModified" modified
+  where
+    facts = gtFacts tree
+    keepGiven = Map.insertWith (\_ given -> given)
+    found set ref =
+      set "rev" (revisionAttr (fcRev facts))
+        . (if fgaShallow args || isJust (gtUncounted tree) then id else set "revCount" (AttrInt (fromInteger (fcRevCount facts))))
+        . maybe id (set "ref" . AttrString) ref
+    modified = AttrInt (fromInteger (fcLastModified facts))
+    dirty commit = Map.insert "dirtyRev" (text (commit <> dirtySuffix)) . Map.insert "dirtyShortRev" (text (shortRevision commit <> dirtySuffix))
+    dirtySuffix = "-dirty"
+    text = AttrString . TE.encodeUtf8
+    -- A SHA-1 needs no name, and one of Git's other algorithm is read as a
+    -- revision only with it.
+    revisionAttr hex
+      | T.length hex == T.length nullRevision = text hex
+      | otherwise = text ("sha256:" <> hex)
+
 -- | What nova-nix's fetch reads of a git input's attributes once the
 -- fetch starts, where upstream's git scheme reads them as it fetches,
--- the revision in the hex git is handed and the declared NAR hash in
--- SRI given.
-fetchGitArgs :: (MonadEval m) => Maybe Text -> Maybe Text -> Input -> m FetchGitArgs
-fetchGitArgs rev narHash input = do
+-- the revision in the hex git is handed given.
+fetchGitArgs :: (MonadEval m) => Maybe Text -> Input -> m FetchGitArgs
+fetchGitArgs rev input = do
   url <- text =<< attr (strAttr "url")
-  -- The name, which the cache is keyed by, and the NAR hash are read
-  -- before the clone, where 2.36.0 reads them after it: when the clone
-  -- itself would fail, a refusal of either comes here instead.
-  name <- maybe (pure "source") text =<< attr (maybeStrAttr "name")
+  -- The name, which the cache is keyed by, is read before the clone, where
+  -- upstream reads it after: when the clone itself would fail, a refusal of
+  -- the name comes here instead.
+  name <- text =<< attr inputName
   ref <- traverse text =<< attr (maybeStrAttr "ref")
   submodules <- fromMaybe False <$> attr (maybeBoolAttr "submodules")
   shallow <- fromMaybe False <$> attr (maybeBoolAttr "shallow")
   allRefs <- fromMaybe False <$> attr (maybeBoolAttr "allRefs")
-  lastModified <- fmap toInteger <$> attr (maybeIntAttr "lastModified")
-  revCount <- fmap toInteger <$> attr (maybeIntAttr "revCount")
   pure
     FetchGitArgs
       { fgaUrl = url,
@@ -4864,59 +4984,56 @@ fetchGitArgs rev narHash input = do
         fgaRev = rev,
         fgaSubmodules = submodules,
         fgaShallow = shallow,
-        fgaAllRefs = allRefs,
-        fgaNarHash = narHash,
-        fgaLastModified = lastModified,
-        fgaRevCount = revCount
+        fgaAllRefs = allRefs
       }
   where
     attr reader = inputAttr reader input
-    text = decodedText "builtins.fetchGit"
+    text = decodedText gitFetching
 
--- | Fetch one revision of the input named first into the store, or its
--- work tree; returns the facts about it and what it read.  The URL's
--- transport and @ref@ are validated before they reach git ('checkGitUrl',
--- 'checkGitRef'), and @rev@ reaches it as the hex of its digest
--- ('checkGitRev'); neither of the last two may lead with @-@.  What fails
--- as the tree is fetched does so under upstream's line naming the input
--- ('fetchingInput').
-fetchGitRevision :: (MonadEval m) => Text -> FetchGitArgs -> m (FetchCache, FetchedTree)
-fetchGitRevision shown args = do
-  (fields, tree) <- addErrorTrace (fetchingInput shown) $
-    case (,) <$> checkGitUrl (fgaUrl args) <*> traverse checkGitRef (fgaRef args) of
-      Left err -> throwEvalError err
-      Right (url, checkedRef) -> do
-        -- Only a pinned rev is cached: a bare ref means "whatever this
-        -- branch points at now", which a note taken earlier cannot
-        -- answer.
-        cached <- case fgaRev args of
-          Nothing -> pure Nothing
-          Just rev -> do
-            entry <- lookupFetchCache (fetchCacheKey url (fgaName args) rev (fgaSubmodules args) (fgaShallow args))
-            case entry >>= decodeFetchCache of
-              Nothing -> pure Nothing
-              Just fields -> do
-                -- The note is only good while the tree it names is still
-                -- there, and a hit has to re-record the write the fetch
-                -- it stands in for would have recorded: on disk and
-                -- registered are different facts, and a derivation naming
-                -- an unregistered outPath fails to build.
-                adopted <- adoptStorePath (fcStorePath fields)
-                pure (if adopted then Just fields else Nothing)
-        case cached of
-          -- A pinned revision is always fetched as a commit.
-          Just hit -> pure (hit, CommitTree)
-          Nothing -> fetchGitUncached args {fgaUrl = url} checkedRef
-  -- A declared narHash pins the tree; a mismatch is an error on the hit
-  -- and fresh paths alike, never a silent recompute.  The two are
-  -- compared in SRI, which spells one hash one way, and refused under no
-  -- line, as @checkLocks@ in fetchers.cc at 2.36.0 refuses them: "expected"
-  -- is what the fetch produced and "got" the declared pin.
-  forM_ (fgaNarHash args) $ \declared ->
-    let produced = "sha256-" <> fcNarHash fields
-     in unless (produced == declared) $
-          throwEvalError ("NAR hash mismatch in input '" <> shown <> "', expected '" <> produced <> "' but got '" <> declared <> "'")
-  pure (fields, tree)
+-- | What a fetch of a git input gives: the facts about its tree, what the
+-- tree was read from, and why its revisions could not be counted, where
+-- they could not ('countRevisions').
+data GitTree = GitTree
+  { gtFacts :: !FetchCache,
+    gtSource :: !FetchedTree,
+    gtUncounted :: !(Maybe Text)
+  }
+
+-- | Fetch one revision of a git input into the store, or its work tree.  The
+-- URL's transport and @ref@ are validated before they reach git
+-- ('checkGitUrl', 'checkGitRef'), and @rev@ reaches it as the hex of its
+-- digest ('checkGitRev'); neither of the last two may lead with @-@.
+fetchGitRevision :: (MonadEval m) => FetchGitArgs -> m GitTree
+fetchGitRevision args = do
+  url <- either throwEvalError pure (checkGitUrl (fgaUrl args))
+  givenRef <- either throwEvalError pure (traverse checkGitRef (fgaRef args))
+  -- Only a pinned rev is cached: a bare ref means "whatever this
+  -- branch points at now", which a note taken earlier cannot
+  -- answer.
+  cached <- case fgaRev args of
+    Nothing -> pure Nothing
+    Just rev -> do
+      entry <- lookupFetchCache (fetchCacheKey url (fgaName args) rev (fgaSubmodules args) (fgaShallow args))
+      case entry >>= decodeFetchCache >>= \fields -> (,) fields <$> notedRef givenRef fields of
+        Nothing -> pure Nothing
+        Just noted@(fields, _) -> do
+          -- The note is only good while the tree it names is still
+          -- there, and a hit has to re-record the write the fetch
+          -- it stands in for would have recorded: on disk and
+          -- registered are different facts, and a derivation naming
+          -- an unregistered outPath fails to build.
+          adopted <- adoptStorePath (fcStorePath fields)
+          pure (if adopted then Just noted else Nothing)
+  case cached of
+    -- A pinned revision is always fetched as a commit.
+    Just (hit, ref) -> pure (GitTree hit (CommitTree ref) Nothing)
+    Nothing -> fetchGitUncached args {fgaUrl = url} givenRef
+  where
+    -- The ref the fetch a note stands for was of: the same whether the fetch
+    -- is made or remembered, so a note that does not know it is none.
+    notedRef givenRef fields
+      | asksDefaultRef args = fcDefaultRef fields
+      | otherwise = Just (TE.encodeUtf8 (fromMaybe defaultFetchRef givenRef))
 
 -- | Where a fetch reads its tree from ('treeSource').
 data TreeSource
@@ -4937,8 +5054,8 @@ treeSource args remote = case remote of
   _ -> pure CommitSource
 
 -- | What a fetch read its tree from: a commit, or a work tree, clean or
--- dirty.
-data FetchedTree = CommitTree | WorkTree !WorkTreeState
+-- dirty, and the ref each was read at, when that is known.
+data FetchedTree = CommitTree !BS.ByteString | WorkTree !(Maybe BS.ByteString) !WorkTreeState
 
 -- | Whether a work tree holds what its HEAD commit holds, as git's status
 -- of it says, the files git does not track aside.
@@ -4947,26 +5064,6 @@ data WorkTreeState
   | -- | One that does not, with the commit its HEAD names, when it names
     -- one.
     DirtyWorkTree !(Maybe Text)
-
--- | The facts a fetch hands back, with the @lastModified@ and @revCount@
--- the input gives in place of the commit's, as upstream's git scheme
--- takes them: a lock file states them, and they are not checked, since
--- unlike the NAR hash they pin nothing.  A work tree's @lastModified@ is
--- its own whatever is given, and so is a clean one's @revCount@ unless
--- the fetch is shallow; a shallow fetch and a dirty tree count none, so a
--- given @revCount@ stands for them.  What the fetch remembers is the
--- commit's own, so a given value never reaches another fetch.
-givenFacts :: FetchGitArgs -> FetchedTree -> FetchCache -> FetchCache
-givenFacts args tree fields =
-  fields {fcLastModified = lastModified, fcRevCount = revCount}
-  where
-    lastModified = case (tree, fgaLastModified args) of
-      (CommitTree, Just given) -> given
-      _ -> fcLastModified fields
-    revCount = case (tree, fgaRevCount args) of
-      (WorkTree CleanWorkTree, _) | not (fgaShallow args) -> fcRevCount fields
-      (_, Just given) -> given
-      _ -> fcRevCount fields
 
 -- | The fetch-everything refspec @allRefs@ selects, upstream's exact
 -- spelling: every remote ref lands under the same local name, so a
@@ -4977,103 +5074,144 @@ allRefsFetchSpec = "refs/*:refs/*"
 
 -- | The fetch itself, when nothing is remembered about it, with the tree
 -- it read: a work tree from where it is ('fetchWorkTree'), and a commit
--- from a clone of it ('fetchGitCommit').  @checkedRef@ has already passed
+-- from a clone of it ('fetchGitCommit').  The ref given has already passed
 -- 'checkGitRef', and the revision 'checkGitRev'.
-fetchGitUncached :: (MonadEval m) => FetchGitArgs -> Maybe Text -> m (FetchCache, FetchedTree)
-fetchGitUncached args checkedRef = do
+fetchGitUncached :: (MonadEval m) => FetchGitArgs -> Maybe Text -> m GitTree
+fetchGitUncached args givenRef = do
   remote <- gitRemote hostPathRules (fgaUrl args)
   source <- treeSource args remote
   case source of
-    CommitSource -> (,CommitTree) <$> fetchGitCommit args checkedRef remote
+    CommitSource -> do
+      ref <- maybe (defaultRef args remote) (pure . TE.encodeUtf8) givenRef
+      fetchGitCommit args (gitRef ref) remote (CommitTree ref)
     WorkTreeSource path
       -- Upstream reads each submodule of a work tree from that
       -- submodule's own work tree, which nova-nix does not read, so a work
       -- tree whose submodules are asked for is read from its HEAD commit,
       -- each submodule at the commit that one records.
-      | fgaSubmodules args -> (,WorkTree CleanWorkTree) <$> fetchGitCommit args checkedRef remote
+      | fgaSubmodules args -> do
+          ref <- headRef (workTreeSite path)
+          fetchGitCommit args (maybe defaultFetchRef gitRef ref) remote (WorkTree ref CleanWorkTree)
       | otherwise -> fetchWorkTree args path
+  where
+    -- A ref read of a repository's HEAD as git is handed it: by HEAD's own
+    -- name where its bytes are no UTF-8, and so no argument.
+    gitRef = fromRight defaultFetchRef . TE.decodeUtf8'
 
--- | A commit fetched into a scratch clone and copied out to the store.
--- The clone is removed once, when the fetch has succeeded, or by
--- 'onEvalError' when any step throws: a failing fetch must not leave the
--- clone behind.  A clone that cannot be removed is reported and left
--- ('discardScratchDir'), as upstream reports a temporary it cannot remove.
-fetchGitCommit :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> m FetchCache
-fetchGitCommit args checkedRef remote = do
+-- | The ref a commit is fetched at where the input names none, as upstream's
+-- git scheme finds it: the one the repository's HEAD names, or HEAD itself
+-- where a revision says which commit, unless every ref is fetched.
+defaultRef :: (MonadEval m) => FetchGitArgs -> GitRemote -> m BS.ByteString
+defaultRef args remote
+  | asksDefaultRef args =
+      commitReach remote >>= \case
+        FetchedByGit -> TE.encodeUtf8 <$> (gitFetchUrl hostPathRules remote >>= remoteHeadRef)
+        ReadInPlace -> fromMaybe headName <$> headRef (workTreeSite (gitRemoteText remote))
+  | otherwise = pure headName
+  where
+    headName = TE.encodeUtf8 defaultFetchRef
+
+-- | Whether a fetch asks the repository which ref its HEAD names: no ref is
+-- given, nor a revision unless every ref is fetched.
+asksDefaultRef :: FetchGitArgs -> Bool
+asksDefaultRef args = isNothing (fgaRef args) && (isNothing (fgaRev args) || fgaAllRefs args)
+
+-- | The ref the HEAD of the repository at a site names, as its bytes, or
+-- nothing where it names a commit itself, for which git answers 1.
+headRef :: (MonadEval m) => GitSite -> m (Maybe BS.ByteString)
+headRef site = named <$> gitOutputUnless [1] site ["symbolic-ref", "--quiet", "HEAD"] ""
+  where
+    named written = mfilter (not . BS.null) (Just (fromMaybe written (BS.stripSuffix "\n" written)))
+
+-- | A commit fetched into a scratch clone and copied out to the store, given
+-- what its tree is read from.  The clone is removed once, when the fetch has
+-- succeeded, or by 'onEvalError' when any step throws: a failing fetch must
+-- not leave the clone behind.  A clone that cannot be removed is reported and
+-- left ('discardScratchDir'), as upstream reports a temporary it cannot
+-- remove.
+fetchGitCommit :: (MonadEval m) => FetchGitArgs -> Text -> GitRemote -> FetchedTree -> m GitTree
+fetchGitCommit args ref remote source = do
   cloneDir <- createScratchDir "nova-nix-fetchgit-"
-  (fetchGitInClone args checkedRef remote cloneDir <* discardScratchDir cloneDir)
+  (fetchGitInClone args ref remote source cloneDir <* discardScratchDir cloneDir)
     `onEvalError` discardScratchDir cloneDir
 
 -- | Every step of a commit's fetch that can throw, run under
 -- 'fetchGitCommit'\'s scratch-dir cleanup.
-fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m FetchCache
-fetchGitInClone args checkedRef remote cloneDir = do
-  clone <- checkOutCommit args checkedRef remote cloneDir
+fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Text -> GitRemote -> FetchedTree -> Text -> m GitTree
+fetchGitInClone args ref remote source cloneDir = do
+  clone <- checkOutCommit args ref remote cloneDir
   let url = fgaUrl args
       name = fgaName args
       shallow = fgaShallow args
   rev <- gitText clone ["rev-parse", "HEAD"]
-  -- Truncated history cannot answer rev-list: the count would be the
-  -- fetch depth, not the revision's depth, and @revCount@ can reach a
-  -- derivation's environment.  Upstream reports 0 under @shallow@ (its
-  -- fetcher skips computing the attribute and eval fills the default;
-  -- observed from nix-instantiate 2.33.2), so 0 is recorded here and
-  -- cache hits replay it.
-  revCount <-
-    if shallow
-      then pure 0
-      else gitDecimal clone ["rev-list", "--count", "HEAD"]
-  lastModified <- commitTime clone "HEAD"
-  removeGitMetadata "builtins.fetchGit" cloneDir
+  -- A shallow repository's commits come to the clone without what says that
+  -- their parents are missing, and git shows no commit whose parents it looks
+  -- for in vain, so a repository read where it is answers for its commit.
+  reach <- commitReach remote
+  let history = case reach of
+        ReadInPlace -> workTreeSite (gitRemoteText remote)
+        FetchedByGit -> clone
+  counted <- countRevisions args history (gitRemoteText remote) rev
+  lastModified <- commitTime history rev
+  removeGitMetadata cloneDir
   storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
   narHash <- narHashOfPath cloneDir
   let fields =
         FetchCache
           { fcStorePath = storePath,
             fcRev = rev,
-            fcRevCount = revCount,
+            fcRevCount = fromRight 0 counted,
             fcLastModified = lastModified,
-            fcNarHash = bytesToBase64 narHash
+            fcDefaultRef = case source of
+              CommitTree named | asksDefaultRef args -> Just named
+              _ -> Nothing,
+            fcNarHash = narHash
           }
   -- Remembered only for a pinned revision; see fetchGitRevision.  @allRefs@ is
   -- deliberately not in the key: it changes only whether a fetch can
-  -- succeed, never what a given revision's entry holds.
-  case fgaRev args of
-    Nothing -> pure ()
-    Just pinned -> writeFetchCache (fetchCacheKey url name pinned (fgaSubmodules args) shallow) (encodeFetchCache fields)
-  pure fields
+  -- succeed, never what a given revision's entry holds.  One whose revisions
+  -- could not be counted is not, as the note could not say so.
+  case (fgaRev args, counted) of
+    (Just pinned, Right _) -> writeFetchCache (fetchCacheKey url name pinned (fgaSubmodules args) shallow) (encodeFetchCache fields)
+    _ -> pure ()
+  pure (GitTree fields source (uncountedReason counted))
 
--- | A commit fetched into an empty directory made its clone and checked out
--- there, its submodules below it where they are asked for
+-- | Why the revisions were not counted, where they were not.
+uncountedReason :: Either Text Integer -> Maybe Text
+uncountedReason = either Just (const Nothing)
+
+-- | How many revisions the history of a commit has in the repository at a
+-- site, or upstream's words for why that is not known, which name the
+-- repository as given: a shallow repository has not all of them.  A fetch
+-- that is to be shallow does not count them, and gives 0.
+countRevisions :: (MonadEval m) => FetchGitArgs -> GitSite -> Text -> Text -> m (Either Text Integer)
+countRevisions args site shown commit
+  | fgaShallow args = pure (Right 0)
+  | otherwise = do
+      shallow <- gitText site ["rev-parse", "--is-shallow-repository"]
+      if shallow == "true"
+        then pure (Left ("'" <> shown <> "' is a shallow Git repository, so 'revCount' is not available"))
+        else Right <$> gitDecimal site ["rev-list", "--count", commit]
+
+-- | A commit fetched at a ref into an empty directory made its clone and
+-- checked out there, its submodules below it where they are asked for
 -- ('checkOutSubmodules'), and every file it records as executable marked
 -- so.  Answers the site of the clone.
-checkOutCommit :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m GitSite
-checkOutCommit args checkedRef remote cloneDir = do
+checkOutCommit :: (MonadEval m) => FetchGitArgs -> Text -> GitRemote -> Text -> m GitSite
+checkOutCommit args ref remote cloneDir = do
   let depthArgs = if fgaShallow args then ["--depth", "1"] else []
-      -- A repository read where it is, where upstream fetches nothing: a
-      -- pinned rev is itself the refspec, as upstream reads it whether or
-      -- not a ref holds it, under @allRefs@ too: a depth-1 fetch of a
-      -- branch tip cannot contain any other revision, so asking for the
-      -- SHA is what lets @shallow@ and @rev@ compose.  @allRefs@ with no
-      -- rev fetches everything.
-      fetchTarget
-        | Just pinned <- fgaRev args = pinned
-        | fgaAllRefs args = allRefsFetchSpec
-        | otherwise = fromMaybe defaultFetchRef checkedRef
-      -- The pinned rev when there is one; under an allRefs fetch with
-      -- only a ref, that ref (FETCH_HEAD after a refs/* fetch is
-      -- whichever ref arrived last, not the named one); otherwise
-      -- whatever the fetch brought down.
-      fetchedTarget = case (fgaRev args, fgaAllRefs args, checkedRef) of
-        (Just pinned, _, _) -> pinned
-        (Nothing, True, Just ref) -> ref
-        _ -> fetchHeadRef
   -- The commit reaches the clone as upstream's fetch reaches it
   -- ('commitReach'); every other step runs in the clone as upstream's git
   -- library reads a commit, under none of the variables that would point
   -- git at another repository and none of the user's configuration
   -- ('CommitEnvironment').
   reach <- commitReach remote
+  -- In a repository read where it is, where upstream fetches nothing, the
+  -- commit is looked up first, so a depth-1 fetch asks for it and not for a
+  -- branch whose tip is another, and git is handed no name to fetch.
+  inPlace <- case reach of
+    ReadInPlace -> Just <$> commitInPlace (workTreeSite (gitRemoteText remote)) ref (fgaRev args)
+    FetchedByGit -> pure Nothing
   -- The template, and the empty file git reads as the global
   -- configuration, are written before the repository is made.
   writeScratchFile cloneDir (map TE.encodeUtf8 (cloneTemplate ++ ["info", "attributes"])) committedAttributes
@@ -5086,25 +5224,36 @@ checkOutCommit args checkedRef remote cloneDir = do
   -- it takes its work tree once the commit is there.
   git ["init", "--quiet", "--bare", "--template=" <> templateDirectory cloneDir, ".git"]
   git ["remote", "add", "origin", "--", gitRemoteText remote]
-  checkoutTarget <- case reach of
-    ReadInPlace -> do
-      -- @--@ before the remote: git keeps parsing options after it, so
-      -- without a separator a refspec is indistinguishable from a flag.
-      git (["fetch", "--quiet"] ++ depthArgs ++ ["--", "origin", fetchTarget])
-      pure fetchedTarget
-    FetchedByGit -> fetchAsUpstream args checkedRef remote (GitSite cloneDir gitTransportConfig InheritedEnvironment)
+  checkoutTarget <- case inPlace of
+    Just commit -> commit <$ git (["fetch", "--quiet"] ++ depthArgs ++ ["--", "origin", commit])
+    Nothing -> fetchAsUpstream args ref remote (GitSite cloneDir gitTransportConfig InheritedEnvironment)
   git ["config", "core.bare", "false"]
   -- Forced, as a fetch may have given HEAD the commit the work tree,
   -- empty, is then taken to have deleted.  Trailing @--@, not leading:
   -- @git checkout -- X@ reads X as a pathspec, the opposite of what a
   -- leading separator means elsewhere.
-  -- A pinned revision is checked out as the commit it names: by its digest
-  -- alone, git would check out a branch of that name first, and under
-  -- @allRefs@ the repository it is fetched from can have one, at any commit.
-  git ["checkout", "--quiet", "--force", maybe checkoutTarget (<> "^{commit}") (fgaRev args), "--"]
+  -- A revision is checked out as the commit it names: by its digest alone,
+  -- git would check out a branch of that name first, and under @allRefs@ the
+  -- repository it is fetched from can have one, at any commit.  A pinned one
+  -- can be the object of an annotated tag, which a fetch of its commit does
+  -- not bring, so where the commit was looked up the commit is checked out.
+  git ["checkout", "--quiet", "--force", maybe checkoutTarget (<> "^{commit}") (inPlace <|> fgaRev args), "--"]
   markExecutablesFromIndex clone
   when (fgaSubmodules args) (checkOutSubmodules args remote clone)
   pure clone
+
+-- | The commit a fetch reads from the repository at a site, as upstream's git
+-- library looks it up there: the revision the fetch is pinned to, which the
+-- repository must hold, or else the one the ref names.  Either is refused
+-- in the library's words where the repository has none.
+commitInPlace :: (MonadEval m) => GitSite -> Text -> Maybe Text -> m Text
+commitInPlace site ref pinned = do
+  -- git answers 1 for a name that names no commit.
+  found <- gitLineUnless [1] site ["rev-parse", "--verify", "--quiet", fromMaybe ref pinned <> "^{commit}"]
+  when (T.null found) . throwEvalError $ case pinned of
+    Just rev -> "getting Git object '" <> rev <> "': object not found - no match for id (" <> rev <> ") (libgit2 error code = 9)"
+    Nothing -> "resolving Git reference '" <> ref <> "': revspec '" <> ref <> "' not found (libgit2 error code = 4)"
+  pure found
 
 -- | The submodules of the commit checked out at a site, each fetched and
 -- checked out at its path there ('checkOutCommit'), and its own below it,
@@ -5145,11 +5294,11 @@ checkOutSubmodule args base clone submodule = do
   shown <- inputUrlText input
   addErrorTrace (fetchingInput shown) $ do
     rev <- inputFeatureAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev)
-    submoduleArgs <- fetchGitArgs rev Nothing input
+    submoduleArgs <- fetchGitArgs rev input
     checkedUrl <- either throwEvalError pure (checkGitUrl (fgaUrl submoduleArgs))
     submoduleRemote <- gitRemote hostPathRules checkedUrl
     place <- submodulePlace clone (smPath submodule)
-    void (checkOutCommit submoduleArgs {fgaUrl = checkedUrl} (Just defaultFetchRef) submoduleRemote place)
+    void (checkOutCommit submoduleArgs {fgaUrl = checkedUrl} defaultFetchRef submoduleRemote place)
 
 -- | What a relative URL in the @.gitmodules@ of a commit starts from, given
 -- the repository it is of and the site it is checked out at, as upstream's
@@ -5164,9 +5313,9 @@ submoduleUrlBase remote clone =
   commitReach remote >>= \case
     FetchedByGit -> gitFetchUrl hostPathRules remote >>= asConfigured (workTreeSite (gsRepository clone))
     ReadInPlace -> do
-      -- git answers 1 for a HEAD that names a commit and no branch.
-      branch <- gitLineUnless [1] site ["symbolic-ref", "--quiet", "HEAD"]
-      tracked <- if T.null branch then pure "" else gitLine site ["for-each-ref", "--format=%(upstream:remotename)", branch]
+      -- A branch whose name is no UTF-8 is no argument to ask git with.
+      branch <- (>>= either (const Nothing) Just . TE.decodeUtf8') <$> headRef site
+      tracked <- maybe (pure "") (\ref -> gitLine site ["for-each-ref", "--format=%(upstream:remotename)", ref]) branch
       -- git answers 1 for a key that is not set.
       urls <- traverse (\name -> gitLineUnless [1] site ["config", "--get", "remote." <> name <> ".url"]) (filter (`notElem` ["", "."]) [tracked, "origin"])
       maybe (repositoryPath site) (asConfigured site) (find (not . T.null) urls)
@@ -5205,7 +5354,7 @@ submodulePlace clone path = do
           let entry = dir <> "/" <> name
           kind <- entryFileType entry listedType
           if kind == "directory" then pure entry else refused
-    refused = throwEvalError ("builtins.fetchGit: the checkout holds no empty directory at the path of the submodule '" <> bytesToTextLossy (pathBytes path) <> "'")
+    refused = throwEvalError ("the checkout holds no empty directory at the path of the submodule '" <> bytesToTextLossy (pathBytes path) <> "'")
 
 -- | A work tree fetched as upstream's git scheme fetches one, from where
 -- it is: the files git tracks there as they are on disk, whatever its
@@ -5213,22 +5362,24 @@ submodulePlace clone path = do
 -- from that commit's tree, or whose files differ from the index, is
 -- dirty, as upstream's git library decides it for a status
 -- ('workTreeStatus'), and warned of or refused as the policy has it
--- ('heedDirtyTree'): it has no revision, and names the
--- commit, when there is one, only as it is dirty ('dirtyRevisions').  Its
--- @lastModified@ is the commit's, or 0 while HEAD names none, and so is a
--- clean one's @revCount@ unless the fetch is shallow; a dirty one counts
--- none.  Nothing is remembered of it, since what it holds is no
--- commit's.
-fetchWorkTree :: (MonadEval m) => FetchGitArgs -> Text -> m (FetchCache, FetchedTree)
+-- ('heedDirtyTree'): it has no revision, and names the commit, when there
+-- is one, only as it is dirty.  Its @lastModified@ is the commit's, or 0
+-- while HEAD names none, and so is a clean one's @revCount@ unless the fetch
+-- is shallow; a dirty one counts none.  Nothing is remembered of it, since
+-- what it holds is no commit's.
+fetchWorkTree :: (MonadEval m) => FetchGitArgs -> Text -> m GitTree
 fetchWorkTree args path = do
   headRev <- workTreeHead path
   (dirty, files) <- workTreeStatus path headRev
   when dirty (heedDirtyTree path)
   let state = if dirty then DirtyWorkTree headRev else CleanWorkTree
   lastModified <- maybe (pure 0) (commitTime (workTreeSite path)) headRev
-  revCount <- case (state, headRev) of
-    (CleanWorkTree, Just commit) | not (fgaShallow args) -> gitDecimal (workTreeSite path) ["rev-list", "--count", commit]
-    _ -> pure 0
+  counted <- case (state, headRev) of
+    (CleanWorkTree, Just commit) -> countRevisions args (workTreeSite path) path commit
+    _ -> pure (Right 0)
+  ref <- case state of
+    CleanWorkTree -> headRef (workTreeSite path)
+    DirtyWorkTree _ -> pure Nothing
   (storePath, narHash) <- copyWorkTreeToStore path files (fgaName args)
   let fields =
         FetchCache
@@ -5236,11 +5387,12 @@ fetchWorkTree args path = do
             fcRev = case (state, headRev) of
               (CleanWorkTree, Just commit) -> commit
               _ -> nullRevision,
-            fcRevCount = revCount,
+            fcRevCount = fromRight 0 counted,
             fcLastModified = lastModified,
-            fcNarHash = bytesToBase64 narHash
+            fcDefaultRef = Nothing,
+            fcNarHash = narHash
           }
-  pure (fields, WorkTree state)
+  pure (GitTree fields (WorkTree ref state) (uncountedReason counted))
 
 -- | Say what the policy has a fetch say of a dirty work tree at a path:
 -- upstream's words, as a failure or as a warning, or nothing.
@@ -5265,7 +5417,7 @@ workTreeStatus :: (MonadEval m) => Text -> Maybe Text -> m (Bool, WorkTreeFiles)
 workTreeStatus path headRev = do
   -- git answers 1 where no key matches, and the defaults stand.
   listedSettings <- gitOutputUnless [1] site ["config", "-z", "--get-regexp", "^core\\.(autocrlf|filemode|symlinks|eol|safecrlf)$"] ""
-  settings <- either (throwEvalError . ("builtins.fetchGit: " <>)) pure (workTreeSettings listedSettings)
+  settings <- either (throwEvalError . ("Git repository '" <>) . ((path <> "': ") <>)) pure (workTreeSettings listedSettings)
   entries <- indexEntries <$> gitOutput site ("ls-files" : indexListingOptions) ""
   headTree <- traverse (\commit -> treeEntries <$> gitOutput site ["ls-tree", "-r", "-z", "--full-tree", commit] "") headRev
   let files = [entry | entry <- entries, isRegularFile (ieMode entry), ieStage entry == 0]
@@ -5323,7 +5475,7 @@ indexBlobsHoldingCr path objects = do
   result <- foldProgramOutput (gitProgram (workTreeSite path) args (BS.concat [object <> "\n" | object <- objects])) (blobAnswers objects) readBlobAnswers
   case (resultStatus result, blobsHoldingCr (resultOutput result)) of
     (0, Right holding) -> pure holding
-    (0, Left unread) -> throwEvalError ("builtins.fetchGit: git " <> T.unwords args <> " gave " <> unread)
+    (0, Left unread) -> throwEvalError ("git " <> T.unwords args <> " gave " <> unread)
     _ -> throwEvalError (gitFailure args result)
   where
     args = ["cat-file", "--batch"]
@@ -5493,11 +5645,11 @@ gitLine = gitLineUnless []
 gitLineUnless :: (MonadEval m) => [Int] -> GitSite -> [Text] -> m Text
 gitLineUnless silent site args = do
   written <- gitOutputUnless silent site args ""
-  decodedText "builtins.fetchGit" (fromMaybe written (BS.stripSuffix "\n" written))
+  decodedText gitFetching (fromMaybe written (BS.stripSuffix "\n" written))
 
 -- | A decimal git writes at a site.
 gitDecimal :: (MonadEval m) => GitSite -> [Text] -> m Integer
-gitDecimal site args = decodeDecimal "builtins.fetchGit" =<< gitText site args
+gitDecimal site args = decodeDecimal gitFetching =<< gitText site args
 
 -- | The time of a commit, as git shows it of the repository at a site.  A
 -- signature git would check, and report before the time where
@@ -5549,7 +5701,7 @@ configurationVariables = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
 
 -- | The refusal of a git subcommand that failed.
 gitFailure :: [Text] -> ProgramResult output -> Text
-gitFailure args result = "builtins.fetchGit: git " <> T.unwords args <> " failed: " <> bytesToTextLossy (resultErrors result)
+gitFailure args result = "git " <> T.unwords args <> " failed: " <> bytesToTextLossy (resultErrors result)
 
 -- | The options @git ls-files@ lists the index under as 'indexEntries'
 -- reads it.
@@ -5566,56 +5718,21 @@ markExecutablesFromIndex site = do
   listing <- gitOutput site ("ls-files" : indexListingOptions) ""
   traverse_ (setExecutableFile (gsRepository site)) (executablePaths (indexEntries listing))
 
--- | What @builtins.fetchGit@ hands back, from the few facts about a fetch
--- that are worth keeping.  Shared by the fetch and by the cache, so the two
--- cannot describe the same tree differently.
+-- | The facts about a fetched tree that are worth keeping.  Shared by the
+-- fetch and by the cache, so the two cannot describe the same tree
+-- differently.
 data FetchCache = FetchCache
   { fcStorePath :: !Text,
     fcRev :: !Text,
     fcRevCount :: !Integer,
     fcLastModified :: !Integer,
-    fcNarHash :: !Text
+    -- | The ref the repository's HEAD named, as its bytes, where the fetch
+    -- asked for it ('asksDefaultRef').
+    fcDefaultRef :: !(Maybe BS.ByteString),
+    -- | The SHA-256 digest of the tree's NAR.
+    fcNarHash :: !BS.ByteString
   }
   deriving (Eq, Show)
-
--- | What @builtins.fetchGit@ gives for a tree fetched, from the facts
--- about it, with the attributes that name a dirty work tree's commit.
-fetchGitResult :: (MonadCData m) => Bool -> FetchedTree -> FetchCache -> m NixValue
-fetchGitResult submodules tree fields =
-  let lastModifiedDate =
-        T.pack
-          ( formatTime
-              defaultTimeLocale
-              "%Y%m%d%H%M%S"
-              (posixSecondsToUTCTime (fromIntegral (fcLastModified fields)))
-          )
-   in valuesSet SetFetchGit $
-        Map.fromList
-          ( [ ("outPath", storePathString (canonPathValue (fcStorePath fields))),
-              ("rev", mkStr (fcRev fields)),
-              ("shortRev", mkStr (shortRevision (fcRev fields))),
-              ("revCount", VInt (fromIntegral (fcRevCount fields))),
-              ("submodules", VBool submodules),
-              ("lastModified", VInt (fromIntegral (fcLastModified fields))),
-              ("lastModifiedDate", mkStr lastModifiedDate),
-              ("narHash", mkStr ("sha256-" <> fcNarHash fields))
-            ]
-              ++ dirtyRevisions tree
-          )
-
--- | The attributes that name the commit a dirty work tree's HEAD names,
--- as upstream adds them: the revision and its short form, each marked
--- dirty.  A clean tree has none, and nor does a dirty one whose HEAD
--- names no commit yet.
-dirtyRevisions :: FetchedTree -> [(Text, NixValue)]
-dirtyRevisions tree = case tree of
-  WorkTree (DirtyWorkTree (Just commit)) ->
-    [ ("dirtyRev", mkStr (commit <> dirtySuffix)),
-      ("dirtyShortRev", mkStr (shortRevision commit <> dirtySuffix))
-    ]
-  _ -> []
-  where
-    dirtySuffix = "-dirty"
 
 -- | A revision's short form, its first seven hex digits.
 shortRevision :: Text -> Text
@@ -5650,8 +5767,10 @@ fetchCacheKey url name rev submodules shallow =
       if shallow then "shallow" else "full"
     ]
 
--- | One field per line, in a fixed order.  Anything that does not read back
--- as exactly five lines is treated as no entry at all.
+-- | One field per line, in a fixed order, the ref in base-16.  Anything that
+-- does not read back as exactly six lines is treated as no entry at all.  The
+-- hash is last, since its length shows whether the file was written to its
+-- end.
 encodeFetchCache :: FetchCache -> Text
 encodeFetchCache fields =
   T.intercalate
@@ -5660,42 +5779,40 @@ encodeFetchCache fields =
       fcRev fields,
       T.pack (show (fcRevCount fields)),
       T.pack (show (fcLastModified fields)),
-      fcNarHash fields
+      maybe "" bytesToHexText (fcDefaultRef fields),
+      bytesToBase64 (fcNarHash fields)
     ]
 
 -- | Read back what 'encodeFetchCache' wrote: 'Nothing' unless there are
--- exactly five lines, both counts are decimal and the NAR hash is a whole
+-- exactly six lines, both counts are decimal and the NAR hash is a whole
 -- base64 SHA-256.
 decodeFetchCache :: Text -> Maybe FetchCache
 decodeFetchCache raw = case T.splitOn "\n" raw of
-  [storePath, rev, revCount, lastModified, narHash] -> do
+  [storePath, rev, revCount, lastModified, ref, narHash] -> do
     count <- readDecimalMaybe revCount
     modified <- readDecimalMaybe lastModified
     -- Every field is checked, the last one included.  Truncation before
-    -- the last field yields fewer than five and is rejected above, but a
-    -- write cut inside narHash still yields five and would otherwise
+    -- the last field yields fewer than six and is rejected above, but a
+    -- write cut inside narHash still yields six and would otherwise
     -- decode as valid with a short hash - and an entry is trusted for as
     -- long as its store path survives.
-    validBase64Sha256 narHash
+    named <- hexToBytes ref
+    digest <- base64ToBytes narHash
+    guard (BS.length digest == BS.length (sha256Digest BS.empty) && bytesToBase64 digest == narHash)
     pure
       FetchCache
         { fcStorePath = storePath,
           fcRev = rev,
           fcRevCount = count,
           fcLastModified = modified,
-          fcNarHash = narHash
+          fcDefaultRef = mfilter (not . BS.null) (Just named),
+          fcNarHash = digest
         }
   _ -> Nothing
   where
     readDecimalMaybe t = case TR.decimal t of
       Right (value, rest) | T.null rest -> Just value
       _ -> Nothing
-    -- Base64 of 32 bytes: 44 characters, the last one the single pad.
-    validBase64Sha256 t =
-      if T.length t == 44 && T.all isBase64Char (T.init t) && T.last t == '='
-        then Just ()
-        else Nothing
-    isBase64Char c = isAsciiUpper c || isAsciiLower c || isDigit c || c == '+' || c == '/'
 
 -- | The remote git is handed for a git input's URL under the path rules
 -- given, as upstream's git scheme hands git one (@getRepoInfo@ in
@@ -5711,7 +5828,7 @@ gitRemote rules url = do
   if Url.urlScheme parsed /= "file"
     then pure (RemoteRepository url)
     else do
-      path <- decodedText "builtins.fetchGit" =<< inputStep (const (Url.gitUrlPath rules (Url.urlPath parsed)))
+      path <- decodedText gitFetching =<< inputStep (const (Url.gitUrlPath rules (Url.urlPath parsed)))
       absolute <-
         if "/" `T.isPrefixOf` path || Url.isAbsoluteHostPath rules (TE.encodeUtf8 path)
           then pure path
@@ -5759,18 +5876,12 @@ commitReach remote = case remote of
 -- progress on this process's standard error, from the URL upstream hands
 -- it ('gitFetchUrl'), for the refspec upstream asks for: every ref under
 -- @allRefs@, a pinned revision into a ref of upstream's own, and
--- otherwise the ref the call names, or the one the remote's HEAD names
--- where it names none ('remoteHeadRef').  A fetch git fails is refused
--- with upstream's words.  Answers what the clone then checks out: the
+-- otherwise the ref given.  A fetch git fails is refused with upstream's
+-- words.  Answers what the clone then checks out: the
 -- revision, or the ref the fetch wrote.
-fetchAsUpstream :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> GitSite -> m Text
-fetchAsUpstream args checkedRef remote site = do
+fetchAsUpstream :: (MonadEval m) => FetchGitArgs -> Text -> GitRemote -> GitSite -> m Text
+fetchAsUpstream args ref remote site = do
   url <- gitFetchUrl hostPathRules remote
-  ref <- case checkedRef of
-    Just given -> pure given
-    Nothing
-      | isNothing (fgaRev args) || fgaAllRefs args -> remoteHeadRef url
-      | otherwise -> pure "HEAD"
   let fetchRef
         | fgaAllRefs args = allRefsFetchSpec
         | Just pinned <- fgaRev args = pinned <> ":refs/" <> upstreamRefNamespace <> "/tip-" <> T.take 2 pinned
@@ -5805,10 +5916,10 @@ gitFetchUrl :: (MonadEval m) => PathRules -> GitRemote -> m Text
 gitFetchUrl rules remote = case remote of
   LocalRepository path -> do
     parsed <- inputStep (const (Url.fetchGitUrl rules (TE.encodeUtf8 path)))
-    decodedText "builtins.fetchGit" (Url.renderUrl parsed {Url.urlQuery = Map.empty})
+    decodedText gitFetching (Url.renderUrl parsed {Url.urlQuery = Map.empty})
   RemoteRepository url -> do
     parsed <- inputStep (const (Url.parseUrl Url.Strict (TE.encodeUtf8 url)))
-    decodedText "builtins.fetchGit" (Url.renderUrl parsed {Url.urlQuery = Map.delete "dir" (Url.urlQuery parsed)})
+    decodedText gitFetching (Url.renderUrl parsed {Url.urlQuery = Map.delete "dir" (Url.urlQuery parsed)})
 
 -- | The ref a remote's HEAD names, read as upstream's git scheme reads it
 -- where the call names none: what the first line @git ls-remote --symref@
@@ -5834,7 +5945,7 @@ remoteHeadRef url = do
   case (resultStatus result, lsRemoteHead (resultOutput result)) of
     (0, Just target) -> case TE.decodeUtf8' target of
       Right named -> pure named
-      Left _ -> throwEvalError ("builtins.fetchGit: the HEAD of '" <> url <> "' names '" <> bytesToTextLossy target <> "', which is no UTF-8 and so no argument nova-nix can hand git")
+      Left _ -> throwEvalError ("the HEAD of '" <> url <> "' names '" <> bytesToTextLossy target <> "', which is no UTF-8 and so no argument nova-nix can hand git")
     _ -> "master" <$ warnMessage ("could not read HEAD ref from repo at '" <> url <> "', using 'master'")
 
 -- | What the first line @git ls-remote --symref@ writes names, as its
@@ -5860,8 +5971,8 @@ lsRemoteHead output = do
 -- | Strip every @.git@ entry (clone's own, and each submodule's) before the
 -- tree is copied to the store.  Walked directly, not shelled out to
 -- @find@\/@rm@: no @sh@ on a bare Windows install.
-removeGitMetadata :: (MonadEval m) => Text -> Text -> m ()
-removeGitMetadata _ctx = go
+removeGitMetadata :: (MonadEval m) => Text -> m ()
+removeGitMetadata = go
   where
     go dir = do
       entries <- listDirectory dir
