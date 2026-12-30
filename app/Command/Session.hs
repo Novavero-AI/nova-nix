@@ -254,6 +254,7 @@ evalPolicyFor opts config =
       epPureEval = pureEvalFor opts config,
       epAllowedUris = ncAllowedUris config,
       epTraceVerbose = optTraceVerbose opts || ncTraceVerbose config,
+      epUseRegistries = ncUseRegistries config,
       epImportFromDerivation = importFromDerivationFor opts config,
       epDirtyTrees = Config.dirtyTrees config,
       epForgeArchives = if ncTrustTarballsFromGitForges config then TrustForgeArchives else CheckForgeArchives,

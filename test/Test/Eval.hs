@@ -18156,6 +18156,8 @@ instance MonadEval StubStoreEval where
   readDirEntries dir = stubAnswer (Map.lookup dir . seDirEntries) >>= maybe (throwEvalError ("readDir: no listing of " <> dir <> " in the stub evaluator")) pure
   importFile _ = throwEvalError "import: not available in the stub evaluator"
   importFound _ = throwEvalError "import: not available in the stub evaluator"
+  importWrittenSet _ _ = throwEvalError "import: not available in the stub evaluator"
+  readingTree _ = id
   treeLinkAt _ = pure NoLink
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
@@ -18185,7 +18187,9 @@ instance MonadEval StubStoreEval where
   addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   inputTree = fetchGitTree
+  isInputTree _ = pure False
   registryFlake _ _ = throwEvalError "flake registries: not available in the stub evaluator"
+  flakeValue _ = throwEvalError "builtins.getFlake: not available in the stub evaluator"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"

@@ -88,6 +88,7 @@ module Nix.Eval
 
     -- * Fetching an input
     fetchInput,
+    holdUsedTree,
     fetchedTreeSet,
     MissingRevision (..),
     fetchGitTree,
@@ -100,8 +101,9 @@ module Nix.Eval
     ExpectedHash (..),
     holdToNarHash,
     throwFetchFailure,
-    storePathString,
     defaultFetchRef,
+    storePathString,
+    toStorePath,
 
     -- * Fetcher transport validation (pure, exported for tests)
     checkGitUrl,
@@ -112,6 +114,7 @@ module Nix.Eval
     gitUrlAttribute,
     gitRemote,
     GitRemote (..),
+    workTreeIsDirty,
     gitRemoteText,
     gitFetchUrl,
     lsRemoteHead,
@@ -136,6 +139,7 @@ module Nix.Eval
     closureDerivations,
 
     -- * Reading a derivation's attributes
+    noContextString,
     forceStringNoCtx,
     forceBool,
     coerceToStorePath,
@@ -2064,14 +2068,13 @@ builtinDef builtin = shape builtin
       -- Flake references
       Builtin.ParseFlakeRef -> forced1 builtinParseFlakeRef
       Builtin.FlakeRefToString -> forced1 builtinFlakeRefToString
-      Builtin.GetFlake -> forced1 (const (throwEvalError ("unknown builtin '" <> builtinName builtin <> "'")))
+      Builtin.GetFlake -> forced1 flakeValue
       Builtin.FetchLocked -> forced1 builtinFetchLocked
       Builtin.PathInTree -> forced2 builtinPathInTree
 
--- | The builtins @builtins@ lists: every one but @fetchMercurial@ and
--- @getFlake@, which nova-nix binds under upstream's names but does not
--- implement, and leaves out so that a feature test still sees them missing,
--- those no name reaches,
+-- | The builtins @builtins@ lists: every one but @fetchMercurial@, which
+-- nova-nix binds under upstream's name but does not implement, and leaves
+-- out so that a feature test still sees it missing, those no name reaches,
 -- which are the two accessors of a position's line and column and the three a
 -- flake is called with, and @fetchTree@ while its experimental feature is
 -- off, as upstream has a builtin that needs one only while it is on.
@@ -2080,7 +2083,7 @@ listedBuiltins features = filter listed [minBound .. maxBound]
   where
     listed builtin = case builtin of
       Builtin.FetchTree -> featureEnabled fetchTreeFeature features
-      _ -> builtin `notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Builtin.FetchLocked, Builtin.ImportInTree, Builtin.PathInTree, Builtin.LineOfPos, Builtin.ColumnOfPos]
+      _ -> builtin `notElem` [Builtin.FetchMercurial, Builtin.FetchLocked, Builtin.ImportInTree, Builtin.PathInTree, Builtin.LineOfPos, Builtin.ColumnOfPos]
 
 -- ---------------------------------------------------------------------------
 -- Builtin dispatch (partial application via accumulated args)
@@ -4930,14 +4933,18 @@ checkTreeInput who input = do
 -- ---------------------------------------------------------------------------
 
 -- | An input fetched into the store ('inputTree'), its tree held to the NAR
--- hash the input gives.  Upstream holds a tree to it twice: as it is
+-- hash the input gives ('holdUsedTree').
+fetchInput :: (MonadEval m) => Input -> m FetchedInput
+fetchInput input = inputTree input >>= holdUsedTree input
+
+-- | The tree that is used for an input, refused if the input gives another
+-- NAR hash than the tree has.  Upstream holds a tree to it twice: as it is
 -- fetched, where the scheme hashes the tree itself, and once an evaluation
 -- is given it, whatever the scheme.  The second is this one, which upstream
 -- reports under no line of context, naming what the fetch produced as
 -- expected and the hash the input gives as what it got.
-fetchInput :: (MonadEval m) => Input -> m FetchedInput
-fetchInput input = do
-  fetched <- inputTree input
+holdUsedTree :: (MonadEval m) => Input -> FetchedInput -> m FetchedInput
+holdUsedTree input fetched = do
   declared <- inputFeatureAttr inputNarHash input
   shown <- inputUrlText input
   fetched <$ holdToNarHash ExpectsFetched shown declared (fetchedNarHash fetched)
@@ -5566,6 +5573,11 @@ heedDirtyTree path = do
     AllowDirtyTrees -> pure ()
   where
     isDirty = "Git tree '" <> path <> "' is dirty"
+
+-- | Whether the work tree of a repository on this machine is dirty
+-- ('workTreeStatus').
+workTreeIsDirty :: (MonadEval m) => Text -> m Bool
+workTreeIsDirty path = fst <$> (workTreeHead path >>= workTreeStatus path)
 
 -- | Whether a work tree is dirty, and what of it a fetch reads, as
 -- upstream's git library decides both for a status: the index held
@@ -6889,10 +6901,14 @@ expectBool other = expectedFailure "a Boolean" other
 forceBool :: (MonadEval m) => Thunk -> m Bool
 forceBool = force >=> expectBool
 
--- | A thunk's value, which must be a string with no context
--- ('structuredStringValue'), and is never a value coerced to one.
+-- | A value that must be a string with no context
+-- ('structuredStringValue'), and is never coerced to one.
+noContextString :: (MonadEval m) => NixValue -> m BS.ByteString
+noContextString = structuredStringValue RefuseContext
+
+-- | 'noContextString' of a thunk's value.
 forceStringNoCtx :: (MonadEval m) => Thunk -> m BS.ByteString
-forceStringNoCtx = force >=> structuredStringValue RefuseContext
+forceStringNoCtx = force >=> noContextString
 
 -- | The store path a value spells, the value given as the action that
 -- forces it ('coerceToString'): coerced to a string as a string coerces

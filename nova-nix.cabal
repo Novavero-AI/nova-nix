@@ -222,12 +222,15 @@ library
     Nix.FileWrite
     Nix.Flake.Attribute
     Nix.Flake.Call
+    Nix.Flake.Callable
     Nix.Flake.Check
     Nix.Flake.Directory
     Nix.Flake.File
+    Nix.Flake.Get
     Nix.Flake.Lock
     Nix.Flake.Lock.Plan
     Nix.Flake.Lock.Walk
+    Nix.Flake.Open
     Nix.Flake.Output
     Nix.Flake.Ref
     Nix.Flake.Registry

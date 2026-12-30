@@ -301,7 +301,7 @@ import Nix.Eval.Types
     pattern ThunkPending,
   )
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Expr.Types (Expr)
+import Nix.Expr.Types (Expr (EAttrs))
 import Nix.Fetch.AccessToken (AccessTokens)
 import Nix.Fetch.Archive (DatedTree (..), FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Attrs (AttrValue (..), attrsJsonText, maybeIntAttr, maybeStrAttr, strAttr)
@@ -331,6 +331,7 @@ import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (Checked, Leniency (..), isZipUrl, parseUrl, refuse, resolvePseudoUrl, runChecked)
 import Nix.Fetch.WorkTree (Admission (..), WorkTreeFiles (..), WorkTreeNode (..), admission)
+import Nix.Flake.Get (getFlake)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry
   ( Registries,
@@ -369,8 +370,10 @@ import Nix.Parser
     SourceOrigin (..),
     parseNixInScope,
     parseNixWithScope,
+    parsedExpr,
     renderParseWarning,
     renderSourceError,
+    sourceErrorIn,
   )
 import qualified Nix.Process as Process
 import Nix.Realise (hashMismatchStatus, ordinaryFailureStatus)
@@ -562,6 +565,8 @@ data EvalState = EvalState
     -- | The base environment every file the session evaluates is
     -- evaluated in, @builtins.nixPath@ the search path in it.
     esBaseEnv :: !Env,
+    -- | The names 'esBaseEnv' binds, which a file is parsed against.
+    esRootNames :: !(Set Text),
     -- | Cache of derivation modulo-hashes (drv store path to hex), populated
     -- bottom-up by @builtinDerivationStrict@ so input derivations can be
     -- substituted by their content hashes when computing output paths.
@@ -593,6 +598,8 @@ data EvalState = EvalState
     -- entry's bytes: the absolute path it names, or 'Nothing' when nothing
     -- is there ('resolveSearchPathEntry').
     esSearchPathEntries :: !(IORef (Map BS.ByteString (Maybe BS.ByteString))),
+    -- | What becomes of a search path entry that has to be fetched.
+    esFetchedEntries :: !FetchedEntries,
     -- | The flake registries a @flake:@ search path entry is looked up in
     -- ('sessionFlakeRegistries'), and those read so far
     -- ('flakeRegistries').
@@ -662,6 +669,16 @@ data EvalState = EvalState
     -- | Where @builtins.trace@ and an evaluation warning go.
     esLogger :: !Logger
   }
+
+-- | What becomes of a search path entry that names what is fetched, which no
+-- hash holds.
+data FetchedEntries
+  = -- | It is fetched, in every mode of evaluation, as upstream fetches one.
+    FetchEntries
+  | -- | It is refused, by a step that only looks at a source tree
+    -- ('readingTree').
+    RefuseFetchedEntries
+  deriving (Eq)
 
 -- | What a deferred application runs, its form and its cells, as the
 -- force of it found it or as that force kept the value its function gave
@@ -821,6 +838,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
     EvalState
       { esImportCache = cache,
         esBaseEnv = baseEnv,
+        esRootNames = rootScopeNames policy,
         esDrvModuloCache = drvCache,
         esDrvClosure = drvClosure,
         esSourcePathCache = srcCache,
@@ -828,6 +846,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
         esStoreWriteCache = storeWriteCache,
         esStoreReferences = storeReferenceCache,
         esSearchPathEntries = searchPathEntries,
+        esFetchedEntries = FetchEntries,
         esFlakeRegistries = registries,
         esRegistryEntries = registryEntries,
         esFetchedInputs = fetchedInputs,
@@ -944,6 +963,8 @@ resolveEntry access entry = do
   case Map.lookup entry known of
     Just resolved -> pure resolved
     Nothing -> do
+      when (esFetchedEntries st == RefuseFetchedEntries && (isJust (nixPathFlakeRef entry) || isNixPathDownload entry)) $
+        throwEvalError ("the search path entry '" <> bytesToTextLossy entry <> "' would be fetched with no hash to hold it to")
       resolved <- case nixPathFlakeRef entry of
         Just ref -> Just <$> resolveFlakeEntry ref
         Nothing -> do
@@ -1684,9 +1705,47 @@ instance MonadEval EvalIO where
 
   importFile rawPath = importedDerivation rawPath >>= maybe source pure
     where
-      source = EvalIO (asks esBaseDir) >>= (`resolveImportTarget` rawPath) >>= importSource
+      source = EvalIO (asks esBaseDir) >>= (`resolveImportTarget` rawPath) >>= importSource parsedOrRefused
 
-  importFound file = foundImportTarget file >>= importSource
+  importFound file = foundImportTarget file >>= importSource parsedOrRefused
+
+  importWrittenSet shown file =
+    foundImportTarget file >>= importSource writtenOut >>= \case
+      VAttrs set -> pure set
+      _ -> refused
+    where
+      writtenOut outcome = do
+        parsed <- parsedOrRefused (first (sourceErrorIn (SourceFile shown)) outcome)
+        case parsedExpr parsed of
+          EAttrs {} -> pure parsed
+          _ -> refused
+      refused :: EvalIO a
+      refused = throwEvalError ("file '" <> shown <> "' must be an attribute set")
+
+  -- Each cache that holds what the policy decided is the step's own.  The
+  -- copies it makes are objects of the store like any other, which whoever
+  -- registers them has to know of, so those join the session's.
+  readingTree root (EvalIO action) = EvalIO $ do
+    st <- ask
+    allowed <- liftIO (newIORef (allowPathIn (locatedPath st root) noAllowedPaths))
+    imports <- liftIO (newIORef Map.empty)
+    entries <- liftIO (newIORef Map.empty)
+    inputs <- liftIO (newIORef Map.empty)
+    copies <- liftIO (newIORef Map.empty)
+    copyPaths <- liftIO (newIORef Set.empty)
+    let reading =
+          st
+            { esPolicy = (esPolicy st) {epPureEval = True, epImportFromDerivation = RefuseImportFromDerivation},
+              esAllowedPaths = allowed,
+              esImportCache = imports,
+              esSearchPathEntries = entries,
+              esFetchedEntries = RefuseFetchedEntries,
+              esFetchedInputs = inputs,
+              esSourcePathCache = copies,
+              esSourceCopyPaths = copyPaths
+            }
+        joined cache own = readIORef own >>= modifyIORef' cache . flip (<>)
+    liftIO (runReaderT action reading `finally` (joined (esSourcePathCache st) copies >> joined (esSourceCopyPaths st) copyPaths))
 
   treeLinkAt path = do
     accessPathDirect path
@@ -1828,7 +1887,9 @@ instance MonadEval EvalIO where
     let name = fromMaybe (canonBaseName rawPath) given
     cached <- EvalIO (liftIO (Map.lookup (rawPath, name) <$> readIORef ref))
     case cached of
-      Just hit -> pure (canonicalStorePathText (scStorePath hit))
+      -- Allowed again, since the copy may be one that a step with an allow
+      -- list of its own made ('readingTree').
+      Just hit -> let held = canonicalStorePathText (scStorePath hit) in held <$ allowPath held
       Nothing -> do
         -- A root, which has no base name, is refused before its tree is
         -- read.  A name the store-path rules refuse is refused only once
@@ -2129,10 +2190,16 @@ instance MonadEval EvalIO where
 
   inputTree input = rememberedInput input (fetchedTree input)
 
+  isInputTree sp = do
+    known <- EvalIO (asks esFetchedInputs >>= liftIO . readIORef)
+    pure (any ((== SP.storePathToText SP.defaultStoreDir sp) . fetchedPath) known)
+
   registryFlake use ref = do
     registries <- flakeRegistries
     ctx <- flakeInputContext
     either throwEvalError pure (lookupInRegistries ctx use registries ref)
+
+  flakeValue = getFlake
 
   fetchFileToStore url name pin = fetchAllowedFile Nothing heldToNothing url name (holdToPin pin)
 
@@ -3201,9 +3268,11 @@ canonicalStorePathText = SP.storePathToText SP.defaultStoreDir
 -- under it are part of the message, since an evaluation's failure carries
 -- no position of its own.
 importParsed :: Parse -> EvalIO ParsedSource
-importParsed (Parse warnings result) = do
-  mapM_ (warnMessageBytes . renderParseWarning) warnings
-  parsedOrRefused result
+importParsed parse = warnOfParse parse >> parsedOrRefused (parseResult parse)
+
+-- | Report what a parse warned of.
+warnOfParse :: Parse -> EvalIO ()
+warnOfParse (Parse warnings _) = mapM_ (warnMessageBytes . renderParseWarning) warnings
 
 -- | 'importParsed' for a parse whose warnings are already reported: the
 -- source it gave, or the failure of the import.
@@ -3613,14 +3682,15 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
 
 -- | @import@ of a source file: resolved, then read, parsed and evaluated
 -- once, what it comes to cached by file ('ImportedFile'): its parse from
--- the first import, then the cell of its evaluation.
+-- the first import, then the cell of its evaluation.  Of a file that has
+-- none the function given says what to evaluate, or refuses the file.
 --
 -- The file was resolved, and so checked, before the cache is consulted here,
 -- as upstream resolves the file before its fileEvalCache lookup: a cached
 -- import is no more readable than a fresh one.
-importSource :: ImportTarget -> EvalIO NixValue
-importSource target = do
-  policy <- EvalIO (asks esPolicy)
+importSource :: (Either SourceError ParsedSource -> EvalIO ParsedSource) -> ImportTarget -> EvalIO NixValue
+importSource evaluable target = do
+  rootNames <- EvalIO (asks esRootNames)
   -- Check import cache (readIORef cannot throw, no wrapIO needed)
   cacheRef <- EvalIO (asks esImportCache)
   cache <- EvalIO (liftIO (readIORef cacheRef))
@@ -3628,13 +3698,14 @@ importSource target = do
     Just (ImportCell cell) -> forcedImport target cell
     -- A file parses, and warns of its parse, once: a refusal is raised
     -- again, and a parse an earlier import made no cell of is made one.
-    Just (ImportParsed outcome) -> parsedOrRefused outcome >>= evaluatedImport target
+    Just (ImportParsed outcome) -> evaluable outcome >>= evaluatedImport target
     Nothing -> do
       source <- readImportTarget target
       interned <- sessionNames
-      let parse = parseNixWithScope currentHost interned (rootScopeNames policy) (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
+      let parse = parseNixWithScope currentHost interned rootNames (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
       wrapIO (modifyIORef' cacheRef (Map.insert (importKey target) (ImportParsed (parseResult parse))))
-      importParsed parse >>= evaluatedImport target
+      warnOfParse parse
+      evaluable (parseResult parse) >>= evaluatedImport target
 
 -- | What an import's value is kept under: what names the file, and the path
 -- it is read at.  Two imports that call files of two places by one name have
@@ -3677,13 +3748,13 @@ scopedImportSource :: AttrSet -> Text -> EvalIO NixValue
 scopedImportSource scope rawPath = do
   baseDir <- EvalIO (asks esBaseDir)
   baseEnv <- EvalIO (asks esBaseEnv)
-  policy <- EvalIO (asks esPolicy)
+  rootNames <- EvalIO (asks esRootNames)
   target <- resolveImportTarget baseDir rawPath
   source <- readImportTarget target
   scopeNames <- attrSetKeys scope
   interned <- sessionNames
   let fileDir = takeDirectory (importTargetName target)
-  parsed <- importParsed (parseNixInScope currentHost interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source)
+  parsed <- importParsed (parseNixInScope currentHost interned (Set.fromList scopeNames) rootNames fileDir (SourceFile (T.pack (importTargetName target))) source)
   -- No import cache for scoped imports (different scopes = different results)
   EvalIO
     ( local

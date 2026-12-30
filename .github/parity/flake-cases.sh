@@ -1249,6 +1249,12 @@ evalCases() {
     value "getFlake of a path with the revision it was exported from" "($metadata) (builtins.getFlake \"path:$flakes/leaf?rev=$someRev&revCount=3&lastModified=5\")"
     ofSuper refused "getFlake of an input with submodules, locked with the NAR hash without them" super-forged "$withoutModule"
     value "getFlake of a flake that asks for its submodules" "(builtins.getFlake \"git+file://$fixture/super-flake\").value"
+    # nova-nix reads a work tree with its submodules from its last commit.
+    cp -Rp "$fixture/super-flake" "$fixture/dirty-super"
+    printf '{ inputs.self.submodules = true; outputs = { self }: { value = "changed"; }; }\n' >"$fixture/dirty-super/flake.nix"
+    apart '0:"the files"' '0:"the last commit"' meant "getFlake of a flake with changes that asks for its submodules" \
+      "let f = builtins.getFlake \"git+file://$fixture/dirty-super\"; in if f.value == \"changed\" && f ? dirtyRev then \"the files\" else if f ? rev then \"the last commit\" else \"neither\""
+    ofFlake value "getFlake of a path that asks for its submodules" super-path '{ inputs.self.submodules = true; outputs = { self }: { value = self ? submodules; }; }'
   fi
   if upstreamAtLeast 2.36.1; then
     flake within '{ outputs = { self }: { value = (builtins.getFlake ./sub).value; }; }'
@@ -1301,6 +1307,21 @@ evalCases() {
     value "getFlake of a flake whose ?dir= climbs above its root" "(builtins.getFlake \"path:$flakes/holder?dir=../sub\").value"
     value "getFlake of a flake whose ?dir= climbs far above its root" "(builtins.getFlake \"path:$flakes/holder?dir=../../../../../../sub\").value"
     refused "getFlake of a flake.nix that links out of its source" "$(got linked-out).value"
+    # The paths in a flake.nix that is found through a linked directory start
+    # at that directory by the link's name, and its lock file has them so.
+    flake linked-version '{
+      inputs.data = { url = ./data; flake = false; };
+      outputs = { self, data }: { value = [ (import ../common.nix) (toString ./.) (builtins.readFile (data + "/x")) ]; };
+    }' "$(lockOf "\"data\":{\"flake\":false,\"locked\":{\"path\":\"current/data\",\"type\":\"path\"},\"original\":{\"path\":\"current/data\",\"type\":\"path\"},\"parent\":[]},$(rootNode '{"data":"data"}')")"
+    mkdir -p "$flakes/linked-version/versions/3/data"
+    mv "$flakes/linked-version/flake.nix" "$flakes/linked-version/versions/3"
+    ln -s versions/3 "$flakes/linked-version/current"
+    ln -s current/flake.nix "$flakes/linked-version/flake.nix"
+    printf '"beside the link"\n' >"$flakes/linked-version/common.nix"
+    printf '"beside the version"\n' >"$flakes/linked-version/versions/common.nix"
+    printf 'data\n' >"$flakes/linked-version/versions/3/data/x"
+    settle "$flakes/linked-version"
+    answered "getFlake of a flake.nix that links to one in a linked directory" "$(got linked-version).value"
     refused "getFlake of a flake whose ?dir= is a link out of its source" "(builtins.getFlake \"path:$flakes/linked-directory?dir=out\").value"
     # An input that is no flake and in a directory has a path of its own below
     # its source's.  Upstream gives it the source's until its entry is written.
@@ -1347,6 +1368,8 @@ evalCases() {
   flake unlocked "$lockedInput"
   withConfig "pure-eval = true" refused "getFlake in pure mode of a flake whose input is not locked" "(builtins.getFlake \"path:$flakes/unlocked?narHash=$(encoded "$(narHash "$flakes/unlocked")")\").value"
   value "getFlake of a flake whose input is not locked locks it for itself" "$(got unlocked).value"
+  withConfig "restrict-eval = true" value "getFlake in restricted mode of a flake whose input is not locked" "$(got unlocked).value"
+  withConfig "restrict-eval = true${newline}allowed-uris = path:$flakes/" value "getFlake in restricted mode of a flake whose locked input is allowed" "$(got a).value"
   refused "getFlake of a flake ID no registry holds" '(builtins.getFlake "parity").value'
   refused "getFlake of a relative path as a string" '(builtins.getFlake "./flakes/leaf").value'
   refused "getFlake of an empty string" '(builtins.getFlake "").value'
@@ -1357,6 +1380,7 @@ evalCases() {
     # shellcheck disable=SC2016
     refusedAtPosition "getFlake of a string with a context" 'builtins.getFlake "path:${builtins.toFile "x" ""}"'
     withConfig "experimental-features = nix-command fetch-tree" refused "getFlake needs its feature" "(builtins.getFlake \"path:$flakes/leaf\").value"
+    withConfig "restrict-eval = true" refused "getFlake in restricted mode of a flake whose locked input is not allowed" "$(got a).value"
     # The flake beside it is there on disk, and not beside its copy.
     flake outside '{ outputs = { self }: { value = "outside"; }; }'
     flake leaving '{ inputs.outside.url = "path:../outside"; outputs = { self, outside }: { value = outside.value; }; }'

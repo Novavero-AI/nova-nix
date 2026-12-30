@@ -563,17 +563,78 @@ An input's input that a flake gave a relative path, as with
 starts at `a`, which has no such directory, so what it locks does not evaluate.
 In the same way, a relative input that comes from the lock file of an input is
 read from the flake that has it. Upstream looks for it in the input whose lock
-file it is, and fails to lock where that has no such directory.
+file it is, and fails to lock where that has no such directory. Where a flake
+above gives the same path, as in `inputs.a.inputs.b.url = "path:./sub"` over an
+`a` that has `b` at its own `./sub`, upstream can take the one for the other.
+And where the flake in the middle gives the path, and still does, upstream
+locks once and then fails, since it no longer reads that flake.
+
+Some lock files that no version of upstream writes are read differently. An
+entry whose `locked` has the attribute `__final` is refused with a message,
+where upstream aborts. An entry whose `original` has a `type` nobody knows and
+a `url` that is no string is locked again, where upstream fails.
+
+Of several inputs that are not locked, a message names the first in the order of
+the file. Which one upstream names can change from run to run.
+
+### Evaluating a flake
+
+The `flake.nix` of a flake is read as upstream reads it, and its inputs are
+passed to its outputs as upstream passes them. These differ:
+
+- an input that would be beside the flake's tree in the store, such as
+  `path:../other` or `./../..`, is refused, whether the `flake.nix` or the lock
+  file names it. Upstream reads what is there, except in pure evaluation
+- a relative `path:` input has the same `outPath` and `sourceInfo` whether its
+  entry was just made or was in `flake.lock`: its path as the flake writes it,
+  and all that is known of the tree. Upstream gives a shorter spelling of the
+  path and nothing but `outPath` until the entry is written
+- the `outPath` of an input that is no flake ends in the directory that its
+  reference gives with `?dir=`, whether its entry was just made or was in
+  `flake.lock`. Upstream leaves the directory out until the entry is written
+- reading a `flake.nix` computes a name of its own set that is not written out,
+  the `__overrides` of a recursive set there, and the `publicKeys` of an input,
+  as upstream does. In every mode of evaluation it can then read the flake's own
+  source, what it fetches by a hash or a revision, and what it copies to the
+  store itself. It fetches nothing else, a search path entry among them, and
+  builds nothing. Upstream lets it do all that the evaluation may
+- a flake with `inputs.self.submodules = true` in a Git work tree is evaluated
+  from the last commit. A warning says so where the repository itself has
+  changes that are not committed, but not for changes in a submodule's own work
+  tree. Upstream evaluates the flake with all of them
+  ([Submodules](#submodules-and-the-stored-tree))
+- a path in the `nixConfig` of a flake is not copied to the store when the flake
+  is read, as it is by upstream
+- a `flake.nix` that is a link to `/real.nix`, or that climbs above the flake's
+  source with `..`, is the file that is there if the source is the whole file
+  system. Upstream looks for that file on the host
+- a message shows a control character in a name of the flake's source, or in one
+  that its `flake.nix` gives, as an escape such as `\u001b`. Where `git add`
+  would make a file visible, the command is left out for a name that a shell
+  does not read as it is written
+- the source of an input that `flake.lock` locks is taken from the store where it
+  is there, and is fetched otherwise. Upstream asks the binary caches for it
+  first, so a flake with an input that is gone still evaluates there while a
+  cache has the source
+- the tree of a Git input that is refused for its hash stays in the store
+- a lock file with an entry that leads back to itself is refused, where upstream
+  runs out of stack
+
+Under `restrict-eval`, `builtins.getFlake` fetches the flake it is given, and an
+input it has to lock, whether or not `allowed-uris` has them. An input that
+`flake.lock` locks has to be allowed. Upstream does the same.
 
 ### What nova-nix does not implement
 
-- Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`,
-  `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`.
+- The flake commands and naming a flake as a target, `nix-shell` and `nix-env`,
+  and `nix profile upgrade`. A flake is evaluated with `builtins.getFlake`.
+- `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
+  and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).
 - Content-addressed and impure derivations (`__contentAddressed` and
   `__impure`), which are refused.
-- `lfs = true` in `builtins.fetchGit` and `builtins.fetchTree`, and their check
-  of a commit's signature, which are refused.
+- `lfs = true` in `builtins.fetchGit`, `builtins.fetchTree` and the `inputs.self`
+  of a flake, and the check of a commit's signature, which are refused.
 - Builds on other machines (`builders`), and more than one build at a time in
   one command (`max-jobs`).
 - A sandbox on Windows for a process that cannot start a build as another

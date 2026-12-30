@@ -6994,7 +6994,9 @@ testSearchPathFetchCLI = do
           )
         TIO.writeFile (root </> "nch" </> "registry.json") (registry [entry "nchprobe" (pathTo fx)])
         TIO.writeFile (root </> "conf" </> "registry.json") (registry [entry "probe" (pathTo fx2), entry "sysprobe" (pathTo fx2)])
-        TIO.writeFile (root </> "global.json") (registry [entry "gprobe" (pathTo fx)])
+        TIO.writeFile (root </> "global.json") (registry [entry "gprobe" (pathTo fx), entry "gflake" (pathTo (root </> "gflake"))])
+        Dir.createDirectoryIfMissing True (root </> "gflake")
+        TIO.writeFile (root </> "gflake" </> "flake.nix") "{ outputs = { self }: { value = \"found\"; }; }"
         TIO.writeFile (root </> "badconfig" </> "nix" </> "registry.json") "{\"version\": 2, \"flakes\": ["
     )
     (forceRemoveIfExists root)
@@ -7018,6 +7020,8 @@ testSearchPathFetchCLI = do
           expectRunWith "the global registry flake-registry names by a path is read" ("flake-registry = " <> (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
           expectRunWith "the global registry flake-registry names by a URL is downloaded" ("flake-registry = " <> fileUrl (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
           expectRunWith "fetchTree looks a flake ID up in the global registry" ("flake-registry = " <> (root </> "global.json") <> "\n") [] ["--expr", "builtins.readFile \"${builtins.fetchTree \"flake:gprobe\"}/sub/data.txt\""] (ExitSuccess, ["\"data\\n\""], []),
+          expectRunWith "getFlake looks a flake ID up in the registries" ("flake-registry = " <> (root </> "global.json") <> "\n") [] ["--expr", "(builtins.getFlake \"gflake\").value"] (ExitSuccess, ["\"found\""], []),
+          expectRunWith "with use-registries off getFlake looks up no flake ID" ("flake-registry = " <> (root </> "global.json") <> "\nuse-registries = false\n") [] ["--expr", "builtins.getFlake \"gflake\""] (ExitFailure 1, [], ["error: 'flake:gflake' is an indirect flake reference, but registry lookups are not allowed"]),
           expectRun "fetchTree looks no flake ID up in the user's registry or the system's" ["--expr", "builtins.fetchTree \"flake:probe\""] (ExitFailure 1, [], ["error: cannot find flake 'flake:probe' in the flake registries"]),
           expectRun "a flake ID no registry holds is refused in upstream's words" ["-I", "p=flake:nope", "--expr", "<p>"] (ExitFailure 1, [], ["error: cannot find flake 'flake:nope' in the flake registries"]),
           prints "a flake a registry maps to a tarball is downloaded and unpacked" (readThrough "probe-tar" "f") "\"tarball\\n\"",
@@ -7243,6 +7247,12 @@ testSearchPathFetchCLI = do
             []
             ["--expr", "1"]
             (ExitSuccess, ["1"], ["warning: Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled"]),
+          expectRunWith
+            "use-registries set while flakes is off is ignored with a warning"
+            "use-registries = false\nexperimental-features =\n"
+            []
+            ["--expr", "1"]
+            (ExitSuccess, ["1"], ["warning: Ignoring setting 'use-registries' because experimental feature 'flakes' is not enabled"]),
           expectRunWith
             "the warnings applying the settings give come as upstream gives them, a flag's after the configuration's"
             "experimental-features = bogus\nflake-registry = /nova-nix-test-registry.json\n"
