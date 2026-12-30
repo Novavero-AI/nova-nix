@@ -15,6 +15,7 @@ import Control.Exception (ErrorCall (..), SomeAsyncException (..), SomeException
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
+import Data.Either (isRight)
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sort)
@@ -61,7 +62,7 @@ import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, collectChunks, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -118,111 +119,19 @@ testSubstituter = do
         reader <- chunkReader ["abcdef", "ghijkl"]
         body <- Subst.readBodyCapped 10 reader
         pure (assertEqual "over cap" Nothing body),
-      -- decompressorFor decides support from the narinfo's declared
-      -- values alone, so unsupported compression rejects before any
-      -- NAR download; xz resolves a bounded decompressor.
-      runTest "decompressorFor xz resolves" $
-        case Subst.decompressorFor 1024 "xz" of
-          Right _ -> Pass
-          Left err -> Fail ("xz rejected: " <> err),
-      runTestM "decompressorFor none is identity" $
-        case Subst.decompressorFor 5 "none" of
-          Right decompress -> assertEqual "identity" (Right "bytes") <$> decompress "bytes"
-          Left err -> pure (Fail ("expected none to be supported, got: " <> err)),
-      -- verifyNarSize: the declared NarSize is a claim that flows into
-      -- the store DB, so it must equal the downloaded byte count.
-      runTest "verifyNarSize accepts matching size" $
-        assertEqual
-          "narsize-match"
-          (Right ())
-          (Subst.verifyNarSize ((sampleNarInfo sampleNarHash) {NarInfo.niNarSize = toInteger (BS.length sampleNarBytes)}) sampleNarBytes),
-      runTest "verifyNarSize rejects mismatched size" $
-        case Subst.verifyNarSize ((sampleNarInfo sampleNarHash) {NarInfo.niNarSize = toInteger (BS.length sampleNarBytes) + 1}) sampleNarBytes of
-          Left err | "size mismatch" `T.isInfixOf` err -> Pass
-          other -> Fail ("expected size mismatch, got: " <> T.pack (show other)),
-      -- decompressNar: "none" passes through
-      runTestM "decompressNar none" $
-        let input = "fake nar data"
-         in assertEqual "decompress-none" (Right input) <$> Subst.decompressNar (toInteger (BS.length input)) "none" input,
-      -- decompressNar: an empty Compression field means bzip2 upstream
-      -- (the field's historical default), never identity, so the empty
-      -- spelling must decode a real bzip2 body exactly as the named
-      -- one does.
-      runTestM "decompressNar empty means bzip2" $
+      -- withDecompressedSource: an empty Compression field means bzip2
+      -- upstream (the field's historical default), never identity, so
+      -- the empty spelling must decode a real bzip2 body exactly as the
+      -- named one does.
+      runTestM "withDecompressedSource empty means bzip2" $
         case B64.decode bzip2FixtureB64 of
           Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
           Right compressed -> do
-            out <- Subst.decompressNar xzFixtureSize "" compressed
-            pure $ case out of
+            source <- chunkReader (streamChunks 7 compressed)
+            result <- Subst.withDecompressedSource xzFixtureSize "" source collectChunks
+            pure $ case result of
               Right decoded -> assertEqual "empty-is-bzip2" xzFixturePayload decoded
-              Left err -> Fail ("empty Compression failed to decode as bzip2: " <> err),
-      -- decompressNar: bzip2 decodes under the same declared-NarSize
-      -- bound as the other codecs; the fixture comes from the bzip2
-      -- CLI, so the decoder is checked against the format's own
-      -- reference encoder rather than its own library.
-      runTestM "decompressNar bzip2 bounded roundtrip" $
-        case B64.decode bzip2FixtureB64 of
-          Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
-          Right compressed -> do
-            out <- Subst.decompressNar xzFixtureSize "bzip2" compressed
-            pure $ case out of
-              Right decoded -> assertEqual "bzip2-roundtrip" xzFixturePayload decoded
-              Left err -> Fail ("bzip2 roundtrip failed: " <> err),
-      runTestM "decompressNar bzip2 over-bound rejects" $
-        case B64.decode bzip2FixtureB64 of
-          Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
-          Right compressed -> do
-            out <- Subst.decompressNar (xzFixtureSize - 1) "bzip2" compressed
-            pure $ case out of
-              Left err | "NarSize" `T.isInfixOf` err -> Pass
-              other -> Fail ("expected over-bound rejection, got: " <> T.pack (show other)),
-      -- decompressNar: xz decodes under the declared-NarSize bound
-      -- (the fixture is a real 112-byte xz stream of 1792 payload
-      -- bytes, embedded base64 to keep the source ASCII).
-      runTestM "decompressNar xz bounded roundtrip" $
-        case B64.decode xzFixtureB64 of
-          Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
-          Right compressed -> do
-            out <- Subst.decompressNar xzFixtureSize "xz" compressed
-            pure $ case out of
-              Right decoded -> assertEqual "xz-roundtrip" xzFixturePayload decoded
-              Left err -> Fail ("xz roundtrip failed: " <> err),
-      -- The output bound is exact: one byte under the real size must
-      -- refuse, naming the declared NarSize.
-      runTestM "decompressNar xz over-bound rejects" $
-        case B64.decode xzFixtureB64 of
-          Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
-          Right compressed -> do
-            out <- Subst.decompressNar (xzFixtureSize - 1) "xz" compressed
-            pure $ case out of
-              Left err | "NarSize" `T.isInfixOf` err -> Pass
-              other -> Fail ("expected over-bound rejection, got: " <> T.pack (show other)),
-      -- decompressNar: bytes that are not an xz stream are an error,
-      -- never silently passed through
-      runTestM "decompressNar xz garbage rejects" $ do
-        out <- Subst.decompressNar 64 "xz" "not an xz stream"
-        pure $ case out of
-          Left _ -> Pass
-          Right _ -> Fail "garbage decoded as xz",
-      -- decompressNar: zstd decodes under the same declared-NarSize
-      -- bound; the fixture compresses with the sublibrary's own
-      -- encoder, the same pairing the push path ships.
-      runTestM "decompressNar zstd bounded roundtrip" $ do
-        out <- Subst.decompressNar xzFixtureSize "zstd" zstdFixtureCompressed
-        pure $ case out of
-          Right decoded -> assertEqual "zstd-roundtrip" xzFixturePayload decoded
-          Left err -> Fail ("zstd roundtrip failed: " <> err),
-      runTestM "decompressNar zstd over-bound rejects" $ do
-        out <- Subst.decompressNar (xzFixtureSize - 1) "zstd" zstdFixtureCompressed
-        pure $ case out of
-          Left err | "NarSize" `T.isInfixOf` err -> Pass
-          other -> Fail ("expected over-bound rejection, got: " <> T.pack (show other)),
-      -- decompressNar: unknown compression
-      runTestM "decompressNar unknown" $ do
-        out <- Subst.decompressNar 4 "brotli" "data"
-        pure $ case out of
-          Left _ -> Pass
-          Right _ -> Fail "expected error for unknown",
+              Left err -> Fail ("empty Compression failed to decode as bzip2: " <> Subst.attemptFailureMessage err),
       -- parseReferences: narinfo references are wire-format basenames
       runTest "parseReferences basenames" $
         let refs = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep-2.0"]
@@ -437,8 +346,8 @@ testSubstituter = do
                     other -> pure (Fail ("expected the archive substituted, got: " <> T.pack (show other))),
       -- Upstream holds an imported NAR's hash before its size and words
       -- each refusal as a mismatch importing the path, the hash in SRI
-      -- form, and the streamed and the whole pipelines hold it the same.
-      runTestM "a NAR's hash and then its size are held to its narinfo in upstream's words, by both pipelines" $ do
+      -- form.
+      runTestM "a NAR's hash and then its size are held to its narinfo in upstream's words" $ do
         tmpBase <- getTemporaryDirectory
         let tmpDir = tmpBase </> "nova-nix-test-stream-claim-words"
             honest = streamTestNarInfo streamTestNar
@@ -454,18 +363,15 @@ testSubstituter = do
                 <> T.pack (show (BS.length streamTestNar + 1))
                 <> "\n  got:       "
                 <> T.pack (show (BS.length streamTestNar))
-            heldBoth (label, info, declared, refusal) = do
+            held (label, info, declared, refusal) = do
               forceRemoveIfExists tmpDir
               createDirectoryIfMissing True tmpDir
               source <- chunkReader (streamChunks 7 streamTestNar)
               streamed <- Subst.consumeNarStream tmpSensitivity (tmpDir </> "out") info declared source
-              pure
-                ( assertEqual (label <> ", streamed") (Left refusal) (either (Left . Subst.attemptFailureMessage) Right streamed)
-                    `andThen` assertEqual (label <> ", whole") (Left refusal) (void (Subst.verifyNar info streamTestNar))
-                )
+              pure (assertEqual label (Left refusal) (either (Left . Subst.attemptFailureMessage) Right streamed))
         results <-
           traverse
-            heldBoth
+            held
             [ ("a wrong hash", lyingHash honest, CHash.hashBytes "not the nar", hashRefusal),
               ("a wrong size", lyingSize honest, streamTestDigest, sizeRefusal),
               ("both wrong, the hash first", lyingHash (lyingSize honest), CHash.hashBytes "not the nar", hashRefusal)
@@ -512,31 +418,19 @@ testSubstituter = do
           ("abcdef", Left _) -> Pass
           other -> Fail ("expected abort past the cap, got: " <> T.pack (show other)),
       -- withDecompressedSource: xz chunks decompress under the
-      -- declared bound; the support decision mirrors decompressorFor.
+      -- declared bound.
       runTestM "withDecompressedSource xz chunked roundtrip" $
         case B64.decode xzFixtureB64 of
           Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
           Right compressed -> do
             source <- chunkReader (streamChunks 7 compressed)
-            result <- Subst.withDecompressedSource xzFixtureSize "xz" source $ \pull ->
-              let go acc = do
-                    chunk <- pull
-                    if BS.null chunk
-                      then pure (Right (BS.concat (reverse acc)))
-                      else go (chunk : acc)
-               in go []
+            result <- Subst.withDecompressedSource xzFixtureSize "xz" source collectChunks
             pure $ case result of
               Right out | out == xzFixturePayload -> Pass
               other -> Fail ("xz source roundtrip diverged: " <> T.pack (show (fmap BS.length other))),
       runTestM "withDecompressedSource zstd chunked roundtrip" $ do
         source <- chunkReader (streamChunks 7 zstdFixtureCompressed)
-        result <- Subst.withDecompressedSource xzFixtureSize "zstd" source $ \pull ->
-          let go acc = do
-                chunk <- pull
-                if BS.null chunk
-                  then pure (Right (BS.concat (reverse acc)))
-                  else go (chunk : acc)
-           in go []
+        result <- Subst.withDecompressedSource xzFixtureSize "zstd" source collectChunks
         pure $ case result of
           Right out | out == xzFixturePayload -> Pass
           other -> Fail ("zstd source roundtrip diverged: " <> T.pack (show (fmap BS.length other))),
@@ -545,20 +439,13 @@ testSubstituter = do
           Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
           Right compressed -> do
             source <- chunkReader (streamChunks 1 compressed)
-            result <- Subst.withDecompressedSource xzFixtureSize "xz" source $ \pull ->
-              let go acc = do
-                    chunk <- pull
-                    if BS.null chunk
-                      then pure (Right (BS.concat (reverse acc)))
-                      else go (chunk : acc)
-               in go []
+            result <- Subst.withDecompressedSource xzFixtureSize "xz" source collectChunks
             pure $ case result of
               Right out | out == xzFixturePayload -> Pass
               other -> Fail ("xz 1-byte roundtrip diverged: " <> T.pack (show (fmap BS.length other))),
-      -- The LIVE pipeline's defenses, not the strict oracle's: hostile
-      -- compressed input through withDecompressedSource must land in
-      -- the Left channel with the right retry class, never escape as
-      -- an exception.
+      -- The pipeline's defenses: hostile compressed input through
+      -- withDecompressedSource must land in the Left channel with the
+      -- right retry class, never escape as an exception.
       runTestM "withDecompressedSource xz over-bound is fatal" $
         case B64.decode xzFixtureB64 of
           Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
@@ -741,13 +628,7 @@ testSubstituter = do
           Left err -> pure (Fail ("fixture base64 does not decode: " <> T.pack err))
           Right compressed -> do
             source <- chunkReader (streamChunks 7 compressed)
-            result <- Subst.withDecompressedSource xzFixtureSize "bzip2" source $ \pull ->
-              let go acc = do
-                    chunk <- pull
-                    if BS.null chunk
-                      then pure (Right (BS.concat (reverse acc)))
-                      else go (chunk : acc)
-               in go []
+            result <- Subst.withDecompressedSource xzFixtureSize "bzip2" source collectChunks
             pure $ case result of
               Right out | out == xzFixturePayload -> Pass
               other -> Fail ("bzip2 source roundtrip diverged: " <> T.pack (show (fmap BS.length other))),
@@ -803,24 +684,14 @@ testSubstituter = do
                 | narBytes /= BS.length bzip2NarFixture -> Fail "bzip2 pipeline counted the wrong NAR size"
                 | not materialized -> Fail "bzip2 pipeline left no tree at the destination"
                 | otherwise -> Pass,
-      runTest "streaming compression support matches the strict set" $
-        case (Subst.streamingDecompressionSupported "xz", Subst.streamingDecompressionSupported "zstd", Subst.streamingDecompressionSupported "bzip2", Subst.streamingDecompressionSupported "brotli") of
-          (Right (), Right (), Right (), Left _) -> Pass
-          other -> Fail ("unexpected support set: " <> T.pack (show other)),
-      -- The support set is encoded twice - the strict decompressor and
-      -- the streaming decision - so their agreement is pinned across
-      -- the codecs either could plausibly grow, not left to comments.
-      runTest "strict and streaming support sets agree" $
-        let agrees compression =
-              case (Subst.decompressorFor 1 compression, Subst.streamingDecompressionSupported compression) of
-                (Right _, Right ()) -> True
-                (Left _, Left _) -> True
-                _ -> False
-         in if all agrees ["none", "", "xz", "zstd", "bzip2", "brotli"]
-              then Pass
-              else Fail "strict and streaming compression support drifted",
-      -- The strict path is the streaming path's differential oracle:
-      -- the same NAR materialized by both must produce the same tree.
+      runTest "streaming compression support covers the codecs and no other" $
+        assertEqual
+          "supported"
+          ["xz", "zstd", "bzip2", "none", ""]
+          (filter (isRight . Subst.streamingDecompressionSupported) ["xz", "zstd", "bzip2", "none", "", "brotli"]),
+      -- The whole-tree unpack is the streaming unpack's differential
+      -- oracle: the same NAR materialized by both must produce the same
+      -- tree.
       runTestM "strict and streaming unpack agree" $ do
         tmpBase <- getTemporaryDirectory
         let tmpDir = tmpBase </> "nova-nix-test-stream-oracle"
@@ -849,41 +720,6 @@ testSubstituter = do
         closeStore store
         removeDirectoryRecursive tmpStore
         pure (assertEqual "no-caches" Subst.SubstNotFound result),
-      -- verifyNarHash: matching NAR hash accepted (HIGH#2 integrity gate);
-      -- the returned digest is the declared hash, decoded.
-      runTest "verifyNarHash accepts matching hash" $
-        case Subst.verifyNarHash (sampleNarInfo sampleNarHash) sampleNarBytes of
-          Right declared
-            | CHash.formatNixHash declared == sampleNarHash -> Pass
-            | otherwise -> Fail "returned digest does not match the declared hash"
-          Left err -> Fail ("expected acceptance, got: " <> err),
-      -- verifyNarHash: mismatched NAR hash rejected
-      runTest "verifyNarHash rejects mismatched hash" $
-        case Subst.verifyNarHash (sampleNarInfo wrongNarHash) sampleNarBytes of
-          Left _ -> Pass
-          Right _ -> Fail "expected mismatch rejection",
-      -- verifyNarHash: malformed NAR hash rejected
-      runTest "verifyNarHash rejects malformed hash" $
-        case Subst.verifyNarHash (sampleNarInfo "not-a-hash") sampleNarBytes of
-          Left _ -> Pass
-          Right _ -> Fail "expected malformed-hash rejection",
-      -- verifyNar: the only constructor of VerifiedNar carries the bytes
-      -- unchanged and the declared digest decoded, so the unpack sink
-      -- and the registration read both from the witness.
-      runTest "verifyNar carries the bytes and the declared digest" $
-        case Subst.verifyNar (sampleNarInfo sampleNarHash) sampleNarBytes of
-          Right verified
-            | Subst.verifiedNarBytes verified /= sampleNarBytes -> Fail "verified bytes differ from the input"
-            | CHash.formatNixHash (Subst.verifiedNarDigest verified) /= sampleNarHash -> Fail "carried digest is not the declared hash"
-            | otherwise -> Pass
-          Left err -> Fail ("expected acceptance, got: " <> err),
-      -- verifyNar: either claim failing yields no witness at all.
-      runTest "verifyNar rejects a hash or size mismatch" $
-        let wrongHash = Subst.verifyNar (sampleNarInfo wrongNarHash) sampleNarBytes
-            wrongSize = Subst.verifyNar ((sampleNarInfo sampleNarHash) {NarInfo.niNarSize = toInteger (BS.length sampleNarBytes) + 1}) sampleNarBytes
-         in case (wrongHash, wrongSize) of
-              (Left _, Left _) -> Pass
-              other -> Fail ("expected both rejections, got: " <> T.pack (show other)),
       -- narInfoMatchesPath: identity match accepted
       runTest "narInfoMatchesPath accepts matching identity" $
         if Subst.narInfoMatchesPath (StorePath sampleHash "hello") (sampleNarInfo sampleNarHash)
@@ -971,11 +807,11 @@ testSubstituter = do
           if SI.os == "mingw32"
             then assertEqual "Windows refusals (strict, streamed)" (Left refusal, Left refusal) outcomes
             else assertEqual "trees read back (strict, streamed)" (Right posixOnlyTree, Right posixOnlyTree) outcomes,
-      -- The same tree substituted into a temp store: the strict pipeline
-      -- unpacks and seals it, then re-serialises the store path from disk
-      -- against the narinfo's hash before it registers anything, so a
-      -- success means the path's bytes reproduce the NAR.  Windows
-      -- refuses it before writing.
+      -- The same tree substituted into a temp store: the pipeline unpacks
+      -- and seals it, then re-serialises the store path from disk against
+      -- the narinfo's hash before it builds a registration, so a success
+      -- means the path's bytes reproduce the NAR.  Windows refuses it
+      -- before writing.
       runTestM "a store path holding names upstream restores on POSIX substitutes" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-unpack-posix-store"
@@ -984,10 +820,11 @@ testSubstituter = do
             info = (streamTestNarInfo rawNar) {NarInfo.niStorePath = storePathToText defaultStoreDir sp}
         forceRemoveIfExists tmpStore
         store <- openStore testLogger (StoreDir tmpStore)
-        result <- Subst.unpackAndVerify store sp info rawNar pure
+        source <- chunkReader [rawNar]
+        result <- Subst.materializeNarFromSource store sp info (CHash.hashBytes rawNar) [] Nothing Set.empty source
         onDisk <- case result of
-          Subst.SubstArrived _ -> Right <$> NAR.serialiseFromPath (storePathToFilePath (stDir store) sp)
-          other -> pure (Left (T.pack (show other)))
+          Right _ -> Right <$> NAR.serialiseFromPath (storePathToFilePath (stDir store) sp)
+          Left failure -> pure (Left (Subst.attemptFailureMessage failure))
         closeStore store
         forceRemoveIfExists tmpStore
         pure $ case onDisk of
@@ -1284,47 +1121,6 @@ testSubstituter = do
         flagged <- trySetCaseSensitiveDir dir
         Subst.clearStaleDestination testLogger dir
         pure (assertEqual "flag support" (SI.os == "mingw32") flagged),
-      -- unpackAndVerify re-serialises the materialized tree and checks it
-      -- against the declared hash before returning a registration: a
-      -- faithful round-trip passes, and the registration carries the
-      -- declared hash.
-      runTestM "unpackAndVerify accepts a tree that reproduces its hash" $ do
-        tmpBase <- getTemporaryDirectory
-        let tmpStore = tmpBase </> "nova-nix-test-unpack-verify"
-        forceRemoveIfExists tmpStore
-        store <- openStore testLogger (StoreDir tmpStore)
-        let sp = StorePath (T.replicate 32 "b") "roundtrip"
-            tree =
-              NAR.NarDirectory
-                [ ("data.txt", NAR.NarRegular False "verified bytes"),
-                  ("sub", NAR.NarDirectory [("inner", NAR.NarRegular False "nested")])
-                ]
-            rawNar = NAR.serialise tree
-            narHash = CHash.formatNixHash (CHash.hashBytes rawNar)
-            info =
-              NarInfo.NarInfo
-                { NarInfo.niStorePath = storePathToText defaultStoreDir sp,
-                  NarInfo.niUrl = "nar/roundtrip.nar",
-                  NarInfo.niCompression = "none",
-                  NarInfo.niFileHash = Nothing,
-                  NarInfo.niFileSize = Nothing,
-                  NarInfo.niNarHash = narHash,
-                  NarInfo.niNarSize = fromIntegral (BS.length rawNar),
-                  NarInfo.niReferences = [],
-                  NarInfo.niDeriver = Nothing,
-                  NarInfo.niSigs = [],
-                  NarInfo.niCA = Nothing
-                }
-        result <- Subst.unpackAndVerify store sp info rawNar pure
-        onDisk <- BS.readFile (storePathToFilePath (stDir store) sp </> "data.txt")
-        closeStore store
-        forceRemoveIfExists tmpStore
-        pure $ case result of
-          Subst.SubstArrived reg ->
-            if prNarHash reg == narHash && onDisk == "verified bytes"
-              then Pass
-              else Fail "registration or on-disk bytes diverge from the declared hash"
-          other -> Fail ("unpackAndVerify failed: " <> T.pack (show other)),
       runTestM "a substituted tree takes upstream's modes and the store's time" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-unpack-canonical"
@@ -1353,125 +1149,56 @@ testSubstituter = do
                   NarInfo.niSigs = [],
                   NarInfo.niCA = Nothing
                 }
-        result <- Subst.unpackAndVerify store sp info rawNar pure
+        source <- chunkReader [rawNar]
+        result <- Subst.materializeNarFromSource store sp info (CHash.hashBytes rawNar) [] Nothing Set.empty source
         outcome <- case result of
-          Subst.SubstArrived _ ->
+          Right _ ->
             foldr andThen Pass
               <$> traverse
                 (uncurry canonicalAs)
                 [(executablePermissions, dest), (readOnlyPermissions, dest </> "data"), (executablePermissions, dest </> "run")]
-          other -> pure (Fail ("unpackAndVerify failed: " <> T.pack (show other)))
+          Left failure -> pure (Fail ("materialize failed: " <> Subst.attemptFailureMessage failure))
         closeStore store
         forceRemoveIfExists tmpStore
         pure outcome,
-      -- The verify-fails branch of the strict pipeline: bytes that do
-      -- not match the narinfo's NarHash or NarSize never reach
-      -- the unpack sink, so nothing is written at the store path and
-      -- the lock is free afterwards.
-      runTestM "unpackAndVerify writes nothing for a NAR that fails verification" $ do
+      -- A download whose NAR does not match its narinfo's NarHash or
+      -- NarSize is refused once it has been unpacked: the tree goes and
+      -- the path's lock is free afterwards.  The narinfo is taken
+      -- unsigned, so that it can misstate the size alone.
+      runTestM "a download whose NAR fails verification leaves nothing and frees the lock" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-unpack-unverified"
-        forceRemoveIfExists tmpStore
-        store <- openStore testLogger (StoreDir tmpStore)
-        let sp = StorePath (T.replicate 32 "f") "unverified"
+            sp = StorePath (T.replicate 32 "f") "unverified"
             rawNar = NAR.serialise (NAR.NarDirectory [("data.txt", NAR.NarRegular False "untrusted bytes")])
-            consistent =
-              NarInfo.NarInfo
-                { NarInfo.niStorePath = storePathToText defaultStoreDir sp,
-                  NarInfo.niUrl = "nar/unverified.nar",
-                  NarInfo.niCompression = "none",
-                  NarInfo.niFileHash = Nothing,
-                  NarInfo.niFileSize = Nothing,
-                  NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes rawNar),
-                  NarInfo.niNarSize = toInteger (BS.length rawNar),
-                  NarInfo.niReferences = [],
-                  NarInfo.niDeriver = Nothing,
-                  NarInfo.niSigs = [],
-                  NarInfo.niCA = Nothing
-                }
+            consistent = (streamTestNarInfo rawNar) {NarInfo.niStorePath = storePathToText defaultStoreDir sp}
             wrongHash = consistent {NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes "not the nar")}
             wrongSize = consistent {NarInfo.niNarSize = toInteger (BS.length rawNar) + 1}
-            destPath = storePathToFilePath (stDir store) sp
-        hashResult <- Subst.unpackAndVerify store sp wrongHash rawNar pure
-        sizeResult <- Subst.unpackAndVerify store sp wrongSize rawNar pure
-        written <- Dir.doesPathExist destPath
-        reLock <- tryAcquirePathLock (StoreDir tmpStore) sp
-        mapM_ releasePathLock reLock
-        closeStore store
-        forceRemoveIfExists tmpStore
-        pure $ case (hashResult, sizeResult, reLock) of
-          (Subst.SubstError hashErr, Subst.SubstError sizeErr, Just _)
-            | written -> Fail "an unverified NAR reached the store path"
-            | not ("hash mismatch importing path" `T.isPrefixOf` hashErr) -> Fail ("wrong hash error: " <> hashErr)
-            | not ("size mismatch importing path" `T.isPrefixOf` sizeErr) -> Fail ("wrong size error: " <> sizeErr)
-            | otherwise -> Pass
-          (_, _, Nothing) -> Fail "lock still held after a refused NAR"
-          other -> Fail ("expected two SubstError results, got: " <> T.pack (show other)),
-      -- Upstream refuses to register a path whose stated content address
-      -- does not make it, in the strict pipeline as in the streaming one,
-      -- and the tree it wrote goes.
-      runTestM "unpackAndVerify refuses a content address that makes another path, warning at the error level, and leaves nothing" $ do
-        tmpBase <- getTemporaryDirectory
-        logged <- newIORef []
-        let tmpStore = tmpBase </> "nova-nix-test-unpack-misaddressed"
-            recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
-            sp = StorePath (T.replicate 32 "f") "misaddressed"
-            spelled = storePathToText defaultStoreDir sp
-            rawNar = NAR.serialise (NAR.NarDirectory [("data.txt", NAR.NarRegular False "claims too much")])
-            narInfo = strictNarInfo sp rawNar (Just ("fixed:r:sha256:" <> Nix32.encode (fromMaybe BS.empty (rawHashWithAlgo "sha256" rawNar))))
-        forceRemoveIfExists tmpStore
-        store <- openStore recording (StoreDir tmpStore)
-        result <- Subst.unpackAndVerify store sp narInfo rawNar pure
-        written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
-        closeStore store
-        forceRemoveIfExists tmpStore
-        said <- readIORef logged
-        pure $
-          assertEqual
-            "refused"
-            ( Subst.SubstError ("cannot add path '" <> spelled <> "' to the Nix store because it claims to be content-addressed but isn't"),
-              [(LevelError, "warning: path '" <> spelled <> "' claims to be content-addressed but isn't")],
-              False
-            )
-            (result, said, written),
-      runTestM "unpackAndVerify registers the content address that makes the path" $ do
-        tmpBase <- getTemporaryDirectory
-        let tmpStore = tmpBase </> "nova-nix-test-unpack-addressed"
-            rawNar = NAR.serialise (NAR.NarDirectory [("data.txt", NAR.NarRegular False "claims what it is")])
-            digest = fromMaybe BS.empty (rawHashWithAlgo "sha256" rawNar)
-            address = "fixed:r:sha256:" <> Nix32.encode digest
-        case makeSourcePath "addressed" digest Set.empty of
-          Left err -> pure (Fail (T.pack (show err)))
-          Right sp -> do
-            forceRemoveIfExists tmpStore
-            store <- openStore testLogger (StoreDir tmpStore)
-            result <- Subst.unpackAndVerify store sp (strictNarInfo sp rawNar (Just address)) rawNar pure
-            written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
-            judged <- case result of
-              Subst.SubstArrived reg ->
-                pure (assertEqual "registration" (either (const Nothing) Just (parseContentAddress address), True) (prContentAddress reg, written))
-              other -> pure (Fail ("expected a verified path, got: " <> T.pack (show other)))
-            closeStore store
-            forceRemoveIfExists tmpStore
-            pure judged
+            refused (label, info, lead) = do
+              let served = Map.fromList [(narInfoRequest sp, TE.encodeUtf8 (NarInfo.renderNarInfo info)), ("/nar/stream.nar", rawNar)]
+                  route target _ = Send (maybe (httpResponse "404 Not Found" "") (httpResponse "200 OK") (Map.lookup target served))
+              withBinaryCache route $ \base _ ->
+                bracket_ (forceRemoveIfExists tmpStore) (forceRemoveIfExists tmpStore) $
+                  bracket (openStore testLogger (StoreDir tmpStore)) closeStore $ \store -> do
+                    result <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [] [] Subst.AcceptUnsigned] sp
+                    written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
+                    reLock <- tryAcquirePathLock (StoreDir tmpStore) sp
+                    mapM_ releasePathLock reLock
+                    pure $ case (result, reLock) of
+                      (Subst.SubstError err, Just _)
+                        | written -> Fail (label <> ": an unverified NAR was left at the store path")
+                        | not (lead `T.isPrefixOf` err) -> Fail (label <> ": wrong error: " <> err)
+                        | otherwise -> Pass
+                      (_, Nothing) -> Fail (label <> ": lock still held after a refused NAR")
+                      (other, _) -> Fail (label <> ": expected a SubstError, got: " <> T.pack (show other))
+        results <-
+          traverse
+            refused
+            [ ("a wrong hash", wrongHash, "hash mismatch importing path"),
+              ("a wrong size", wrongSize, "size mismatch importing path")
+            ]
+        pure (foldr andThen Pass results)
     ]
   where
-    -- The narinfo of a NAR's path, uncompressed, stating a content
-    -- address or none.
-    strictNarInfo sp rawNar address =
-      NarInfo.NarInfo
-        { NarInfo.niStorePath = storePathToText defaultStoreDir sp,
-          NarInfo.niUrl = "nar/strict.nar",
-          NarInfo.niCompression = "none",
-          NarInfo.niFileHash = Nothing,
-          NarInfo.niFileSize = Nothing,
-          NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes rawNar),
-          NarInfo.niNarSize = toInteger (BS.length rawNar),
-          NarInfo.niReferences = [],
-          NarInfo.niDeriver = Nothing,
-          NarInfo.niSigs = [],
-          NarInfo.niCA = address
-        }
     -- A tree unpacked into a fresh destination through the strict and
     -- the streaming path, each read back from disk, or the unpack's
     -- refusal.  The read-back tree carries every name and link target
@@ -1493,7 +1220,6 @@ testSubstituter = do
       pure (strict, viaStream)
     sampleNarBytes = "nova-nix nar sample bytes" :: BS.ByteString
     sampleNarHash = CHash.formatNixHash (CHash.hashBytes sampleNarBytes)
-    wrongNarHash = CHash.formatNixHash (CHash.hashBytes ("different bytes" :: BS.ByteString))
     sampleHash = T.replicate 32 "a"
     sampleNarInfo narHash =
       NarInfo.NarInfo

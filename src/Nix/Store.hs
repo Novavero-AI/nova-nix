@@ -111,8 +111,6 @@ module Nix.Store
     endNar,
     sinkNarStream,
     checkNarClaim,
-    narHashMismatch,
-    narSizeMismatch,
 
     -- * Signatures
     signRegistration,
@@ -1508,8 +1506,8 @@ sinkNarStream end sink source = pull (startNarFeed end) `onException` abortNarUn
 
 -- | Hold an archive's hash and size, as read, to what its path's info
 -- claims: the hash first, then the size, as upstream's import of a NAR
--- checks them, each refused in upstream's words ('narHashMismatch',
--- 'narSizeMismatch') naming the path as given.
+-- checks them, each refused in upstream's words naming the path as
+-- given.
 checkNarClaim :: Text -> Hash.NixHash -> Integer -> Hash.NixHash -> Integer -> Either Text ()
 checkNarClaim path claimedHash claimedSize gotHash gotSize
   | gotHash /= claimedHash = Left (narHashMismatch path claimedHash gotHash)

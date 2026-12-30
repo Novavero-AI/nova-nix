@@ -128,7 +128,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecVector, offeredSubstitute, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedNar, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -914,107 +914,80 @@ testPathLocks = do
                   | otherwise -> Pass
                 (Subst.SubstAlreadyValid, Nothing) -> Fail "lock still held after already-valid return"
                 (other, _) -> Fail ("expected SubstAlreadyValid, got: " <> T.pack (show other)),
-      -- The strict pipeline honors the same short-circuit: fed a
-      -- DIFFERENT (self-consistent) NAR for an already-valid path, it
-      -- must adopt the registered tree rather than overwrite it.
-      runTestM "unpackAndVerify adopts an already-valid path untouched" $ do
-        tmpBase <- getTemporaryDirectory
-        let tmpStore = tmpBase </> "nova-nix-test-lock-valid-strict"
-        forceRemoveIfExists tmpStore
-        store <- openStore testLogger (StoreDir tmpStore)
-        let sp = StorePath (T.replicate 32 "d") "strictvalid"
-            destPath = storePathToFilePath (StoreDir tmpStore) sp
-        createDirectoryIfMissing True destPath
-        BS.writeFile (destPath </> "payload") "registered bytes"
-        reg <- registrationFor store sp Nothing []
-        registerPath (stDB store) reg
-        let differentNar = NAR.serialise (NAR.NarDirectory [("other", NAR.NarRegular False "different bytes")])
-        result <- Subst.unpackAndVerify store sp (lockTestNarInfo sp differentNar) differentNar pure
-        survivor <- BS.readFile (destPath </> "payload")
-        closeStore store
-        forceRemoveIfExists tmpStore
-        pure $ case result of
-          Subst.SubstAlreadyValid
-            | survivor == "registered bytes" -> Pass
-            | otherwise -> Fail "tree touched during already-valid adoption"
-          other -> Fail ("expected SubstAlreadyValid, got: " <> T.pack (show other)),
       -- An interrupt that reaches the action a path's registration is
       -- handed to under its lock, as a daemon client's hang-up does,
-      -- leaves through the lock's bracket as it came, and the lock is let
-      -- go on the way.
-      runTestM "an asynchronous exception the action under a path's lock throws escapes as one, and the lock is free after" $ do
-        tmpBase <- getTemporaryDirectory
-        let tmpStore = tmpBase </> "nova-nix-test-lock-interrupted"
-            sp = StorePath (T.replicate 32 "f") "interrupted"
-            rawNar = NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False "interrupted payload")])
-        forceRemoveIfExists tmpStore
-        store <- openStore testLogger (StoreDir tmpStore)
-        outcome <- try (Subst.unpackAndVerify store sp (lockTestNarInfo sp rawNar) rawNar (const (throwIO (asyncExceptionToException (ErrorCall "hung up")))))
-        reLock <- tryAcquirePathLock (StoreDir tmpStore) sp
-        mapM_ releasePathLock reLock
-        closeStore store
-        forceRemoveIfExists tmpStore
-        pure $ case (outcome :: Either SomeException (Subst.SubstResult ()), reLock) of
-          (Left escaped, Just _)
-            | Just (SomeAsyncException _) <- fromException escaped -> Pass
-            | otherwise -> Fail ("escaped other than as an asynchronous exception: " <> T.pack (show escaped))
-          (Left _, Nothing) -> Fail "the lock is still held after the action threw"
-          (Right result, _) -> Fail ("the exception was folded into " <> T.pack (show result)),
+      -- leaves through the lock's bracket as it came, and the lock, held
+      -- until then, is let go on the way.
+      runTestM "an asynchronous exception the action under a path's lock throws escapes as one, and the lock is held before it and free after" $ do
+        let sp = StorePath (T.replicate 32 "f") "interrupted"
+        withServedPath "nova-nix-test-lock-interrupted" sp $ \store substitute _ -> do
+          heldInside <- newIORef False
+          let lockIsFree = tryAcquirePathLock (stDir store) sp >>= maybe (pure False) ((True <$) . releasePathLock)
+              hangUp _ = do
+                lockIsFree >>= writeIORef heldInside . not
+                throwIO (asyncExceptionToException (ErrorCall "hung up"))
+          outcome <- try (Subst.fetchSubstituteWith Subst.WaitsForLock defaultTransferPolicy (ioRetryEffects testLogger) store substitute hangUp)
+          held <- readIORef heldInside
+          freeAfter <- lockIsFree
+          pure $ case (outcome :: Either SomeException (Subst.SubstResult ()), freeAfter) of
+            (Left escaped, True)
+              | not held -> Fail "the lock was free while the action ran"
+              | Just (SomeAsyncException _) <- fromException escaped -> Pass
+              | otherwise -> Fail ("escaped other than as an asynchronous exception: " <> T.pack (show escaped))
+            (Left _, False) -> Fail "the lock is still held after the action threw"
+            (Right result, _) -> Fail ("the exception was folded into " <> T.pack (show result)),
       -- The race the locks exist for: two concurrent substitutions of
       -- one path, independent lock handles.  Exactly one materializes;
       -- the other waits at the lock and adopts the winner's registered
       -- path; the surviving tree is intact and registered once.
       runTestM "concurrent substitutions: one materializes, one adopts" $ do
-        tmpBase <- getTemporaryDirectory
-        let tmpStore = tmpBase </> "nova-nix-test-lock-race"
-        forceRemoveIfExists tmpStore
-        store <- openStore testLogger (StoreDir tmpStore)
-        let sp = StorePath (T.replicate 32 "e") "racepath"
-            destPath = storePathToFilePath (StoreDir tmpStore) sp
-            rawNar = NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False "race payload")])
-            -- Each attempt registers the path under its lock.
-            attempt = Subst.unpackAndVerify store sp (lockTestNarInfo sp rawNar) rawNar (registerPath (stDB store))
-        firstDone <- newEmptyMVar
-        secondDone <- newEmptyMVar
-        _ <- forkIO ((try attempt :: IO (Either SomeException (Subst.SubstResult ()))) >>= putMVar firstDone)
-        _ <- forkIO ((try attempt :: IO (Either SomeException (Subst.SubstResult ()))) >>= putMVar secondDone)
-        outcomeA <- timeout raceWatchdogMicros (takeMVar firstDone)
-        outcomeB <- timeout raceWatchdogMicros (takeMVar secondDone)
-        rowCount <- length <$> queryAllValidPaths (stDB store)
-        onDisk <- NAR.serialiseFromPath destPath
-        closeStore store
-        forceRemoveIfExists tmpStore
-        pure $ case (outcomeA, outcomeB) of
-          (Just (Right resultA), Just (Right resultB)) ->
-            let outcomes = [resultA, resultB]
-                materialized = length [() | Subst.SubstArrived _ <- outcomes]
-                adopted = length [() | Subst.SubstAlreadyValid <- outcomes]
-             in if materialized == 1 && adopted == 1 && rowCount == 1 && NAR.serialise onDisk == rawNar
-                  then Pass
-                  else
-                    Fail
-                      ( "unexpected race outcome: "
-                          <> T.pack (show outcomes)
-                          <> ", registered rows: "
-                          <> T.pack (show rowCount)
-                      )
-          other -> Fail ("a race attempt hung or threw: " <> T.pack (show other))
+        let sp = StorePath (T.replicate 32 "h") "racepath"
+        withServedPath "nova-nix-test-lock-race" sp $ \store substitute requests -> do
+          -- Each attempt registers the path under its lock.
+          let attempt = Subst.fetchSubstituteWith Subst.WaitsForLock defaultTransferPolicy (ioRetryEffects testLogger) store substitute (registerPath (stDB store))
+          firstDone <- newEmptyMVar
+          secondDone <- newEmptyMVar
+          _ <- forkIO ((try attempt :: IO (Either SomeException (Subst.SubstResult ()))) >>= putMVar firstDone)
+          _ <- forkIO ((try attempt :: IO (Either SomeException (Subst.SubstResult ()))) >>= putMVar secondDone)
+          outcomeA <- timeout raceWatchdogMicros (takeMVar firstDone)
+          outcomeB <- timeout raceWatchdogMicros (takeMVar secondDone)
+          rowCount <- length <$> queryAllValidPaths (stDB store)
+          onDisk <- NAR.serialiseFromPath (storePathToFilePath (stDir store) sp)
+          seen <- requests
+          pure $ case (outcomeA, outcomeB) of
+            (Just (Right resultA), Just (Right resultB)) ->
+              let outcomes = [resultA, resultB]
+                  materialized = length [() | Subst.SubstArrived _ <- outcomes]
+                  adopted = length [() | Subst.SubstAlreadyValid <- outcomes]
+               in if materialized == 1 && adopted == 1 && rowCount == 1 && NAR.serialise onDisk == servedNar sp && seen == [narInfoRequest sp, narRequest sp]
+                    then Pass
+                    else
+                      Fail
+                        ( "unexpected race outcome: "
+                            <> T.pack (show outcomes)
+                            <> ", registered rows: "
+                            <> T.pack (show rowCount)
+                            <> ", requests: "
+                            <> T.pack (show seen)
+                        )
+            other -> Fail ("a race attempt hung or threw: " <> T.pack (show other))
     ]
   where
-    lockTestNarInfo sp rawNar =
-      NarInfo.NarInfo
-        { NarInfo.niStorePath = storePathToText defaultStoreDir sp,
-          NarInfo.niUrl = "nar/lock-test.nar",
-          NarInfo.niCompression = "none",
-          NarInfo.niFileHash = Nothing,
-          NarInfo.niFileSize = Nothing,
-          NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes rawNar),
-          NarInfo.niNarSize = fromIntegral (BS.length rawNar),
-          NarInfo.niReferences = [],
-          NarInfo.niDeriver = Nothing,
-          NarInfo.niSigs = [],
-          NarInfo.niCA = Nothing
-        }
+    -- A store of its own and the substitute a loopback cache offers for
+    -- the path ('servedPaths'), with the cache's request history.
+    withServedPath label sp use =
+      case servedPaths [(sp, [])] of
+        Left err -> pure (Fail (T.pack err))
+        Right (key, serve) ->
+          withBinaryCache (\target _ -> serve target) $ \base requests -> do
+            tmpBase <- getTemporaryDirectory
+            let tmpStore = tmpBase </> label
+            bracket_ (forceRemoveIfExists tmpStore) (forceRemoveIfExists tmpStore) $
+              bracket (openStore testLogger (StoreDir tmpStore)) closeStore $ \store -> do
+                offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultTransferPolicy (ioRetryEffects testLogger) Realise.NoFallback [Subst.CacheConfig base [key] [] Subst.RequireSigs] sp)
+                case offeredSubstitute offer of
+                  Nothing -> pure (Fail "the cache did not offer the path")
+                  Just substitute -> use store substitute requests
 
 -- ---------------------------------------------------------------------------
 -- Tests: Store.DB (Phase 2, Batch 1)
@@ -1047,12 +1020,11 @@ caseSensitiveDirVar = "NOVA_NIX_TEST_CASE_SENSITIVE_DIR"
 -- | True-name materialization on a volume that does not fold: a store
 -- opened there probes sensitive, and a NAR carrying @Makefile@ and
 -- @makefile@ unpacks to two files under their own names through the
--- strict and the streaming substituter paths alike.  A directory named
--- by 'caseSensitiveDirVar' is held to the claim: one that is missing
--- or probes folding FAILS, since the variable is how a run asserts a
--- volume (macOS CI attaches an image for it) and a typo must not read
--- as "no volume available".  With the variable unset the temp
--- directory is tried, and skips where it folds.
+-- substituter.  A directory named by 'caseSensitiveDirVar' is held to
+-- the claim: one that is missing or probes folding FAILS, since the
+-- variable is how a run asserts a volume (macOS CI attaches an image
+-- for it) and a typo must not read as "no volume available".  With the
+-- variable unset the temp directory is tried, and skips where it folds.
 testCaseSensitiveVolumeIO :: IO [Bool]
 testCaseSensitiveVolumeIO = do
   putStrLn "store/case-sensitive-volume"
@@ -1137,12 +1109,6 @@ testCaseSensitiveVolumeBody base = do
     sequence
       [ runTest "the store probes its volume as case-sensitive" $
           assertEqual "stCaseSensitivity" CaseSensitive (stCaseSensitivity store),
-        runTestM "strict substitution materializes true names" $ do
-          let sp = StorePath (T.replicate 32 "c") "case-strict"
-          result <- Subst.unpackAndVerify store sp (narInfoFor sp) rawNar pure
-          case result of
-            Subst.SubstArrived _ -> trueNames sp
-            other -> pure (Fail ("substitution failed: " <> T.pack (show other))),
         runTestM "streaming substitution materializes true names" $ do
           let sp = StorePath (T.replicate 32 "d") "case-stream"
           source <- chunkReader [rawNar]
@@ -1151,15 +1117,9 @@ testCaseSensitiveVolumeBody base = do
             Right _ -> trueNames sp
             Left err -> pure (Fail ("streaming substitution failed: " <> Subst.attemptFailureMessage err)),
         -- Nothing on a volume that keeps names apart is ever hacked, so
-        -- a name carrying the suffix is a name like any other: both
-        -- pipelines accept it, and their on-disk rechecks read it back
+        -- a name carrying the suffix is a name like any other: the
+        -- substituter accepts it, and its on-disk recheck reads it back
         -- as spelled.
-        runTestM "a name carrying the case-hack suffix substitutes verbatim, strict" $ do
-          let sp = StorePath (T.replicate 32 "e") "suffix-strict"
-          result <- Subst.unpackAndVerify store sp (narInfoOf suffixNar sp) suffixNar pure
-          case result of
-            Subst.SubstArrived _ -> suffixNames sp
-            other -> pure (Fail ("substitution failed: " <> T.pack (show other))),
         runTestM "a name carrying the case-hack suffix substitutes verbatim, streaming" $ do
           let sp = StorePath (T.replicate 32 "f") "suffix-stream"
           source <- chunkReader [suffixNar]
@@ -7051,12 +7011,11 @@ testStoreWritesUpstreamManaged = do
               withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store _ -> do
                   streamed <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [cache base] substPath
-                  unpacked <- Subst.unpackAndVerify store substPath narInfo nar pure
                   seen <- requests
                   treeKept <- kept store substPath
-                  pure $ case (streamed, unpacked) of
-                    (Subst.SubstError s, Subst.SubstError u) | refuses store s, refuses store u, seen == [narInfoTarget], treeKept -> Pass
-                    other -> Fail ("expected two refusals and the narinfo request alone, got: " <> T.pack (show (other, seen, treeKept))),
+                  pure $ case streamed of
+                    Subst.SubstError s | refuses store s, seen == [narInfoTarget], treeKept -> Pass
+                    other -> Fail ("expected a refusal and the narinfo request alone, got: " <> T.pack (show (other, seen, treeKept))),
             runTestM "restoring evaluation's sources refuses a store upstream's database manages" $
               withPlantedStore "store" $ \store _ -> do
                 restored <- try (materializeEvalSources store Map.empty)
