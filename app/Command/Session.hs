@@ -154,7 +154,7 @@ import Nix.Eval.IO
     untracedFailure,
     withEvalSession,
   )
-import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
+import Nix.Eval.Policy (ForgeArchives (..), ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.SourceError (notRegularFileMessage)
 import Nix.Eval.SourceFile (readRegularFile)
 import Nix.Eval.SourcePos (stringOrigin)
@@ -258,6 +258,7 @@ evalPolicyFor opts config =
       epTraceVerbose = optTraceVerbose opts || ncTraceVerbose config,
       epImportFromDerivation = importFromDerivationFor opts config,
       epDirtyTrees = Config.dirtyTrees config,
+      epForgeArchives = if ncTrustTarballsFromGitForges config then TrustForgeArchives else CheckForgeArchives,
       epExperimentalFeatures = ncExperimentalFeatures config
     }
 

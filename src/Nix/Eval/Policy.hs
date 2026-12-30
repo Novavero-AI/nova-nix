@@ -32,6 +32,7 @@ module Nix.Eval.Policy
     EvalPolicy (..),
     ImportFromDerivation (..),
     DirtyTrees (..),
+    ForgeArchives (..),
     unrestrictedPolicy,
     pathsRestricted,
 
@@ -126,6 +127,8 @@ data EvalPolicy = EvalPolicy
     epImportFromDerivation :: !ImportFromDerivation,
     -- | What a fetch makes of a dirty Git work tree.
     epDirtyTrees :: !DirtyTrees,
+    -- | What a forge's revision says of the archive served of it.
+    epForgeArchives :: !ForgeArchives,
     -- | Upstream's @experimental-features@: what reading a flake
     -- reference or a fetcher input may need.
     epExperimentalFeatures :: !FeatureSet
@@ -161,9 +164,15 @@ data DirtyTrees
     AllowDirtyTrees
   deriving (Eq, Show)
 
+-- | Whether a forge is trusted to serve, as the archive of a revision, that
+-- revision's tree, which nothing in the archive shows: upstream's
+-- @trust-tarballs-from-git-forges@.
+data ForgeArchives = TrustForgeArchives | CheckForgeArchives
+  deriving (Eq, Show)
+
 -- | Upstream's default: every confinement off, nothing listed, an import
 -- from derivation allowed and not traced, a dirty work tree fetched with a
--- warning, and no experimental feature.
+-- warning, a forge's archives trusted, and no experimental feature.
 unrestrictedPolicy :: EvalPolicy
 unrestrictedPolicy =
   EvalPolicy
@@ -173,6 +182,7 @@ unrestrictedPolicy =
       epTraceVerbose = False,
       epImportFromDerivation = AllowImportFromDerivation,
       epDirtyTrees = WarnOfDirtyTrees,
+      epForgeArchives = TrustForgeArchives,
       epExperimentalFeatures = noFeatures
     }
 

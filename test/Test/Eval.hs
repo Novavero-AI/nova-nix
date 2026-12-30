@@ -13325,7 +13325,7 @@ testLockedInputsIO = do
       pathText = TE.encodeUtf8 . T.pack
       text = AttrString
       fileUrl path = Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (pathText path)) Map.empty "")
-      context = Input.InputContext (parseFeatures "flakes") hostPathRules
+      context = Input.InputContext (parseFeatures "flakes") hostPathRules Policy.TrustForgeArchives
       asInput attrs = either (ioError . userError . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs context (Map.fromList attrs))))
       session = newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] (testSessionStore storeDir) storeDir root
       fetchedIn st = runEvalIOTraced st . fetchInput
@@ -13592,7 +13592,7 @@ testImmutableTarballIO = do
   let root = tmpBase </> "nova-nix-test-immutable-tarball"
       storeDir = StoreDir (root </> "store")
       revision = T.replicate 40 "a"
-      context = Input.InputContext (parseFeatures "flakes") hostPathRules
+      context = Input.InputContext (parseFeatures "flakes") hostPathRules Policy.TrustForgeArchives
       pinned = "/pinned.tar.gz?rev=" <> TE.encodeUtf8 revision <> "&revCount=7&lastModified=5"
       link target = [("Link", "<" <> target <> ">; rel=\"immutable\"")]
       repository = "git+https://example.invalid/r"
@@ -13831,7 +13831,7 @@ testForgeFlakeIO = do
         traverse_ (uncurry (recordEntry cache)) [asked (api <> "commits/main"), archive]
         (ops, _) <- fakeRealiseStore (`elem` [tree, pagePath]) Nothing
         st <- newEvalStateWith testLogger unrestrictedPolicy {epExperimentalFeatures = features} [] (readOnlyOver ops) storeDir root
-        input <- either (fail . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs (Input.InputContext features hostPathRules) (Map.fromList (("ref", AttrString "main") : named)))))
+        input <- either (fail . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs (Input.InputContext features hostPathRules Policy.TrustForgeArchives) (Map.fromList (("ref", AttrString "main") : named)))))
         found <- runEvalIOTraced st {esDownloadCache = pure (Just cache)} (fetchInput input)
         pure $
           assertEqual
@@ -19576,6 +19576,10 @@ testEvalPolicyRules = do
               `andThen` assertEqual "warn-dirty" (Right AllowDirtyTrees) (made ["warn-dirty = no"])
               `andThen` assertEqual "both" (Right RefuseDirtyTrees) (made ["allow-dirty = 0", "warn-dirty = 0"])
               `andThen` assertEqual "misspelled" (Left "Boolean setting 'warn-dirty' has invalid value 'never'") (made ["warn-dirty = never"]),
+      runTest "a forge's archives are trusted by default, and nix.conf says otherwise" $
+        let trusted = fmap ncTrustTarballsFromGitForges . config
+         in assertEqual "default" (Right True) (trusted [])
+              `andThen` assertEqual "set" (Right False) (trusted ["trust-tarballs-from-git-forges = false"]),
       -- the builtins table
       runTest "currentTime and currentSystem are absent under pure-eval" $
         assertEqual "time" (Right (VBool False)) (evalNixWith purePolicy "builtins ? currentTime")

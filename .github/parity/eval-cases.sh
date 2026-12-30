@@ -4148,6 +4148,11 @@ if upstreamAtLeast 2.36.0; then
   withConfig "experimental-features = fetch-tree" refused "fetchTree of a string needs flakes" 'builtins.fetchTree "path:/a"'
   withConfig "experimental-features = fetch-tree" refused "fetchTree of a path input needs flakes" 'builtins.fetchTree { type = "path"; path = "/a"; }'
   withConfig "$flakes${newline}pure-eval = true" refused "fetchTree in pure mode of an input that names no tree for good" 'builtins.fetchTree "git+https://example.org/r.git"'
+  # A forge's revision alone names its tree unless the setting says otherwise.
+  # The restriction stops the first of the two where it would be fetched.
+  forgeRevision='builtins.fetchTree "github:NixOS/nixpkgs/2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"'
+  withConfig "$flakes${newline}pure-eval = true${newline}restrict-eval = true" refused "fetchTree in pure mode of a forge's revision is fetched, but for the restriction" "$forgeRevision"
+  withConfig "$flakes${newline}pure-eval = true${newline}restrict-eval = true${newline}trust-tarballs-from-git-forges = false" refused "fetchTree in pure mode of a forge's revision is refused where the forge is not trusted" "$forgeRevision"
   withConfig "$flakes${newline}restrict-eval = true" refused "fetchTree in restricted mode of a URL that is not allowed" 'builtins.fetchTree { type = "git"; url = "https://example.org/r.git"; }'
   withConfig "$noFeatures" refusedAtPosition "getFlake's name is interned as the evaluator starts" '({ }: null) { zzz = 1; getFlake = 2; }' "from call site"
   withConfig "$noFeatures" refusedAtPosition "fetchFinalTree's name is interned as the evaluator starts" '({ }: null) { zzz = 1; fetchFinalTree = 2; }' "from call site"

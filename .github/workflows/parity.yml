@@ -21,11 +21,12 @@ name: Parity
 # `derivation show` prints the JSON upstream's does, that `print-dev-env`
 # and `develop` capture, print and enter the build environment of a
 # derivation as upstream's do, that a flake: entry of the search path which
-# carries a narHash is answered as upstream answers it, or as its case says
-# where nova-nix differs, and, on the row of the Nix the package set holds
-# itself to, that both evaluators print the same derivation graph for the
-# package set that .github/nova-pkgs.json locks and find its fetchurl to have
-# the identity of upstream's <nix/fetchurl.nix>.
+# carries a narHash and a builtins.fetchTree of each scheme are answered as
+# upstream answers them, or as their cases say where nova-nix differs, and,
+# on the row of the Nix the package set holds itself to, that both evaluators
+# print the same derivation graph for the package set that
+# .github/nova-pkgs.json locks and find its fetchurl to have the identity of
+# upstream's <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -387,11 +388,13 @@ jobs:
       # The groups of flake cases nova-nix holds to, which another joins with
       # the change that makes nova-nix hold to it.  Lookup is of flake:
       # entries of the search path that carry a narHash, beside those the
-      # evaluation case set has.  The cases read nothing of the nixpkgs tree,
-      # so they run whatever the evaluator cases found.
+      # evaluation case set has, and fetch is of builtins.fetchTree and of
+      # where the other fetchers answer as it does or apart from it.  The
+      # cases read nothing of the nixpkgs tree, so they run whatever the
+      # evaluator cases found.
       - name: Flakes vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: .github/parity/flake-cases.sh lookup
+        run: .github/parity/flake-cases.sh lookup fetch
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required

@@ -4463,7 +4463,7 @@ builtinFlakeRefToString other =
 inputStep :: (MonadEval m) => (InputContext -> Checked a) -> m a
 inputStep step = do
   policy <- evalPolicy
-  let (result, warnings) = runChecked (step (InputContext (epExperimentalFeatures policy) hostPathRules))
+  let (result, warnings) = runChecked (step (InputContext (epExperimentalFeatures policy) hostPathRules (epForgeArchives policy)))
   mapM_ warnMessage warnings
   either throwEvalError pure result
 
@@ -4802,7 +4802,7 @@ checkTreeInput :: (MonadEval m) => Text -> Input -> m ()
 checkTreeInput who input = do
   policy <- evalPolicy
   when (epPureEval policy) $ do
-    locked <- inputStep (\ctx -> inputLocked (icFeatures ctx) input)
+    locked <- inputStep (`inputLocked` input)
     unless locked $ do
       narHash <- inputFeatureAttr inputNarHash input
       shown <- inputUrlText input

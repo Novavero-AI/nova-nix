@@ -64,7 +64,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
-import Nix.Eval.Policy (PathRules)
+import Nix.Eval.Policy (ForgeArchives (..), PathRules)
 import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, flakesFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, attrsJsonText, attrsToQuery, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
 import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), UrlScheme (..), authHost, bytesToTextLossy, fixGitUrl, parseUrl, parseUrlScheme, pathToUrlPath, refuse, renderAuthority, renderUrl, urlPathSegments, urlPathToPath)
@@ -111,12 +111,14 @@ data Input = Input
   }
   deriving (Eq, Ord, Show)
 
--- | What reading an input depends on: the features that are on, and the
--- host's path rules, which a @path:@ input's path and a Git URL's
--- absolute path are read under.
+-- | What reading an input depends on: the features that are on, the host's
+-- path rules, which a @path:@ input's path and a Git URL's absolute path are
+-- read under, and what a forge's revision says of its archive, by which an
+-- input is locked or not ('inputLocked').
 data InputContext = InputContext
   { icFeatures :: !FeatureSet,
-    icPathRules :: !PathRules
+    icPathRules :: !PathRules,
+    icForgeArchives :: !ForgeArchives
   }
 
 -- | Whether a URL must name a tree, as a flake reference must, or may
@@ -657,15 +659,16 @@ publicKeys attrs = do
 
 -- | Whether an input names one tree for good, by its scheme's rule: a Git or
 -- Mercurial input by a revision, which for Git is not the null one, a
--- forge's by a revision, its archive trusted to be the revision's, and a
--- path, a tarball or a file by its NAR hash.  A flake ID names none.
-inputLocked :: FeatureSet -> Input -> Checked Bool
-inputLocked features (Input scheme attrs) = case scheme of
+-- forge's by a revision, and by its NAR hash too unless the forge's archives
+-- are trusted, and a path, a tarball or a file by its NAR hash.  A flake ID
+-- names none.
+inputLocked :: InputContext -> Input -> Checked Bool
+inputLocked (InputContext features _ archives) (Input scheme attrs) = case scheme of
   Just SchemeGit -> maybe False (not . isNullRev) <$> inputRev features attrs
   Just SchemeMercurial -> hasRev
-  Just SchemeGitHub -> hasRev
-  Just SchemeGitLab -> hasRev
-  Just SchemeSourceHut -> hasRev
+  Just SchemeGitHub -> forgeLocked
+  Just SchemeGitLab -> forgeLocked
+  Just SchemeSourceHut -> forgeLocked
   Just SchemePath -> hasNarHash
   Just SchemeTarball -> hasNarHash
   Just SchemeFile -> hasNarHash
@@ -674,6 +677,9 @@ inputLocked features (Input scheme attrs) = case scheme of
   where
     hasRev = isJust <$> inputRev features attrs
     hasNarHash = isJust <$> inputNarHash features attrs
+    forgeLocked = case archives of
+      TrustForgeArchives -> hasRev
+      CheckForgeArchives -> (&&) <$> hasRev <*> hasNarHash
 
 -- ---------------------------------------------------------------------------
 -- Final inputs

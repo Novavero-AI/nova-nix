@@ -27,7 +27,7 @@ import Nix.Builtins (rootScopeNames)
 import Nix.Config (ConfigAssignment (..), NixConfig (..), resolveConfig)
 import Nix.Eval.CRegion (Regions (RegionsCollect))
 import Nix.Eval.IO (SessionSettings (..), newEvalStateWith, withEvalSession)
-import Nix.Eval.Policy (EvalPolicy (..), PathRules (..), unrestrictedPolicy)
+import Nix.Eval.Policy (EvalPolicy (..), ForgeArchives (..), PathRules (..), unrestrictedPolicy)
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
@@ -96,11 +96,11 @@ leftOver =
 
 -- | A context with flakes on, under POSIX paths.
 flakesOn :: InputContext
-flakesOn = InputContext (parseFeatures "flakes") PosixPaths
+flakesOn = InputContext (parseFeatures "flakes") PosixPaths TrustForgeArchives
 
 -- | A context with no feature on.
 featuresOff :: InputContext
-featuresOff = InputContext noFeatures PosixPaths
+featuresOff = InputContext noFeatures PosixPaths TrustForgeArchives
 
 -- ---------------------------------------------------------------------------
 -- URLs
@@ -290,7 +290,7 @@ fetchedPath rules url = do
 renderedGitInput :: PathRules -> ByteString -> Checked ByteString
 renderedGitInput rules url = do
   fixed <- fetchGitUrl rules url
-  let ctx = InputContext noFeatures rules
+  let ctx = InputContext noFeatures rules TrustForgeArchives
   input <- inputFromAttrs ctx (Map.fromList [("type", AttrString "git"), ("url", AttrString (renderUrl fixed)), ("exportIgnore", AttrBool True)])
   inputToUrlString ctx [] input
 
@@ -560,7 +560,8 @@ testFetchTreeArguments = do
       revision = T.replicate 40 "1"
       repository = "type = \"git\"; url = \"https://example.invalid/r\"; "
       zeroHash = "sha256-" <> T.replicate 43 "A" <> "="
-      locked attrs = fst (runChecked (inputFromAttrs flakesOn (Map.fromList attrs) >>= inputLocked (icFeatures flakesOn)))
+      locked = lockedUnder TrustForgeArchives
+      lockedUnder archives attrs = fst (runChecked (inputFromAttrs flakesOn (Map.fromList attrs) >>= inputLocked flakesOn {icForgeArchives = archives}))
       text name value = (name, AttrString value)
       forge scheme = [text "type" scheme, text "owner" "o", text "repo" "r"]
   sequence
@@ -624,7 +625,23 @@ testFetchTreeArguments = do
                 forge "sourcehut",
                 [text "type" "indirect", text "id" "nixpkgs", text "rev" (TE.encodeUtf8 revision)]
               ]
-          )
+          ),
+      runTest "a forge's revision needs its NAR hash too where the forge is not trusted, and a repository's does not" $
+        assertEqual
+          "locked"
+          (map Right [False, False, True, True])
+          ( map
+              (lockedUnder CheckForgeArchives)
+              [ text "rev" (TE.encodeUtf8 revision) : forge "github",
+                text "narHash" (TE.encodeUtf8 zeroHash) : forge "github",
+                text "rev" (TE.encodeUtf8 revision) : text "narHash" (TE.encodeUtf8 zeroHash) : forge "github",
+                [text "type" "git", text "url" "https://h/r", text "rev" (TE.encodeUtf8 revision)]
+              ]
+          ),
+      runTestM "in pure mode a forge's revision is refused where the forge is not trusted" $
+        refusals
+          flakesPolicy {epPureEval = True, epForgeArchives = CheckForgeArchives}
+          [("\"github:o/r/" <> revision <> "\"", "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'github:o/r/" <> revision <> "'")]
     ]
 
 -- ---------------------------------------------------------------------------
