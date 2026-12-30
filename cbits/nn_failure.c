@@ -62,7 +62,7 @@ nn_failure_t *
 nn_failure_new(uint8_t kind, int32_t status, const char *message, size_t len)
 {
     nn_failure_t *failure;
-    NN_ASSERT(kind <= NN_FAILURE_ABORT, "nn_failure_new: no failure has this kind");
+    NN_ASSERT(kind <= NN_FAILURE_IMPORT, "nn_failure_new: no failure has this kind");
     failure = (nn_failure_t *)calloc(1, sizeof(nn_failure_t));
     if (!failure) return NULL;
     failure->message = text_new(message, len);

@@ -6710,7 +6710,7 @@ testErrorContextIO = do
       runTestM "a failure with a status of its own keeps it under the lines of context it gathers, and tryEval does not catch it" $ do
         storeDir <- evalNixIOStoreDir
         st <- testEvalState storeDir tmpBase
-        let statusFailure = throwEvalErrorWithStatus 100 "the build failed"
+        let statusFailure = throwOutsideError 100 "the build failed"
         traced <- runEvalIOTraced st (addErrorTrace "outer" (addErrorTrace "inner" statusFailure))
         tried <- runEvalIOTraced st (catchEvalError (addErrorTrace "outer" statusFailure))
         plain <- runEvalIOTraced st (addErrorTrace "outer" (throwEvalError "plain"))
@@ -7043,7 +7043,7 @@ testFailedValueKeptIO = do
       runTestM "a force an evaluation failure ends keeps the failure, with its status, and every later force raises it, the pure evaluator's too" $ do
         st <- testEvalState storeDir "."
         cell <- pendingCell
-        first <- runEvalIOTraced st (forceThunk (\_ _ -> throwEvalErrorWithStatus 100 "kept") cell)
+        first <- runEvalIOTraced st (forceThunk (\_ _ -> throwOutsideError 100 "kept") cell)
         state <- cthunkState (unThunk cell)
         second <- runEvalIOTraced st (forceThunk (\_ _ -> pure (VInt 7)) cell)
         reached <- censusOf [RootThunk cell]
@@ -18127,7 +18127,7 @@ instance MonadCData StubStoreEval where
 
 instance MonadEval StubStoreEval where
   throwEvalError msg = stubFailure (StubOther msg)
-  throwEvalErrorWithStatus _ = throwEvalError
+  throwOutsideError _ = throwEvalError
   throwCatchableError msg = stubFailure (StubThrow msg)
   abortEvaluation msg = stubFailure (StubOther msg)
   catchEvalError (StubStoreEval action) = StubStoreEval (fmap caught . action)

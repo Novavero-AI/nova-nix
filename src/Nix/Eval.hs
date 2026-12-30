@@ -286,6 +286,7 @@ import Nix.Eval.Types
     runPureEval,
     shareSlot,
     storePathOrThrow,
+    throwOutside,
     tieFrame,
     typeName,
     typeOfValue,
@@ -3635,7 +3636,8 @@ jsonOf forcing paths forced =
       VInt n -> pure (JsonInt (toInteger n), emptyContext)
       VFloat f -> pure (JsonFloat f, emptyContext)
       VStr s ctx -> do
-        decoded <- decodedText "builtins.toJSON" s
+        -- The writer of JSON refuses the string, not the expression.
+        decoded <- either (const (throwOutside "builtins.toJSON: invalid UTF-8 in string")) pure (TE.decodeUtf8' s)
         pure (JsonString decoded, ctx)
       VList cl -> do
         results <- listThunks cl >>= mapM jsonElement . zip [0 :: Int ..]
@@ -3700,8 +3702,8 @@ builtinFromJSON val = do
     Right value -> value
     -- Upstream's prim_fromJSON adds this line to a refusal of its parser
     -- (primops.cc); the integer range is its consumer's own error.
-    Left (MalformedJson message) -> addErrorTrace "while decoding a JSON string" (throwEvalError message)
-    Left (IntegerOutOfRange message) -> throwEvalError message
+    Left (MalformedJson message) -> addErrorTrace "while decoding a JSON string" (throwOutside message)
+    Left (IntegerOutOfRange message) -> throwOutside message
 
 -- | The value upstream's SAX consumer, @JSONSax@ (json-to-value.cc), makes
 -- of each JSON value.  An object interns a member's name as the parse
@@ -4053,7 +4055,7 @@ addingPath path ctx copy =
     refs <- case toStorePath path of
       Just located | not (contextIsEmpty ctx) -> do
         realisedOrRefused ctx
-        sp <- either throwEvalError pure located
+        sp <- either throwOutside pure located
         fromRight Set.empty <$> storeReferences sp
       _ -> pure Set.empty
     copy refs
@@ -4070,8 +4072,11 @@ throwRefusal :: (MonadEval m) => (ContextRefusal -> Text) -> ContextRefusal -> m
 throwRefusal word refusal = foldr addErrorTrace thrown (contextRefusalTraces refusal)
   where
     thrown = case refusal of
-      RealisationBuildFailed _ status -> throwEvalErrorWithStatus status (word refusal)
-      _ -> throwEvalError (word refusal)
+      PathNotValid _ -> throwEvalError (word refusal)
+      ImportFromDerivationOff _ _ -> throwImportRefusal (word refusal)
+      EvalObjectsRefused _ -> throwOutside (word refusal)
+      RealisationFailed _ -> throwOutside (word refusal)
+      RealisationBuildFailed _ status -> throwOutsideError status (word refusal)
 
 -- | Upstream @coerceToPath@'s rule for a string operand: it must spell an
 -- absolute path, which is then canonicalized like any path value
@@ -4249,7 +4254,7 @@ builtinStorePath arg = do
 -- is read-only ('ensureStorePath'), as upstream ensures it.
 validateStorePath :: (MonadEval m) => StringContext -> Text -> m NixValue
 validateStorePath context p = case toStorePath p of
-  Just located -> either throwEvalError (\sp -> VStr (TE.encodeUtf8 p) (context <> plainContext sp) <$ ensureStorePath sp) located
+  Just located -> either throwOutside (\sp -> VStr (TE.encodeUtf8 p) (context <> plainContext sp) <$ ensureStorePath sp) located
   Nothing -> throwEvalError ("path '" <> p <> "' is not in the Nix store")
 
 -- | The store path a path lies in, as upstream's @isInStore@ and
@@ -4861,7 +4866,7 @@ data ExpectedHash = ExpectsGiven | ExpectsFetched
 holdToNarHash :: (MonadEval m) => ExpectedHash -> Text -> Maybe BS.ByteString -> BS.ByteString -> m ()
 holdToNarHash expected shown given digest =
   forM_ given $ \hash ->
-    unless (hash == digest) . throwEvalErrorWithStatus hashMismatchStatus $ case expected of
+    unless (hash == digest) . throwOutsideError hashMismatchStatus $ case expected of
       ExpectsGiven -> narHashMismatch shown hash digest
       ExpectsFetched -> narHashMismatch shown digest hash
 
@@ -6095,7 +6100,7 @@ fetchUrlSimple url pin name = do
 heldPinnedPath :: (MonadEval m) => Text -> FileIngestionMethod -> Set.Set StorePath -> Maybe BS.ByteString -> m (Maybe Text)
 heldPinnedPath _ _ _ Nothing = pure Nothing
 heldPinnedPath name method refs (Just pin) = do
-  sp <- either throwEvalError pure (makeFixedOutputPathWithReferences name "sha256" method pin refs)
+  sp <- either throwOutside pure (makeFixedOutputPathWithReferences name "sha256" method pin refs)
   held <- pinnedFetchHeld sp
   pure (if held then Just (storePathToText defaultStoreDir sp) else Nothing)
 
@@ -6165,9 +6170,9 @@ resolveInputModulo (sp, outs) = do
           hex <- derivationModuloHex inputDrv
           cacheDrvHash inputPathText hex
           pure (hex, outs)
-        Just (Left refusal) -> throwEvalError refusal
+        Just (Left refusal) -> throwOutside refusal
         Nothing ->
-          throwEvalError
+          throwOutside
             ( "derivation: cannot compute the input-derivation modulo hash for "
                 <> inputPathText
                 <> " - it was not evaluated in this session and its .drv is not "
@@ -6205,7 +6210,7 @@ inputModuloHashes = mapM resolveInputModulo . Map.toList
 -- ('Nix.Derivation.readStoredDerivation').  A path in neither place fails
 -- with a message saying so.
 derivationAt :: (MonadEval m) => StorePath -> m Derivation
-derivationAt sp = derivationRead sp >>= either throwEvalError pure
+derivationAt sp = derivationRead sp >>= either throwOutside pure
 
 -- | 'derivationAt', with the failure as a value.
 derivationRead :: (MonadEval m) => StorePath -> m (Either Text Derivation)
@@ -6242,19 +6247,19 @@ derivationRead sp = do
 closureDerivations :: (MonadEval m) => (StorePath -> Text) -> [StorePath] -> m (Set.Set StorePath, Map StorePath Derivation)
 closureDerivations named roots = do
   (seen, found) <- go Set.empty Map.empty roots
-  (,) seen <$> traverse (either throwEvalError pure) found
+  (,) seen <$> traverse (either throwOutside pure) found
   where
     go !seen !found [] = pure (seen, found)
     go !seen !found (sp : rest)
       | Set.member sp seen = go seen found rest
       | ".drv" `T.isSuffixOf` spName sp = do
           valid <- drvPathValid sp
-          unless valid (throwEvalError ("path '" <> named sp <> "' is not valid"))
+          unless valid (throwOutside ("path '" <> named sp <> "' is not valid"))
           result <- derivationRead sp
           let inputs = either (const []) (\drv -> Map.keys (drvInputDrvs drv) ++ drvInputSrcs drv) result
           go (Set.insert sp seen) (Map.insert sp result found) (inputs ++ rest)
       | otherwise = do
-          refs <- storeReferences sp >>= either throwEvalError pure
+          refs <- storeReferences sp >>= either throwOutside pure
           go (Set.insert sp seen) found (Set.toList refs ++ rest)
 
 -- | Eager derivation computation - @builtins.derivationStrict@.  Forces all
@@ -6380,7 +6385,7 @@ builtinDerivationStrict (VAttrs attrs) = do
   -- derivation's are read only once a store registers it or a build
   -- starts.
   case (mFixed, derivationOptions optionAttrs) of
-    (Nothing, Left refusal) -> addErrorTrace (attributeContext refusal) (throwEvalError (valueRefusal refusal))
+    (Nothing, Left refusal) -> addErrorTrace (attributeContext refusal) (throwOutside (valueRefusal refusal))
     _ -> pure ()
 
   -- Each output name composes into a store-path name (drvName-<output>)
@@ -6391,7 +6396,7 @@ builtinDerivationStrict (VAttrs attrs) = do
   forM_ outputNames $ \outName ->
     case checkStorePathName outName of
       Left err ->
-        throwEvalError
+        throwOutside
           ( "derivation \""
               <> drvName
               <> "\": invalid derivation output name '"
@@ -6456,7 +6461,7 @@ builtinDerivationStrict other =
 unreadableJson :: (MonadEval m) => Text -> Text -> m a
 unreadableJson drvName reason =
   addErrorTrace (derivationAttrTrace drvName structuredAttrsKey) $
-    throwEvalError ("cannot process " <> structuredAttrsKey <> " attribute: " <> reason)
+    throwOutside ("cannot process " <> structuredAttrsKey <> " attribute: " <> reason)
 
 -- | The output of a derivation whose pass read an @outputHash@, as
 -- upstream's derivationStrict makes a fixed-output one
@@ -7334,7 +7339,7 @@ flatFileCopy rawPath name refs pin mismatch = do
   case pin of
     Just expected | expected /= sha256Digest bytes -> throwEvalError mismatch
     _ -> pure ()
-  either throwEvalError pure (fixedOutputReferences name "sha256" FlatIngestion refs)
+  either throwOutside pure (fixedOutputReferences name "sha256" FlatIngestion refs)
   addFixedOutputFile Computed name bytes
 
 -- | A store path as upstream's @mkStorePathString@ gives it (eval.cc): its
@@ -7375,7 +7380,7 @@ filteredSourceNar filterFn rawRoot = do
     -- filtered tree refuses it: no parser accepts its archive.
     buildEntry depth path fileType
       | depth >= narMaxDepth =
-          throwEvalError ("path '" <> path <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
+          throwOutside ("path '" <> path <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
       | otherwise = case fileType of
           "regular" -> do
             executable <- isExecutableFile path
@@ -7391,7 +7396,7 @@ filteredSourceNar filterFn rawRoot = do
             pure (NAR.NarDirectory (catMaybes kept))
           -- A device, a pipe or a socket, which a NAR cannot hold, refused
           -- as upstream's dump refuses it (@dumpPath@ in archive.cc).
-          _ -> throwEvalError ("file '" <> path <> "' has an unsupported type")
+          _ -> throwOutside ("file '" <> path <> "' has an unsupported type")
     keepChild childDepth parent (name, listedType) = do
       let childPath = parent <> "/" <> name
       childType <- entryFileType childPath listedType

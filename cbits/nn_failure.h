@@ -39,10 +39,14 @@ struct nn_thunk;
 
 /* What builtins.tryEval catches: builtins.throw and a failed assert. */
 #define NN_FAILURE_THROWN 0
-/* Any other evaluation error. */
+/* Any other error of the expression's own. */
 #define NN_FAILURE_ERROR  1
 /* builtins.abort and infinite recursion. */
 #define NN_FAILURE_ABORT  2
+/* An error that is not the expression's: a file, a build, the policy. */
+#define NN_FAILURE_OUTSIDE 3
+/* The refusal of an import from derivation. */
+#define NN_FAILURE_IMPORT 4
 
 /* --- Types --- */
 

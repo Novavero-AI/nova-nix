@@ -262,6 +262,7 @@ import Nix.Eval.Types
   ( AttrSet (..),
     Env (..),
     ErrorStream (..),
+    FailureOrigin (..),
     InputStream (..),
     MonadEval (..),
     NixValue (..),
@@ -286,6 +287,7 @@ import Nix.Eval.Types
     readPending,
     storePathOrThrow,
     stringCell,
+    throwOutside,
     warnMessage,
     warnMessageBytes,
     pattern PendingApply1Form,
@@ -360,7 +362,7 @@ import Nix.Logger (Logger (logAt))
 import Nix.Parser
   ( Parse (..),
     ParsedSource,
-    SourceError,
+    SourceError (..),
     SourceOrigin (..),
     parseNixInScope,
     parseNixWithScope,
@@ -422,9 +424,11 @@ import qualified System.Process as Proc
 -- | How an eval-time failure interacts with @builtins.tryEval@:
 -- 'ErrorThrown' (@builtins.throw@, a failed @assert@) is catchable,
 -- matching upstream's ThrownError\/AssertionError; 'ErrorUncatchable'
--- (type errors, missing attributes, IO failures) escapes tryEval like
--- every other upstream EvalError.
-data EvalErrorKind = ErrorThrown | ErrorUncatchable
+-- (type errors, missing attributes) escapes tryEval like every other
+-- upstream EvalError.  So do 'ErrorOutside', an error that is
+-- not the expression's ('throwOutsideError'), and 'ErrorImport', the
+-- refusal of an import from derivation ('throwImportRefusal').
+data EvalErrorKind = ErrorThrown | ErrorUncatchable | ErrorOutside | ErrorImport
   deriving (Eq, Show)
 
 -- | A failure's message, the lines of context it gathered unwinding
@@ -483,6 +487,15 @@ addLine kept line failure = do
 keptKind :: EvalErrorKind -> FailureKind
 keptKind ErrorThrown = FailureThrown
 keptKind ErrorUncatchable = FailureError
+keptKind ErrorOutside = FailureOutside
+keptKind ErrorImport = FailureImport
+
+-- | Where an evaluation error comes from.
+kindOrigin :: EvalErrorKind -> FailureOrigin
+kindOrigin ErrorThrown = FromExpression
+kindOrigin ErrorUncatchable = FromExpression
+kindOrigin ErrorOutside = FromOutside
+kindOrigin ErrorImport = FromImportRefusal
 
 -- | A failure as upstream's @showErrorInfo@ prints it when no line has a
 -- position: its message under its lines of context ('errorReport').
@@ -1054,11 +1067,11 @@ allowRoot root = case TE.decodeUtf8' root of
     -- and names one only when it can.
     traverse_ refuseBaseName (storeBaseName (canonPathValue text))
     let inStore = mapMaybe (SP.parseStorePathPrefix SP.defaultStoreDir) (given : maybeToList resolved)
-    allowClosures (snd (sessionQueries (esStore st))) inStore >>= either (throwEvalError . contextRefusalMessage) pure
+    allowClosures (snd (sessionQueries (esStore st))) inStore >>= either (throwRefusal contextRefusalMessage) pure
     pure (if isJust resolved then OpenSearch else FilteredSearch)
   where
     storeBaseName path = mfilter (not . T.null) (T.takeWhile (/= '/') <$> T.stripPrefix (SP.defaultStoreDirText <> "/") path)
-    refuseBaseName = either throwEvalError (const (pure ())) . SP.storePathFromBaseName
+    refuseBaseName = either throwOutside (const (pure ())) . SP.storePathFromBaseName
 
 -- | Allow an absolute path under its given spelling and the one its
 -- symlinks resolve to, giving the given one and the resolved one.  The
@@ -1520,10 +1533,19 @@ instance MonadCData EvalIO where
 
 instance MonadEval EvalIO where
   throwEvalError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (untracedFailure msg) NotKept)))
-  throwEvalErrorWithStatus status msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (EvalFailure [] msg status) NotKept)))
+  throwOutsideError status msg = EvalIO (liftIO (throwIO (NixEvalError ErrorOutside (EvalFailure [] msg status) NotKept)))
+  throwImportRefusal msg = EvalIO (liftIO (throwIO (NixEvalError ErrorImport (untracedFailure msg) NotKept)))
   throwCatchableError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorThrown (untracedFailure msg) NotKept)))
   abortEvaluation msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg) Nothing NotKept)))
   abortReentered cell msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg) (Just cell) NotKept)))
+
+  failureOrigin (EvalIO action) = EvalIO $ do
+    st <- ask
+    result <- liftIO (try (try (runReaderT action st)))
+    pure $ case result of
+      Left (NixEvalError kind _ _) -> kindOrigin kind
+      Right (Left NixAbortError {}) -> FromExpression
+      Right (Right never) -> absurd never
 
   -- tryEval semantics: recover from a throw/assert only; an uncatchable
   -- eval error is rethrown (aborts are a separate exception type and
@@ -1533,7 +1555,7 @@ instance MonadEval EvalIO where
     result <- liftIO (try (runReaderT action st))
     case result of
       Left (NixEvalError ErrorThrown failure _) -> pure (Left (failureMessage failure))
-      Left err@(NixEvalError ErrorUncatchable _ _) -> liftIO (throwIO err)
+      Left uncatchable -> liftIO (throwIO uncatchable)
       Right val -> pure (Right val)
 
   -- Over IO exceptions, so eval errors, aborts, and IO failures
@@ -1611,12 +1633,12 @@ instance MonadEval EvalIO where
       Left (NixEvalError ErrorThrown failure kept) -> liftIO $ do
         traced <- addLine kept line failure
         throwIO (NixEvalError ErrorThrown traced kept)
-      Left uncatchable@(NixEvalError ErrorUncatchable _ _) -> liftIO (throwIO uncatchable)
+      Left uncatchable -> liftIO (throwIO uncatchable)
 
   withCallFrame (EvalIO action) = EvalIO $ do
     depth <- asks esCallDepth
     either
-      (unEvalIO . throwEvalError)
+      (unEvalIO . throwOutside)
       (\deeper -> local (\s -> s {esCallDepth = deeper}) action)
       (enterCallFrame depth)
 
@@ -1782,7 +1804,7 @@ instance MonadEval EvalIO where
         made <- isJust <$> pendingOrigin sp
         unless made (wrapIO (soEnsurePath ops sp) >>= either refused pure)
     where
-      refused stop = let (message, status) = stopReported stop in throwEvalErrorWithStatus status (TE.decodeUtf8Lenient message)
+      refused stop = let (message, status) = stopReported stop in throwOutsideError status (TE.decodeUtf8Lenient message)
 
   storeSourcePath given rawPath = do
     ref <- EvalIO (asks esSourcePathCache)
@@ -2111,7 +2133,7 @@ instance MonadEval EvalIO where
   checkUri uri = do
     st <- EvalIO ask
     allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
-    either throwEvalError pure (uriAccess (esStoreDir st) (esPolicy st) allowed uri)
+    either throwOutside pure (uriAccess (esStoreDir st) (esPolicy st) allowed uri)
 
   qualifyPath path = EvalIO (asks ((`SP.qualifyPathText` path) . esStoreDir))
 
@@ -2143,7 +2165,7 @@ instance MonadEval EvalIO where
     expanded <- case T.stripPrefix "~/" path of
       Just below
         | epPureEval policy ->
-            throwEvalError ("the path '" <> path <> "' can not be resolved in pure mode")
+            throwOutside ("the path '" <> path <> "' can not be resolved in pure mode")
         | otherwise -> do
             home <- wrapIO Dir.getHomeDirectory
             pure (home </> T.unpack below)
@@ -2659,7 +2681,7 @@ accessPathResolving mode path = do
   st <- EvalIO ask
   when (pathsRestricted (esPolicy st)) $ do
     allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
-    walkAllowed mode st allowed path >>= either throwEvalError pure
+    walkAllowed mode st allowed path >>= either throwOutside pure
 
 -- | A path value with its links followed as the mode says, each read
 -- through the store mapping ('linkAt'), which is how a reader comes to
@@ -2692,7 +2714,7 @@ accessPathDirect path = do
     let canonical = locatedPath st path
     unless (isAbsolutePath currentHost canonical) $ throwEvalError (relativePathMessage path)
     unless (isAllowedPath allowed canonical) $
-      throwEvalError (forbiddenPathMessage (esPolicy st) canonical)
+      throwOutside (forbiddenPathMessage (esPolicy st) canonical)
 
 -- | 'accessPath' of a path a walk carries, as its bytes.
 accessWalked :: BS.ByteString -> EvalIO ()
@@ -2700,7 +2722,7 @@ accessWalked path = do
   st <- EvalIO ask
   when (pathsRestricted (esPolicy st)) $ do
     allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
-    walkLinks ResolveFull (refusalOutside st allowed) path >>= either throwEvalError (const (pure ()))
+    walkLinks ResolveFull (refusalOutside st allowed) path >>= either throwOutside (const (pure ()))
 
 -- | 'accessPathDirect' of a path a walk carries, as its bytes.
 accessWalkedDirect :: BS.ByteString -> EvalIO ()
@@ -2708,7 +2730,7 @@ accessWalkedDirect path = do
   st <- EvalIO ask
   when (pathsRestricted (esPolicy st)) $ do
     allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
-    either throwEvalError pure (refusalOutside st allowed (bytesComponents path) path)
+    either throwOutside pure (refusalOutside st allowed (bytesComponents path) path)
 
 -- | The policy's refusal of a prefix a walk has come to, as its
 -- components and as its bytes, unless the allow list admits it.
@@ -2757,7 +2779,7 @@ refuseSymlinkedAncestor path = do
   found <- symlinkedAncestor currentHost (EvalIO . liftIO . linkIsAt (esStoreDir st) . TE.encodeUtf8) path
   for_ found $ \(parent, link) -> do
     open <- EvalIO (liftIO hostAncestorOpen)
-    throwEvalError (symlinkedAncestorMessage open (physical parent) (physical link))
+    throwOutside (symlinkedAncestorMessage open (physical parent) (physical link))
 
 -- | Whether an entry is at a path, which is not resolved first.  As
 -- upstream has it, a path the policy refuses is not there, and pure
@@ -2778,7 +2800,7 @@ existsInPlace path = do
       when (epPureEval policy && not present) $
         for_ (SP.parseStorePathPrefix SP.defaultStoreDir located) $ \object -> do
           held <- storePathHeld object
-          unless held $ throwEvalError ("path '" <> canonicalStorePathText object <> "' is not a valid store path")
+          unless held $ throwOutside ("path '" <> canonicalStorePathText object <> "' is not a valid store path")
       pure present
 
 -- | Upstream's @coerceToPath@ refusal of a relative string.  The builtins
@@ -2821,7 +2843,7 @@ walkLinksWith readLink mode refusalAt path = walkPath hostPathRules mode refusal
 -- names the path given.
 walkedFrom :: BS.ByteString -> Either (WalkStop e) BS.ByteString -> EvalIO (Either e BS.ByteString)
 walkedFrom path = \case
-  Left WalkLoops -> throwEvalError ("infinite symlink recursion in path '" <> bytesToTextLossy path <> "'")
+  Left WalkLoops -> throwOutside ("infinite symlink recursion in path '" <> bytesToTextLossy path <> "'")
   Left (WalkRefused refusal) -> pure (Left refusal)
   Right resolved -> pure (Right resolved)
 
@@ -2881,7 +2903,7 @@ statWalked stat walked = do
 statAt :: (BS.ByteString -> IO (Maybe OP.OsPath)) -> (OP.OsPath -> IO (Maybe a)) -> BS.ByteString -> EvalIO (Maybe a)
 statAt hostPath stat walked =
   EvalIO (liftIO (hostPath walked >>= maybe (pure (Right Nothing)) (try . stat)))
-    >>= either (throwEvalError . prefixStatMessage hostTraversal (bytesToTextLossy walked)) pure
+    >>= either (throwOutside . prefixStatMessage hostTraversal (bytesToTextLossy walked)) pure
 
 -- | Whether a link is at a walked path, as far as the host tells,
 -- whatever a walk does with its target ('isLinkRead'): one whose lstat
@@ -2968,7 +2990,7 @@ walkedFilePath storeDir walked = case TE.decodeUtf8' walked of
 walkedSource :: BS.ByteString -> EvalIO FilePath
 walkedSource walked = do
   storeDir <- EvalIO (asks esStoreDir)
-  wrapIO (walkedFilePath storeDir walked) >>= maybe (throwEvalError ("path '" <> bytesToTextLossy walked <> "' does not exist")) pure
+  wrapIO (walkedFilePath storeDir walked) >>= maybe (throwOutside ("path '" <> bytesToTextLossy walked <> "' does not exist")) pure
 
 -- | Whether the host's test holds of the file a walked path names
 -- ('walkedFilePath'), which it does of none where the bytes name no
@@ -3028,7 +3050,7 @@ writtenFor origin sp makeWrite inDirectory = do
         write <- makeWrite
         beforeAdding write
         stored <- wrapIO (moAdd made write) >>= either throwStoreRefusal pure
-        when (stored /= sp) $ throwEvalError (madeAnotherPath stored sp)
+        when (stored /= sp) $ throwOutside (madeAnotherPath stored sp)
         EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert (canonicalStorePathText sp))))
     addReferencedFirst ops write = case write of
       TextWrite _ refs _ | not (Set.null refs) -> addMadeOrFail ops
@@ -3101,7 +3123,7 @@ adoptHeldPath made path = do
   case SP.parseStorePath SP.defaultStoreDir path of
     Nothing -> pure False
     Just sp -> do
-      wrapIO (moHold made sp) >>= either throwEvalError pure
+      wrapIO (moHold made sp) >>= either throwOutside pure
       held <- Set.member sp <$> validAmong (snd (sessionQueries (esStore st))) (Set.singleton sp)
       when held $ do
         recordStoreWrite Fetched path [] SP.WriteRecursive
@@ -3133,9 +3155,9 @@ evalFilePath :: SP.StorePath -> EvalIO FilePath
 evalFilePath sp = do
   storeDir <- EvalIO (asks esStoreDir)
   refusal <- wrapIO (upstreamManagedRefusal ReplacesUpstreamPaths storeDir)
-  traverse_ throwEvalError refusal
+  traverse_ throwOutside refusal
   made <- wrapIO (tryJust ownWords (createStoreDirectory (SP.unStoreDir storeDir)))
-  either throwEvalError (const (pure (storeFilePath storeDir sp))) made
+  either throwOutside (const (pure (storeFilePath storeDir sp))) made
 
 -- | Resolve path-value text to a filesystem location against the store
 -- this evaluation was given.  The read counterpart of 'evalFilePath':
@@ -3168,7 +3190,13 @@ importParsed (Parse warnings result) = do
 -- | 'importParsed' for a parse whose warnings are already reported: the
 -- source it gave, or the failure of the import.
 parsedOrRefused :: Either SourceError ParsedSource -> EvalIO ParsedSource
-parsedOrRefused = either (throwEvalError . renderSourceError) pure
+parsedOrRefused = either refused pure
+  where
+    -- A variable that nothing binds is the expression's own mistake, where
+    -- text that is no expression is a file that cannot be read as one.
+    refused = \case
+      unread@SyntaxError {} -> throwOutside (renderSourceError unread)
+      unbound@UndefinedVariable {} -> throwEvalError (renderSourceError unbound)
 
 -- | The file an import reads ('resolveImportTarget').
 data ImportTarget = ImportTarget
@@ -3217,9 +3245,9 @@ resolveImportTarget baseDir givenPath = do
   let inPlace path =
         walkPath hostPathRules ResolveAncestors refusalAt linkAt path
           >>= walkedFrom (joinUnder hostPathRules (dropLast (bytesComponents path)))
-          >>= either throwEvalError pure
+          >>= either throwOutside pure
   followed <- followExprLinks hostPathRules inPlace linkOf given
-  ExprPath named found <- either (throwEvalError . tooManyLinks) pure followed
+  ExprPath named found <- either (throwOutside . tooManyLinks) pure followed
   isDirectory <- walkedHolds Dir.doesDirectoryExist found
   -- Joined as components are, so the root's file is /default.nix.
   let target = if isDirectory then joinUnder hostPathRules (bytesComponents named ++ ["default.nix"]) else named
@@ -3232,7 +3260,7 @@ resolveImportTarget baseDir givenPath = do
     -- ('statWalked'), so what a walk passes over as no link is none
     -- here, and a failure is worded as a walk's is.
     linkOf found =
-      statWalked hostLink found >>= maybe (throwEvalError ("path '" <> bytesToTextLossy found <> "' does not exist")) (followedLink found)
+      statWalked hostLink found >>= maybe (throwOutside ("path '" <> bytesToTextLossy found <> "' does not exist")) (followedLink found)
     tooManyLinks path = "too many symbolic links encountered while traversing the path '" <> bytesToTextLossy path <> "'"
 
 -- | An import target's path-value text as the host spells a path.
@@ -3265,7 +3293,7 @@ readImportTarget target =
 readWalkedFile :: BS.ByteString -> EvalIO BS.ByteString
 readWalkedFile walked =
   sourceWalked ReadFile walked readRegularFile
-    >>= maybe (throwEvalError (notRegularFileMessage (bytesToTextLossy walked))) pure
+    >>= maybe (throwOutside (notRegularFileMessage (bytesToTextLossy walked))) pure
 
 -- | A directory's entries, typed as the listing given types them
 -- ('listedEntries' or 'statedEntries'), the entries restricted evaluation
@@ -3292,7 +3320,7 @@ wrapIO action = EvalIO $ liftIO $ do
       | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
       | Just abortErr <- fromException err -> throwIO (abortErr :: NixAbortError)
       | Just nixErr <- fromException err -> throwIO (nixErr :: NixEvalError)
-      | otherwise -> throwIO (NixEvalError ErrorUncatchable (untracedFailure (exceptionMessage err)) NotKept)
+      | otherwise -> throwIO (NixEvalError ErrorOutside (untracedFailure (exceptionMessage err)) NotKept)
 
 -- | 'wrapIO' for an access to a source path upstream reaches through its
 -- symlink walk: an 'IOException' becomes the message upstream gives that
@@ -3316,7 +3344,7 @@ sourceWalked access walked action = do
     reworded :: IOException -> IO b
     reworded err
       | isUserError err = throwIO err
-      | otherwise = throwIO (NixEvalError ErrorUncatchable (untracedFailure (sourceErrorMessage access (bytesToTextLossy walked) err)) NotKept)
+      | otherwise = throwIO (NixEvalError ErrorOutside (untracedFailure (sourceErrorMessage access (bytesToTextLossy walked) err)) NotKept)
 
 -- | 'sourceIO' for a path, as its bytes, reached as the 'Reach' says,
 -- by an access no walk of the whole path has gone before: a tree's
@@ -3338,7 +3366,7 @@ sourceIOReached reach access reached action = do
       | otherwise = do
           stop <- if refusedSearch err then unsearchedPrefix reach storeDir reached else pure Nothing
           let message = maybe (sourceErrorMessage access shown err) (uncurry (unsearchedMessage hostTraversal reach shown)) stop
-          throwIO (NixEvalError ErrorUncatchable (untracedFailure message) NotKept)
+          throwIO (NixEvalError ErrorOutside (untracedFailure message) NotKept)
 
 -- | Where upstream's access to a path stops on a directory it cannot
 -- search: the first prefix of the path whose lstat is refused
@@ -3411,7 +3439,7 @@ serialiseSource reach path caseHack resolved = do
     -- which no allowed path can hold, is left out.
     ancestorTree allowed depth checked shown dir = do
       when (depth >= narMaxDepth) $
-        throwEvalError ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
+        throwOutside ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
       isLink <- sourceIO StatPath shown (OsDir.pathIsSymbolicLink dir)
       isDirectory <- wrapIO (OsDir.doesDirectoryExist dir)
       if isLink || not isDirectory
@@ -3420,7 +3448,7 @@ serialiseSource reach path caseHack resolved = do
           names <- sourceIO ReadDirectory shown (OsDir.listDirectory dir)
           let below parent bytes = parent <> "/" <> TE.decodeUtf8Lenient bytes
               kept = sortOn fst [(bytes, name) | name <- names, Just bytes <- [hostPathBytes name], isAllowedPath allowed (below checked bytes)]
-          archived <- either throwEvalError pure (archivedNames caseHack shown kept)
+          archived <- either throwOutside pure (archivedNames caseHack shown kept)
           children <- forM archived $ \(entryName, (bytes, name)) -> do
             let child = dir OP.</> name
                 childChecked = below checked bytes
@@ -3477,10 +3505,10 @@ workTreeEntry caseHack root files = wrapIO (OP.encodeFS (T.unpack root)) >>= dir
   where
     directory depth below shown dir = do
       when (depth >= narMaxDepth) $
-        throwEvalError ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
+        throwOutside ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
       names <- sourceIO ReadDirectory shown (OsDir.listDirectory dir)
       let kept = sortOn fst [(bytes, (name, taken)) | name <- names, Just bytes <- [hostPathBytes name], Just taken <- [admission files (below ++ [bytes])]]
-      archived <- either throwEvalError pure (archivedNames caseHack shown kept)
+      archived <- either throwOutside pure (archivedNames caseHack shown kept)
       fmap NAR.NarDirectory $
         forM archived $ \(entryName, (bytes, (name, taken))) ->
           (,) entryName <$> entry (depth + 1) (below ++ [bytes]) (shown <> "/" <> TE.decodeUtf8Lenient bytes) (dir OP.</> name) taken
@@ -3548,8 +3576,8 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
       then pure Nothing
       else do
         file <- evalStoreTextPath path
-        bytes <- sourceIO ReadFile path (readRegularFile file) >>= maybe (throwEvalError (notRegularFileMessage path)) pure
-        drv <- either throwEvalError pure (readStoredDerivation (epExperimentalFeatures (esPolicy st)) sp bytes)
+        bytes <- sourceIO ReadFile path (readRegularFile file) >>= maybe (throwOutside (notRegularFileMessage path)) pure
+        drv <- either throwOutside pure (readStoredDerivation (epExperimentalFeatures (esPolicy st)) sp bytes)
         toDerivation <- importedDrvToDerivation
         Just <$> importedDerivationValue toDerivation path sp drv
   _ -> pure Nothing
@@ -3939,7 +3967,7 @@ heldToNothing _ = pure ()
 -- Another digest ends the command with the status of a hash mismatch, as that
 -- of a fixed-output build does.
 holdToPin :: Maybe (BS.ByteString, BS.ByteString -> Text) -> Downloaded -> EvalIO ()
-holdToPin pin = traverse_ (throwEvalErrorWithStatus hashMismatchStatus) . pinMismatch pin . downloadedDigest
+holdToPin pin = traverse_ (throwOutsideError hashMismatchStatus) . pinMismatch pin . downloadedDigest
 
 -- | What a cached fetch fetches, which decides what its entry is kept
 -- under, how its result is added to the store, and what a transfer that
@@ -4075,7 +4103,7 @@ entryHeld name method entry = case makeFixedOutputPath name "sha256" method (dow
   Right sp -> do
     st <- EvalIO ask
     case soEvalWrites (sessionOps (esStore st)) of
-      AddedAsMade made -> wrapIO (moHold made sp) >>= either throwEvalError pure
+      AddedAsMade made -> wrapIO (moHold made sp) >>= either throwOutside pure
       WrittenInDirectory -> pure ()
     storePathHeld sp
 
@@ -4148,7 +4176,7 @@ placeEntry sp entry = placeInDirectory sp (\sensitivity path -> unpackNarTree se
 placeInDirectory :: SP.StorePath -> (CaseSensitivity -> FilePath -> IO (Either Text NarLinks)) -> EvalIO ()
 placeInDirectory sp unpackAt = do
   void (evalFilePath sp)
-  unlessHeld sp (Right ()) place >>= either throwEvalError pure
+  unlessHeld sp (Right ()) place >>= either throwOutside pure
   where
     place logger dir sensitivity path holds = placeTree logger dir sensitivity path holds (unpackAt sensitivity)
 

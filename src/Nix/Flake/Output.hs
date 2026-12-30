@@ -1,6 +1,6 @@
 -- | What the outputs of a flake are, by name: which names have a meaning,
 -- how deep below each the things it holds are, and what those things are.
--- "Nix.Flake.Check" checks outputs by it.
+-- "Nix.Flake.Check" checks outputs by it and "Nix.Flake.Show" shows them.
 module Nix.Flake.Output
   ( -- * Kinds of output
     OutputKind (..),

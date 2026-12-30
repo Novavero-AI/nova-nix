@@ -136,6 +136,8 @@ module Nix.Eval.Types
 
     -- * Evaluation monad
     MonadEval (..),
+    FailureOrigin (..),
+    throwOutside,
     evalFails,
     warnMessage,
     warnMessageBytes,
@@ -168,6 +170,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Void (Void)
 import Data.Word (Word32, Word64, Word8)
 import Foreign.Marshal.Array (peekArray)
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr, wordPtrToPtr)
@@ -205,6 +208,7 @@ import Nix.Flake.Registry (RegistryUse)
 import Nix.Host (Host (..))
 import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
+import Nix.Realise (ordinaryFailureStatus)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
 
@@ -1558,12 +1562,23 @@ class (MonadCData m) => MonadEval m where
   -- ThrownError\/AssertionError there, and every other EvalError escapes.
   throwEvalError :: Text -> m a
 
-  -- | Raise an error as 'throwEvalError' does, which @builtins.tryEval@
-  -- does not catch, that ends the command with this exit status in place
-  -- of 1: the status of a build the evaluation started and that failed.
-  -- An evaluator with no store builds nothing, so it raises an error as
-  -- 'throwEvalError' does.
-  throwEvalErrorWithStatus :: Int -> Text -> m a
+  -- | Raise an error that is not the expression's own, which
+  -- @builtins.tryEval@ does not catch, that ends the command with this exit
+  -- status: a file that is not there, source that does not parse, a path
+  -- the policy forbids, or a build the evaluation started and that failed,
+  -- whose status it is.
+  throwOutsideError :: Int -> Text -> m a
+
+  -- | Raise the refusal of a build that evaluation needs, which
+  -- @builtins.tryEval@ does not catch.  The default is for an evaluator
+  -- with no store, which never needs a build.
+  throwImportRefusal :: Text -> m a
+  throwImportRefusal = throwEvalError
+
+  -- | Where the failure an action raises comes from.  The default is for an
+  -- evaluator that reaches nothing outside the expression.
+  failureOrigin :: m Void -> m FailureOrigin
+  failureOrigin _ = pure FromExpression
 
   -- | Raise a catchable error - @builtins.throw@, a failed @assert@, and a
   -- search path lookup that matches no entry.  These are the only errors
@@ -1636,9 +1651,10 @@ class (MonadCData m) => MonadEval m where
   -- step of a walk over a value ("Nix.Eval.CallDepth" lists what takes
   -- one), or refuse it with upstream's "stack overflow; max-call-depth
   -- exceeded" when the frames already active exceed the ceiling
-  -- ('Nix.Eval.CallDepth.enterCallFrame' is the rule).  An eval error,
-  -- not a throw: upstream raises an EvalError, which its tryEval does not
-  -- catch.  The frame ends with the action, on failure too, so an error
+  -- ('Nix.Eval.CallDepth.enterCallFrame' is the rule).  The refusal is no
+  -- throw, so @builtins.tryEval@ does not catch it, and the ceiling is the
+  -- session's, so it is raised as 'throwOutsideError' raises an error.
+  -- The frame ends with the action, on failure too, so an error
   -- unwinding through a tryEval leaves the count that tryEval was entered
   -- at.
   withCallFrame :: m a -> m a
@@ -2069,10 +2085,10 @@ class (MonadCData m) => MonadEval m where
 -- "Nix.Derivation"), raising a refused name as upstream's @BadStorePath@
 -- text.  The message names the path and not the builtin, as upstream's
 -- does: upstream names the builtin in its trace.  Every eval-side path
--- construction goes through this, so a refused name is an eval error
+-- construction goes through this, so a refused name ends the evaluation
 -- before anything is written.
 storePathOrThrow :: (MonadEval m) => Either BadStorePath a -> m a
-storePathOrThrow = either (throwEvalError . badStorePathText) pure
+storePathOrThrow = either (throwOutside . badStorePathText) pure
 
 -- | Raise again the failure a FAILED cell keeps, as upstream's
 -- @handleEvalFailed@ (eval.cc from 2.34.0) throws a copy of a failed
@@ -2089,10 +2105,28 @@ raiseKeptFailure ptr = do
   raise <-
     cfailureKind failure >>= \case
       FailureThrown -> pure (throwCatchableError message)
-      FailureError -> (`throwEvalErrorWithStatus` message) <$> cfailureStatus failure
+      FailureError -> pure (throwEvalError message)
+      FailureOutside -> (`throwOutsideError` message) <$> cfailureStatus failure
+      FailureImport -> pure (throwImportRefusal message)
       FailureAbort -> (\named -> maybe abortEvaluation abortReentered named message) <$> cthunkReentered failure
   trace <- cfailureLines failure
   foldr addErrorTrace raise trace
+
+-- | Where a failure comes from, for a command that shows what evaluates and
+-- leaves out what does not.
+data FailureOrigin
+  = -- | The expression: what it throws, aborts with or gets wrong.
+    FromExpression
+  | -- | What evaluation reaches for or runs under ('throwOutsideError').
+    FromOutside
+  | -- | The refusal of an import from derivation ('throwImportRefusal').
+    FromImportRefusal
+  deriving (Eq, Show)
+
+-- | Fail with an error that is not the expression's own, with the status of
+-- any ordinary failure.
+throwOutside :: (MonadEval m) => Text -> m a
+throwOutside = throwOutsideError ordinaryFailureStatus
 
 -- | Whether the action fails, its failure dropped, as a C++
 -- @catch (Error &)@ that does not rethrow drops one.
@@ -2171,7 +2205,7 @@ runPureEval action =
 
 instance MonadEval PureEval where
   throwEvalError = pureFailure . PError
-  throwEvalErrorWithStatus _ = throwEvalError
+  throwOutsideError _ = throwEvalError
   throwCatchableError = pureFailure . PThrow
   abortEvaluation = pureFailure . PAbort
 

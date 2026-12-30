@@ -105,10 +105,15 @@ data FailureKind
   = -- | What @builtins.tryEval@ catches: @builtins.throw@ and a failed
     -- @assert@.
     FailureThrown
-  | -- | Any other evaluation error.
+  | -- | Any other error of the expression's own.
     FailureError
   | -- | @builtins.abort@ and infinite recursion.
     FailureAbort
+  | -- | An error that is not the expression's, such as a file it reads that
+    -- is not there.
+    FailureOutside
+  | -- | The refusal of an import from derivation.
+    FailureImport
   deriving (Eq, Show)
 
 -- | A kind as C numbers it.
@@ -116,6 +121,8 @@ kindByte :: FailureKind -> Word8
 kindByte FailureThrown = 0
 kindByte FailureError = 1
 kindByte FailureAbort = 2
+kindByte FailureOutside = 3
+kindByte FailureImport = 4
 
 -- ---------------------------------------------------------------------------
 -- Lifecycle
@@ -166,6 +173,8 @@ cfailureKind failure =
       0 -> pure FailureThrown
       1 -> pure FailureError
       2 -> pure FailureAbort
+      3 -> pure FailureOutside
+      4 -> pure FailureImport
       other -> cInvariantViolated "nn_failure_kind" ("no failure has kind " ++ show other)
 
 -- | The status the command exits with.

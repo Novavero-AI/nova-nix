@@ -223,6 +223,7 @@ library
     Nix.Flake.Output
     Nix.Flake.Ref
     Nix.Flake.Registry
+    Nix.Flake.Show
     Nix.Host
     Nix.HostPath
     Nix.Process
