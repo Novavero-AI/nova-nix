@@ -2031,7 +2031,11 @@ lockCases() {
     # The flake beside it is there on disk, and not beside its copy.
     cp -Rp "$flakes/leaf" "$fixture/outside"
     flake leaving "$(ofInputs 'outside.url = "path:../outside";')"
-    locksNot "flake lock of a relative input that leaves the flake's source" leaving lock
+    # Upstream reads on from the copy's place in the store, and nova-nix
+    # refuses to leave the copy.
+    apart "1:error: access to absolute path '/nix/store/outside/flake.nix' is forbidden in pure evaluation mode (use '--impure' to override)${newline}no flake.lock" \
+      "1:error: '../outside' leads out of the source tree '/nix/store/*-source'${newline}no flake.lock" \
+      inCopyOf "$flakes/leaving" writing lockFile running bothAsMeant "flake lock of a relative input that leaves the flake's source" flake lock
   fi
   if upstreamAtLeast 2.36.1; then
     flake absent-input "$(ofInputs "gone.url = \"path:$fixture/gone\";")"
