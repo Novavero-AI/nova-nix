@@ -445,6 +445,11 @@ import Test.FlakeCli
     testFlakeShowCLI,
     testFlakeTemplateCLI,
     testFlakeTreesCLI,
+    testFlakeUpgradeCLI,
+    testFlakeUpgradeDownloadsCLI,
+    testFlakeUpgradeLockCLI,
+    testFlakeUpgradeMeanwhileCLI,
+    testFlakeUpgradeSettingsCLI,
   )
 import Test.FlakeInstallable (testFlakeInstallables)
 import Test.FlakeLock (testLockFileChanges, testLockFileInputs, testLockFileReading, testLockFileWriting)
@@ -1023,6 +1028,11 @@ runSuite = do
           testFlakeFetchedCLI,
           testFlakeTreesCLI,
           testFlakeTemplateCLI,
+          testFlakeUpgradeCLI,
+          testFlakeUpgradeSettingsCLI,
+          testFlakeUpgradeLockCLI,
+          testFlakeUpgradeDownloadsCLI,
+          testFlakeUpgradeMeanwhileCLI,
           testTarReader,
           testTarSink,
           testTarTimes,

@@ -120,6 +120,7 @@ data CommandName
   | StoreOptimiseCommand
   | ProfileAddCommand
   | ProfileRemoveCommand
+  | ProfileUpgradeCommand
   | ProfileListCommand
   | ProfileHistoryCommand
   | ProfileRollbackCommand
@@ -238,6 +239,7 @@ commandWords name = case name of
   StoreOptimiseCommand -> ["store", "optimise"]
   ProfileAddCommand -> ["profile", "add"]
   ProfileRemoveCommand -> ["profile", "remove"]
+  ProfileUpgradeCommand -> ["profile", "upgrade"]
   ProfileListCommand -> ["profile", "list"]
   ProfileHistoryCommand -> ["profile", "history"]
   ProfileRollbackCommand -> ["profile", "rollback"]
@@ -916,6 +918,29 @@ command name = case name of
         commandExamples =
           Example "Take GNU Hello off the default profile." ("profile" :| ["remove", "hello"]) []
             :| [Example "Take every package off a profile other than the default." ("profile" :| ["remove", "--all", "--profile", "./my-profile"]) []]
+      }
+  ProfileUpgradeCommand ->
+    CommandEntry
+      { commandForms =
+          Form "NAME..." "Upgrade packages of a profile, by name or by a store path they hold, to what their flakes have now"
+            :| [ Form "--regex PATTERN" "Upgrade the packages of a profile whose flake reference and attribute a regular expression matches",
+                 Form "--all" "Upgrade every package of a profile"
+               ],
+        commandDescription =
+          "Upgrades packages that were added from a flake, and switches the profile to one new generation that holds them all, as `nix profile upgrade` does. It needs the experimental feature `flakes` turned on. It takes the packages `profile remove` would. The flake of each is fetched again by the reference the package was added by, whatever `tarball-ttl` says, and evaluated purely unless `--impure` is given, at the attribute and for the outputs that the profile records. A package keeps its name, its priority and whether it is active. "
+            <> profileRules
+            <> " A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly."
+              :| [ "A package that was not added from a flake, or was added by a reference that names one tree, as one with a revision does, cannot be upgraded, and is warned of. Nothing is said of one whose flake is still the tree it was made from. That flake is not locked either, so `--override-input` and the flags that map flakes change nothing there, `--output-lock-file` writes nothing and `--no-update-lock-file` refuses nothing. For any other it says `upgrading 'ATTRIBUTE' from flake 'OLD' to 'NEW'` on stderr. A flake in a Git work tree with changes names no one tree, so it counts as changed each time. Where nothing changed, the profile is left as it is. So it is where a package cannot be evaluated or built, or has a file that another package has at the same priority, and the command then says which. A package that another command changes meanwhile is left as that made it, with a warning.",
+                   "With `--dry-run` it says what there is to upgrade and leaves the profile as it is. Evaluating a package still writes its `.drv` files, locks its flake and writes the `flake.lock`, and builds what an `import` needs. With `--json` too it prints an object of the packages whose store paths would change, by their names in the profile. A package whose version stays the same is among them too. One whose flake changed and whose store paths did not is left out. Each has its `attrPath` and `originalUrl`, the reference of the tree it was made from as `url` and of the one it would be made from as `newUrl`, and its `version` and `newVersion`. With nothing to upgrade the object is empty.",
+                   "The packages of one flake are looked at together, and every flake before what changed is built. The settings that a flake asks for in its `nixConfig` are used as `accept-flake-config` says, and for its own packages alone, as they are evaluated and built. A question about one names the flake that asks. "
+                     <> inputsLocked
+                     <> " The flags about a lock file hold for each flake that is locked: `--reference-lock-file` is read for each, and `--output-lock-file` keeps the last one's. A lock file that was written stays when the command then fails."
+                 ],
+        commandExamples =
+          Example "Say what there is to upgrade in the default profile." ("profile" :| ["upgrade", "--all", "--dry-run"]) []
+            :| [ Example "Upgrade GNU Hello in the default profile." ("profile" :| ["upgrade", "hello"]) [],
+                 Example "Upgrade every package of a profile other than the default." ("profile" :| ["upgrade", "--all", "--profile", "./my-profile"]) []
+               ]
       }
   ProfileListCommand ->
     CommandEntry
@@ -1628,7 +1653,7 @@ flag name = case name of
   OutputLockFileFlag ->
     long "output-lock-file" (Just "FILE") "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not" locking
   NoUpdateLockFileFlag ->
-    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand]))
+    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand, ProfileUpgradeCommand]))
   NoWriteLockFileFlag ->
     long "no-write-lock-file" Nothing "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it" usingFlakes
   NoBuildFlag ->
@@ -1710,11 +1735,11 @@ flag name = case name of
   RelaxedSandboxFlag ->
     long "relaxed-sandbox" Nothing "Enable sandboxing, but allow builds to disable it" evaluatingAny
   ExecWrapperFlag ->
-    long "exec-wrapper" (Just "S=PATH") "Run system `S`'s derivations through `PATH` (repeatable), unless `S` is nova-nix's own system or one `extra-platforms` names, e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, ProfileAddCommand]))
+    long "exec-wrapper" (Just "S=PATH") "Run system `S`'s derivations through `PATH` (repeatable), unless `S` is nova-nix's own system or one `extra-platforms` names, e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, ProfileAddCommand, ProfileUpgradeCommand]))
   CacheFlag ->
     long "cache" (Just "URL") "The cache to push to: a nova-cache server's `http://` or `https://` URL, or a directory's `file://` URL (required)" pushOnly
   AllFlag ->
-    long "all" Nothing "Select every valid path except derivations, in place of `PATH...`; for `profile remove`, every package" (CommandFlag (PushCommand :| [ProfileRemoveCommand]))
+    long "all" Nothing "Select every valid path except derivations, in place of `PATH...`; for `profile remove` and `profile upgrade`, every package" (CommandFlag (PushCommand :| [ProfileRemoveCommand, ProfileUpgradeCommand]))
   KeyFileFlag ->
     long "key-file" (Just "PATH") "File holding a nova-cache server's API key" pushOnly
   SecretKeyFileFlag ->
@@ -1740,11 +1765,11 @@ flag name = case name of
   KeyNameFlag ->
     long "key-name" (Just "NAME") "The name of the new key, such as `cache.example.org-1` (required)" (CommandFlag (KeyGenerateSecretCommand :| []))
   ProfileFlag ->
-    long "profile" (Just "PATH") "Work on the profile at `PATH` in place of the default profile" (CommandFlag (ProfileAddCommand :| [ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand]))
+    long "profile" (Just "PATH") "Work on the profile at `PATH` in place of the default profile" (CommandFlag (ProfileAddCommand :| [ProfileRemoveCommand, ProfileUpgradeCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand]))
   PriorityFlag ->
     long "priority" (Just "N") "Give the package priority `N` (default 5): of two files at one path, the profile links the one with the lower number" (CommandFlag (ProfileAddCommand :| []))
   RegexFlag ->
-    long "regex" (Just "PATTERN") "Select the packages whose identifier a POSIX extended regular expression matches whole, ignoring case: for a package a flake added, its flake reference and attribute, and for any other the names of the store paths it holds, without their versions" (CommandFlag (ProfileRemoveCommand :| []))
+    long "regex" (Just "PATTERN") "Select the packages whose identifier a POSIX extended regular expression matches whole, ignoring case: for a package a flake added, its flake reference and attribute, and for any other the names of the store paths it holds, without their versions" (CommandFlag (ProfileRemoveCommand :| [ProfileUpgradeCommand]))
   ToFlag ->
     long "to" (Just "N") "Switch to generation `N` in place of the one before the current" (CommandFlag (ProfileRollbackCommand :| [PcRollbackCommand]))
   OlderThanFlag ->
@@ -1752,7 +1777,7 @@ flag name = case name of
   RegistryFlag ->
     long "registry" (Just "PATH") "Change the registry file at `PATH`, relative to the working directory, in place of the user's registry" (CommandFlag (RegistryAddCommand :| [RegistryRemoveCommand, RegistryPinCommand]))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files, locks a flake and writes its `flake.lock`, and builds what an `import` needs), for `flake archive`, work out the store paths of the inputs (the flake itself is still fetched, and its lock file written), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [FlakeArchiveCommand, StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
+    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files, locks a flake and writes its `flake.lock`, and builds what an `import` needs), for `flake archive`, work out the store paths of the inputs (the flake itself is still fetched, and its lock file written), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [FlakeArchiveCommand, StoreAddCommand, StoreGcCommand, ProfileUpgradeCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, SelfInstallCommand, SelfUpgradeCommand, SelfUninstallCommand]))
   StoreOnlyFlag ->
     long "store-only" Nothing "Set up the store and install nothing" (CommandFlag (SelfInstallCommand :| []))
   EncryptFlag ->
@@ -1768,7 +1793,7 @@ flag name = case name of
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->
-    long "json" Nothing "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, or what the others say in place of their lines" jsonCommands
+    long "json" Nothing "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, the packages there are to upgrade for `profile upgrade` with `--dry-run`, or what the others say in place of their lines" jsonCommands
   PrettyFlag ->
     long "pretty" Nothing "Indent the JSON the command prints, as when stdout is a terminal: all of `derivation show`'s output, and what `--json` prints for the others" prettyCommands
   NoPrettyFlag ->
@@ -1786,7 +1811,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, RegistryListCommand, RegistryAddCommand, RegistryRemoveCommand, RegistryPinCommand, RegistryResolveCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileUpgradeCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, RegistryListCommand, RegistryAddCommand, RegistryRemoveCommand, RegistryPinCommand, RegistryResolveCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1806,28 +1831,28 @@ flag name = case name of
     derivationShowOnly = CommandFlag (DerivationShowCommand :| [])
     daemonOnly = CommandFlag (DaemonCommand :| [])
     -- The commands that print JSON with --json.
-    jsonCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakeArchiveCommand, ProfileListCommand])
+    jsonCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakeArchiveCommand, ProfileUpgradeCommand, ProfileListCommand])
     -- Those, and the command that prints JSON whatever it is asked.
-    prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakeArchiveCommand, ProfileListCommand])
+    prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakeArchiveCommand, ProfileUpgradeCommand, ProfileListCommand])
     -- The commands that evaluate a target, or an attribute of it.
     evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- Those that can be given a flake.
     takingFlakes = CommandFlag flakeCommands
-    flakeCommands = EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand]
+    flakeCommands = EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand, ProfileUpgradeCommand]
     -- Those that read flake references alone.
     registryCommands = RegistryListCommand :| [RegistryAddCommand, RegistryRemoveCommand, RegistryPinCommand, RegistryResolveCommand]
     -- Those that lock a flake.
-    locking = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand])
+    locking = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand, ProfileUpgradeCommand])
     -- Those that lock a flake to use it.
-    usingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand])
+    usingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand, ProfileUpgradeCommand])
     -- Those that evaluate a target or a flake's outputs.
-    evaluatingAny = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
+    evaluatingAny = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand, ProfileUpgradeCommand])
     flakeOutputs = CommandFlag (FlakeCheckCommand :| [FlakeShowCommand])
     flakeCheckOnly = CommandFlag (FlakeCheckCommand :| [])
     flakeShowOnly = CommandFlag (FlakeShowCommand :| [])
     -- The commands whose builds keep-failed can keep: trust builds only
     -- with builtins, which keep nothing.
-    building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
+    building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand, ProfileUpgradeCommand])
 
 -- ---------------------------------------------------------------------------
 -- Configuration
@@ -1928,7 +1953,7 @@ configuration =
                Setting "flake-registry" ("The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` and `registry pin` are given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads and keeps as `tarball-ttl` says, an absolute path, or empty for none (default: " <> defaultFlakeRegistry <> "); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late") Nothing,
                Setting "access-tokens" "Tokens to fetch the flakes of GitHub, GitLab and SourceHut with, which a private repository needs and which raise the number of requests GitHub answers, each a `HOST=TOKEN`, `HOST/OWNER=TOKEN` or `HOST/OWNER/REPO=TOKEN`, of which the longest that names a repository is used; a token for GitLab begins with its kind, `PAT:` for a personal access token or `OAuth2:`" Nothing,
                Setting "use-registries" "Whether a flake ID, such as `nixpkgs`, that a command or `builtins.getFlake` is given is looked up in the flake registries, as well as those of the flake's inputs (default: true); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late" Nothing,
-               Setting "accept-flake-config" "Use the settings that a flake named on the command line asks for in its `nixConfig` without asking (default `false`); without it `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix`, which only `develop` reads, and `commit-lock-file-summary` are used, and any other is asked about, with its value, where standard input and standard error are a terminal, and is otherwise ignored with a warning; an answer can be kept, in `trusted-settings.json` in the user's data directory: `$NIX_DATA_HOME`, else `$XDG_DATA_HOME/nix`, else `~/.local/share/nix`, or on Windows `$NIX_DATA_HOME`, else `nix\\data` in the Local AppData folder; ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one" (Just AcceptFlakeConfigFlag),
+               Setting "accept-flake-config" "Use the settings that a flake named on the command line, or one that `profile upgrade` upgrades a package from, asks for in its `nixConfig` without asking (default `false`); without it `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix`, which only `develop` reads, and `commit-lock-file-summary` are used, and any other is asked about, with its value, where standard input and standard error are a terminal, and is otherwise ignored with a warning; an answer can be kept, in `trusted-settings.json` in the user's data directory: `$NIX_DATA_HOME`, else `$XDG_DATA_HOME/nix`, else `~/.local/share/nix`, or on Windows `$NIX_DATA_HOME`, else `nix\\data` in the Local AppData folder; ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one" (Just AcceptFlakeConfigFlag),
                Setting "sandbox" "Whether a build runs in a sandbox: `true`, `relaxed` (a build that is fixed-output or sets `__noChroot` does not) or `false`; on Windows a process whose builds run as build accounts sandboxes a build in a less privileged AppContainer of its own, and builds one it does not sandbox as a build account in none, except that `relaxed` acts as `true` for a client the daemon does not trust, whose fixed-output build then runs in a container on the host's network and whose derivation that sets `__noChroot` is refused (default: `true` on Linux and in a Windows process whose token holds `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`, `false` elsewhere)" (Just SandboxFlag),
                Setting "sandbox-fallback" "Build unsandboxed, after a warning, where a Linux system cannot make the sandbox, where a Windows process without the privileges that start a build as another account has `sandbox = true`, or where one with them has no `build-users-group` to take an account from; on macOS such a build fails (default `true`)" Nothing,
                Setting "sandbox-paths" "Host paths a sandboxed build sees, each `TARGET=SOURCE` or a path naming itself, with `?` after one that may be missing (default: on Linux `/bin/sh` as a release archive's bundled shell; on macOS `/System/Library/Frameworks`, `/System/Library/PrivateFrameworks`, `/bin/sh`, `/bin/bash` and `/usr/lib`)" Nothing,

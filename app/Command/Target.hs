@@ -25,6 +25,7 @@ module Command.Target
     FlakeOutput (..),
     withFlakeOutput,
     flakeOutputs,
+    outputAmong,
     HeldDerivation (..),
     evalTargetDerivations,
     evalTargetInstallable,
@@ -281,12 +282,16 @@ withFlakeOutput config opts storeDir store dataDir regions target action = do
 -- attribute paths that its outputs have is the one.
 flakeOutput :: NixConfig -> FlakeTarget -> EvalIO FlakeOutput
 flakeOutput config target = do
-  callable <- openNamedFlake (ftFlake target) >>= lockFlakeWith config (ftLocking target) (ftFlake target)
-  outputs <- flakeOutputs (ftFlake target) callable
-  (path, value) <- findAttribute (lookUpOutput outputs) shown (ftCandidates target) >>= either throwEvalError pure
-  pure (FlakeOutput callable path value)
+  callable <- openNamedFlake flake >>= lockFlakeWith config (ftLocking target) flake
+  outputs <- flakeOutputs flake callable
+  outputAmong flake callable outputs (ftCandidates target)
   where
-    shown = nfShown (ftFlake target)
+    flake = ftFlake target
+
+-- | The first of some attribute paths that a flake's outputs have.
+outputAmong :: NamedFlake -> CallableFlake -> Thunk -> NonEmpty T.Text -> EvalIO FlakeOutput
+outputAmong flake callable outputs =
+  findAttribute (lookUpOutput outputs) (nfShown flake) >=> either throwEvalError (pure . uncurry (FlakeOutput callable))
 
 -- | The outputs of a named flake, given what calling it takes.
 flakeOutputs :: NamedFlake -> CallableFlake -> EvalIO Thunk

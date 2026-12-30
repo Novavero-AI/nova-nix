@@ -12,6 +12,7 @@ module Main (main) where
 
 import Command.Flake (flakeCommand)
 import Command.Profile (chosenProfile, failProfile, generationText, packageSelector)
+import Command.ProfileUpgrade (profileUpgradeCommand)
 import Command.Registries (registryAccess, withFlagEntries)
 import Command.Session
   ( BuildCommandStop (..),
@@ -676,6 +677,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config
     CmdProfileAdd target selection priority -> readTarget config opts WantedPackage target >>= \given -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir given selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
+    CmdProfileUpgrade selection packages use -> chosenStore >>= \store -> profileUpgradeCommand config opts store openings dataDir selection packages use
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
     CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
     CmdProfileRollback selection to changes -> chosenStore >>= \store -> profileRollbackCommand config opts store selection to changes

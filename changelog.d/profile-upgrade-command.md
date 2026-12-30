@@ -1,0 +1,1 @@
+- **`nova-nix profile upgrade` upgrades the packages of a profile that were added from a flake.** It fetches each flake again by the reference the package was added by, builds what changed and switches the profile to one new generation, as `nix profile upgrade` does. `--dry-run` says what there is to upgrade, and with `--json` prints it with the versions.

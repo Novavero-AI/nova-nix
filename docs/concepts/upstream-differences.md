@@ -680,6 +680,16 @@ A flake is evaluated as the `nix` commands evaluate one, and these differ:
   name in quotes, though it is named as upstream names it, by what follows the
   dot. Upstream records it without them, and then looks for another attribute
   when it upgrades the profile
+- `profile upgrade` leaves the profile as it is where no package changed.
+  Upstream can make a generation then, after a rollback or for a manifest of
+  version 1 or 2
+- `profile upgrade` does not lock or evaluate a flake for a package that was made
+  from the tree it still is. Upstream does both before it leaves the package, and
+  so can write a lock file or stop at an error there
+- `profile upgrade` refuses a package whose attribute has become a path, or a
+  string that names a store path, where upstream stops at a failed assertion
+- `profile upgrade --dry-run` takes `--json`, which upstream does not, and prints
+  what there is to upgrade
 
 The settings a flake asks for in its `nixConfig` can give it the user's rights,
 so these are stricter than upstream's:
@@ -693,6 +703,12 @@ so these are stricter than upstream's:
   flake a name leads to. Upstream uses it without asking
 - each setting is asked about by itself. Upstream asks about none that follows
   `accept-flake-config = true` once the user has allowed that
+- the settings of one flake hold for its own packages alone. Where
+  `profile upgrade` reads several, upstream sets those of each for the flakes
+  after it and for every build, and takes every setting of the flakes that follow
+  one whose `accept-flake-config = true` the user has allowed. nova-nix reads and
+  builds each flake under the user's own settings and that flake's, asks for
+  each, and names the flake in the question
 - `store` and `pure-eval` are not asked about, since no flake changes the store
   that a command uses or turns pure evaluation off, and a warning says so
 - a setting that is allowed stands over `nix.conf` and the command line's flags,
@@ -797,7 +813,7 @@ Upstream adds it to the store and keeps it there with a root.
 
 ### What nova-nix does not implement
 
-- `nix flake archive --to`, `nix-shell` and `nix-env`, and `nix profile upgrade`.
+- `nix flake archive --to`, `nix-shell` and `nix-env`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).
