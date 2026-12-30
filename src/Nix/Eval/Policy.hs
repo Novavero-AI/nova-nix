@@ -45,6 +45,8 @@ module Nix.Eval.Policy
     isAbsolutePath,
     bytesComponents,
     joinUnder,
+    lexicallyFrom,
+    isDriveBytes,
     storeRootPrefix,
     windowsLinkTargetJoins,
 
@@ -59,6 +61,7 @@ module Nix.Eval.Policy
     isLinkRead,
     WalkStop (..),
     walkPath,
+    walkHostPath,
     symlinkedAncestor,
     ExprPath (..),
     followExprLinks,
@@ -272,6 +275,17 @@ joinUnder rules components = case (rules, components) of
     | isDriveBytes drive -> drive <> "/" <> BS.intercalate "/" rest
   _ -> "/" <> BS.intercalate "/" components
 
+-- | The components reached from those of a directory by taking others one
+-- after another with no link read: @.@ stays where it is and @..@ leaves by
+-- name, staying at the root there.
+lexicallyFrom :: PathRules -> [ByteString] -> [ByteString] -> [ByteString]
+lexicallyFrom rules from = reverse . foldl' step (reverse from)
+  where
+    step done component
+      | component == "." = done
+      | component == ".." = parentReversed rules done
+      | otherwise = component : done
+
 -- | Whether a component a walk carries is a Windows drive designator.
 isDriveBytes :: ByteString -> Bool
 isDriveBytes component = case BS8.unpack component of
@@ -444,8 +458,40 @@ walkPath ::
   (ByteString -> m (Maybe ByteString)) ->
   ByteString ->
   m (Either (WalkStop e) ByteString)
-walkPath rules mode refusalAt readLink path = go symlinkFollowLimit [] (bytesComponents path)
+walkPath = walkOver ValuePath
+
+-- | The path one of the host's own resolves to, given by its bytes, every
+-- link in it followed: 'walkPath' where nothing is refused and the store
+-- directory is a place like any other, so a link at it or above it is
+-- followed too.  'Nothing' is a chain of links that reaches upstream's bound.
+walkHostPath :: (Monad m) => PathRules -> (ByteString -> m (Maybe ByteString)) -> ByteString -> m (Maybe ByteString)
+walkHostPath rules readLink path = either (const Nothing) Just <$> walkOver HostPath rules ResolveFull (\_ _ -> Right ()) readLink path
+
+-- | Whose path a walk is over, which is what the store directory in it is.
+data WalkedPath
+  = -- | An evaluation's: the store directory stands for the store the
+    -- evaluation was given.
+    ValuePath
+  | -- | The host's: what the host has there.
+    HostPath
+
+-- | The walk of 'walkPath' and 'walkHostPath'.
+walkOver ::
+  (Monad m) =>
+  WalkedPath ->
+  PathRules ->
+  SymlinkResolution ->
+  ([ByteString] -> ByteString -> Either e ()) ->
+  (ByteString -> m (Maybe ByteString)) ->
+  ByteString ->
+  m (Either (WalkStop e) ByteString)
+walkOver walked rules mode refusalAt readLink path = go mostLinks [] (bytesComponents path)
   where
+    -- Upstream's reader of the host's paths counts a link before it holds
+    -- the count to the bound, so there the link of that number is refused.
+    mostLinks = case walked of
+      ValuePath -> symlinkFollowLimit
+      HostPath -> symlinkFollowLimit - 1
     go _ done [] = pure (Right (joined (reverse done)))
     go linksLeft done (component : rest)
       | component == "." = go linksLeft done rest
@@ -456,13 +502,16 @@ walkPath rules mode refusalAt readLink path = go symlinkFollowLimit [] (bytesCom
           case target >>= linkTarget rules of
             Nothing -> go linksLeft prefixReversed rest
             Just _ | linksLeft <= 0 -> pure (Left WalkLoops)
-            Just (AbsoluteTarget spliced) -> go (linksLeft - 1) [] (restartedAt rules prefix spliced ++ rest)
+            Just (AbsoluteTarget spliced) -> go (linksLeft - 1) [] (restartedAt walked rules prefix spliced ++ rest)
             Just (RelativeTarget spliced) -> go (linksLeft - 1) done (spliced ++ rest)
       where
         prefixReversed = component : done
         prefix = reverse prefixReversed
     followsLinkAt prefix rest =
-      not (storeRootPrefix (prefix ++ rest) prefix) && (mode == ResolveFull || not (null rest))
+      not (standsForStore (prefix ++ rest) prefix) && (mode == ResolveFull || not (null rest))
+    standsForStore = case walked of
+      ValuePath -> storeRootPrefix
+      HostPath -> \_ _ -> False
     joined = joinUnder rules
 
 -- | The components above the last, of a path kept last component first.
@@ -476,15 +525,19 @@ parentReversed rules reversed = case (rules, reversed) of
 -- path given.  On Windows a rooted target that names no drive
 -- (@\\dir\\file@) is on the drive of the link itself, as Windows
 -- resolves it, so it takes the drive the link's own path leads with.
--- Store text is the exception: it names the store an evaluation was
--- given wherever that is kept, and a link in the store, whose path
--- leads with no drive, is on the drive every rooted path with none is
--- read on ('Nix.Store.Path.qualifyPathText').
-restartedAt :: PathRules -> [ByteString] -> [ByteString] -> [ByteString]
-restartedAt rules link target = case (rules, link) of
+-- Store text is the exception in an evaluation's path: it names the store
+-- the evaluation was given wherever that is kept, and a link in the store,
+-- whose path leads with no drive, is on the drive every rooted path with
+-- none is read on ('Nix.Store.Path.qualifyPathText').
+restartedAt :: WalkedPath -> PathRules -> [ByteString] -> [ByteString] -> [ByteString]
+restartedAt walked rules link target = case (rules, link) of
   (WindowsPaths, drive : _)
-    | isDriveBytes drive, not (any isDriveBytes (take 1 target)), not (storeDirComponents `isPrefixOf` target) -> drive : target
+    | isDriveBytes drive, not (any isDriveBytes (take 1 target)), not namesStore -> drive : target
   _ -> target
+  where
+    namesStore = case walked of
+      ValuePath -> storeDirComponents `isPrefixOf` target
+      HostPath -> False
 
 -- | The symlink upstream's accessor refuses above a path it lstats or
 -- reads the link of in place: it opens the directory above the path
@@ -558,7 +611,7 @@ followExprLinks ::
   (ByteString -> m (Maybe ByteString)) ->
   ByteString ->
   m (Either ByteString ExprPath)
-followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexically [] . bytesComponents
+followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexicallyFrom rules [] . bytesComponents
   where
     go rounds components = case unsnoc components of
       Nothing -> pure (Right (ExprPath named named))
@@ -573,17 +626,10 @@ followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexically [] .
             target <- if storeRootPrefix foundComponents foundComponents then pure Nothing else readLink found
             case target >>= linkTarget rules of
               Nothing -> pure (Right (ExprPath named found))
-              Just (AbsoluteTarget spliced) -> go (rounds + 1) (lexically [] (restartedAt rules foundComponents spliced))
-              Just (RelativeTarget spliced) -> go (rounds + 1) (lexically above spliced)
+              Just (AbsoluteTarget spliced) -> go (rounds + 1) (lexicallyFrom rules [] (restartedAt ValuePath rules foundComponents spliced))
+              Just (RelativeTarget spliced) -> go (rounds + 1) (lexicallyFrom rules above spliced)
       where
         named = joinUnder rules components
-    -- Components taken one after another with no link read: @.@ stays
-    -- where it is and @..@ leaves by name, staying at the root there.
-    lexically from = reverse . foldl' step (reverse from)
-    step done component
-      | component == "." = done
-      | component == ".." = parentReversed rules done
-      | otherwise = component : done
 
 -- | Upstream's bound on the rounds of 'followExprLinks', its
 -- @maxFollow@.  A round is counted before it looks

@@ -417,6 +417,7 @@ import Test.FetchCache
   )
 import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.FileRead (testFileRead)
+import Test.FlakeTarget (testFlakeDirectories)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Init (testInitIO, testInitPure)
@@ -914,6 +915,7 @@ runSuite = do
           testExperimentalFeatures,
           testFlakeRefBuiltins,
           testFlakeRegistry,
+          testFlakeDirectories,
           testTarReader,
           testTarSink,
           testArchiveProperties,
