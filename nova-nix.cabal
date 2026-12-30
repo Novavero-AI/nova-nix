@@ -648,6 +648,7 @@ executable nova-nix
   autogen-modules:  Paths_nova_nix
   other-modules:
     Command.Session
+    Command.Target
     Paths_nova_nix
   default-language:  Haskell2010
   default-extensions:
