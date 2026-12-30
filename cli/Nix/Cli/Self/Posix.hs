@@ -20,6 +20,7 @@ module Nix.Cli.Self.Posix
     -- * What an install does too ("Nix.Cli.Self.Posix.Install")
     CommonPlaces (..),
     commonPlaces,
+    installFolder,
     asRoot,
     runStorePart,
     attempt,
@@ -200,7 +201,7 @@ runAsRoot common arguments = do
 machineAt :: (Text -> IO ()) -> Places -> IO (Machine StoreFate Found Step)
 machineAt say places = do
   held <- newIORef Nothing
-  let root = installRoot places
+  let root = installFolder (placeCommon places)
   pure
     Machine
       { machineLook = look places,
@@ -223,8 +224,9 @@ holdFolder held root =
 letGoFolder :: IORef (Maybe FileLock) -> IO ()
 letGoFolder held = atomicModifyIORef' held (\lock -> (Nothing, lock)) >>= traverse_ unlockFile
 
-installRoot :: Places -> FilePath
-installRoot places = placeHome (placeCommon places) </> posixInstallName
+-- | The folder of an install for the user alone.
+installFolder :: CommonPlaces -> FilePath
+installFolder common = placeHome common </> posixInstallName
 
 -- ---------------------------------------------------------------------------
 -- Looking
@@ -238,7 +240,7 @@ ownHome common =
 
 look :: Places -> StoreFate -> IO Found
 look places fate = do
-  own <- placeAt (installRoot places)
+  own <- placeAt (installFolder (placeCommon places))
   everyUser <- any isJust <$> traverse statusAt (placeEveryUser (placeCommon places))
   ownsHome <- ownHome (placeCommon places)
   let removes = fate == RemoveStore
@@ -258,7 +260,7 @@ look places fate = do
     Found
       { foundHome = placeHome (placeCommon places),
         foundOwnHome = ownsHome,
-        foundRoot = installRoot places,
+        foundRoot = installFolder (placeCommon places),
         foundOwn = own,
         foundEveryUser = everyUser,
         foundStoreDir = store,

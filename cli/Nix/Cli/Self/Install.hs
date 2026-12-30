@@ -26,7 +26,7 @@ import qualified Nix.Cli.Self.Windows.InstallPlan as Plan
 #else
 import Data.Bifunctor (bimap)
 import Data.Maybe (isJust)
-import Nix.Cli.Self.Plan (Audience (..), EncryptAsked (..), Prepared (..), Scope (..), StorePart (..), refusedWith, sudoRefusal, systemRefusal)
+import Nix.Cli.Self.Plan (Audience (..), EncryptAsked (..), Prepared (..), Scope (..), StorePart (..), ownerRefusal, refusedWith, sudoRefusal, systemRefusal)
 import qualified Nix.Cli.Self.Posix as OneUser
 import qualified Nix.Cli.Self.Posix.DaemonInstall as DaemonInstall
 import qualified Nix.Cli.Self.Posix.Install as Posix
@@ -114,7 +114,7 @@ storePartOn part owner say
       user <- User.getEffectiveUserID
       pure $
         if user /= 0
-          then Left "--owner is for root: leave it out, and root is asked for where it is needed"
+          then Left ownerRefusal
           else
             let planned found = found >>= \facts -> Volumes.selfPlan part (steps (Volume.systemNix system) facts)
                 system = Volume.macSystem say
@@ -131,7 +131,7 @@ rootInstallOn asked version settings owner say = case systemRefusal os of
     | otherwise -> do
         user <- User.getEffectiveUserID
         if user /= 0
-          then pure (Left "--owner is for root: leave it out, and root is asked for where it is needed")
+          then pure (Left ownerRefusal)
           else Right <$> DaemonInstall.rootPart asked version settings owner say
 
 handedToRoot scope say
