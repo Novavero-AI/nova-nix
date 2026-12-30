@@ -5370,12 +5370,14 @@ jobs:
       # writing there.  It then builds with no flag, where auto finds a store
       # it cannot keep and a daemon that can, and as --store names the
       # daemon; each builder must run as a build user, and each output must
-      # be root's and read-only.  Last, a path comes from a signed file://
+      # be root's and read-only.  Then a path comes from a signed file://
       # cache the step pushed: its builder needs a file the step has removed,
-      # so a build in its place fails.  No other cache is named and no
-      # nix.conf is read, so nothing is fetched.  The builds are unsandboxed,
-      # since their builders run the host's id to say whom they run as.
-      - name: A user who cannot write the store builds and substitutes through the daemon (Linux)
+      # so a build in its place fails.  Last, it builds two outputs of a
+      # flake, one of which the daemon has to end at the timeout that the
+      # flake asks for.  No other cache is named and no nix.conf is read, so
+      # nothing is fetched.  The builds are unsandboxed, since their builders
+      # run the host's id to say whom they run as.
+      - name: A user who cannot write the store builds, from a flake too, and substitutes through the daemon (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash
@@ -5486,6 +5488,38 @@ jobs:
           [ "$(cat "$out")" = cached ] || fail "from-cache holds '$(cat "$out")'"
           kept_by_root "$out"
           echo "ok    a path the cache holds was substituted, and is root's"
+
+          # The command reads the flake from the store, which only the daemon
+          # writes, and has the daemon hold the build to the timeout that the
+          # flake asks for.
+          mkdir "$scratch/flake"
+          cat >"$scratch/flake/flake.nix" <<'END'
+          {
+            nixConfig.timeout = 1;
+            outputs = { self }:
+              let
+                made = name: script: derivation { inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" script ]; };
+              in {
+                quick = made "flake-quick" "echo quick > $out";
+                slow = made "flake-slow" "/bin/sleep 20; echo slow > $out";
+              };
+          }
+          END
+          build_flake() {
+            local output=$1
+            shift
+            "$exe" build --no-out-link --extra-experimental-features flakes --impure "path:$scratch/flake#$output" "$@"
+          }
+          out=$(build_flake quick | tail -n 1) || fail "the build of a flake's output failed"
+          [ "$(cat "$out")" = quick ] || fail "the flake's output holds '$(cat "$out")'"
+          kept_by_root "$out"
+          echo "ok    a flake's output was built, and is root's"
+          if build_flake slow --accept-flake-config >"$scratch/slow.txt" 2>&1; then
+            fail "the build was not held to the timeout its flake asks for"
+          fi
+          cat "$scratch/slow.txt"
+          grep -q 'timed out after 1 seconds' "$scratch/slow.txt" || fail "the build failed for another reason than its timeout"
+          echo "ok    the daemon holds a build to the timeout its flake asks for"
 
       # The accounts the two steps above share, removed so that a later
       # step that installs for every user finds a machine with none.

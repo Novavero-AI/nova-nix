@@ -14,6 +14,7 @@
 module Command.Session
   ( -- * The session an evaluation runs in
     withCliSession,
+    withFetchingSession,
     withSource,
     evalOrExit,
     withReadWriteSession,
@@ -32,6 +33,7 @@ module Command.Session
     -- * A command's store and settings
     CommandStore (..),
     commandStoreDir,
+    alsoAssigned,
     resolveCommandStore,
     directoryStore,
     withCommandStore,
@@ -56,6 +58,7 @@ module Command.Session
     -- * Printing and failing
     toStdout,
     cliLogger,
+    userHome,
     printBytes,
     printWritten,
     Styling,
@@ -130,7 +133,7 @@ import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
 import Nix.ErrorText (errorPrefix, ioFailureMessage, reportUnder)
 import Nix.Eval (EvalPolicy (..), Thunk (..), compileSource, evaluated, findInSearchPath, sessionNames)
 import Nix.Eval.AutoCall (AutoArgs)
-import Nix.Eval.CRegion (Regions)
+import Nix.Eval.CRegion (Regions (..))
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -160,6 +163,8 @@ import Nix.Eval.SourcePos (stringOrigin)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (mkStrBytes, mkThunkBc)
 import Nix.Fetch.CacheHome (lazyDownloadCache)
+import Nix.Fetch.Input (isFlakeId)
+import Nix.Flake.Directory (flakeFileName)
 import Nix.Flake.Registry (RegistryKind (..), RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes)
@@ -189,6 +194,7 @@ import System.Directory
     canonicalizePath,
     doesDirectoryExist,
     doesFileExist,
+    doesPathExist,
     findExecutable,
     getCurrentDirectory,
     getPermissions,
@@ -198,6 +204,7 @@ import System.Exit (exitWith)
 import qualified System.File.OsPath as OsFile
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO (hFlush, hIsTerminalDevice, hSetBinaryMode, stderr, stdin, stdout)
+import System.IO.Unsafe (unsafePerformIO)
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 
@@ -226,10 +233,25 @@ readSourceFile rawPath = do
     let path = if isDirectory then canonical </> directoryExprFile else canonical
     (,) path <$> readRegularFile path
   case attempt of
-    Left (e :: IOException) ->
-      failWith ("cannot read " <> T.pack rawPath <> ": " <> ioFailureMessage e)
+    Left (e :: IOException) -> do
+      hint <- flakeHint rawPath
+      failWith ("cannot read " <> T.pack rawPath <> ": " <> ioFailureMessage e <> hint)
     Right (path, Nothing) -> failError (notRegularFileMessage (canonPathValue (T.pack path)))
     Right (path, Just source) -> pure (path, source)
+
+-- | What the refusal of a file that cannot be read adds where a flake may
+-- have been meant: a directory that holds a flake and no @default.nix@, or
+-- a name that is no file's and that a registry may know.
+flakeHint :: FilePath -> IO T.Text
+flakeHint rawPath =
+  hint <$> doesPathExist rawPath <*> doesFileExist (directory </> BC.unpack flakeFileName)
+  where
+    hint there flake
+      | flake = named "the flake there" directory
+      | not there && isFlakeId (TE.encodeUtf8 (T.pack rawPath)) = named "the flake of that name" rawPath
+      | otherwise = ""
+    directory = if takeFileName rawPath == directoryExprFile then takeDirectory rawPath else rawPath
+    named what reference = "\nto name " <> what <> ", write '" <> T.pack reference <> "#'"
 
 -- | The file a directory target stands for.
 directoryExprFile :: FilePath
@@ -340,18 +362,36 @@ corepkgsDirBytes dataDir =
 -- @flake:@ entry is looked up in the flake registries the configuration
 -- names ('flakeRegistrySources').
 withCliSession :: CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> FilePath -> Regions -> (EvalState -> IO a) -> IO a
-withCliSession opts config storeDir store dataDir baseDir regions action = do
+withCliSession opts config storeDir store dataDir baseDir regions =
+  withSessionOver searchPath opts config storeDir store dataDir baseDir regions
+  where
+    policy = evalPolicyFor opts config
+    searchPath home = lookupPathEntries currentHost policy <$> lookupPathSources opts config policy home
+
+-- | 'withCliSession' for an action that only fetches, with no search path
+-- and the working directory as its base: nothing of the command line's own is
+-- evaluated in it.  Once the action is through, what the session fetched and
+-- made is added to its store ('addMade'), so no action has to see to it, and
+-- the next command finds it there.  An action that fails adds nothing.
+withFetchingSession :: CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> (EvalState -> IO a) -> IO a
+withFetchingSession opts config storeDir store dataDir action = do
+  cwd <- getCurrentDirectory
+  withSessionOver (const (pure [])) opts config storeDir store dataDir cwd RegionsCollect $ \st ->
+    action st <* addMade store st
+
+-- | An evaluation session with the search path entries that the given action
+-- finds from the user's home.
+withSessionOver :: (IO (Either T.Text OsPath) -> IO [BS.ByteString]) -> CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> FilePath -> Regions -> (EvalState -> IO a) -> IO a
+withSessionOver entriesFrom opts config storeDir store dataDir baseDir regions action = do
   let policy = evalPolicyFor opts config
   logger <- cliLogger
   -- The lookup path and the download cache both start from the user's home
-  -- when nothing else names where they look, and upstream finds it once, so
-  -- the read is made once however many of them ask.
-  home <- readOnce (readHome logger)
-  sources <- lookupPathSources opts config policy home
+  -- when nothing else names where they look.
+  entries <- entriesFrom userHome
   corepkgs <- corepkgsDirBytes dataDir
   registries <- flakeRegistrySources config
-  let searchPath = mapM parseSearchPathEntry (lookupPathEntries currentHost policy sources)
-  downloadCache <- lazyDownloadCache logger (ncTarballTtl config) home
+  let searchPath = mapM parseSearchPathEntry entries
+  downloadCache <- lazyDownloadCache logger (ncTarballTtl config) userHome
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esTransferPolicy = settingsTransferPolicy config, esDownloadCache = downloadCache, esAccessTokens = ncAccessTokens config}
     evalOrExit st resolveSearchPathRoots
@@ -605,6 +645,13 @@ commandStoreDir = \case
 nixRemoteVar :: BS.ByteString
 nixRemoteVar = "NIX_REMOTE"
 
+-- | A command's store with more settings that were set, which a daemon is
+-- told as well.
+alsoAssigned :: Config.AssignedSettings -> CommandStore -> CommandStore
+alsoAssigned added = \case
+  LocalCommandStore dir -> LocalCommandStore dir
+  DaemonCommandStore address dir assigned storeSetting -> DaemonCommandStore address dir (assigned <> added) storeSetting
+
 -- | The store a command uses ('storeReference', 'chooseStore'): what
 -- @--store@ names, else nix.conf's @store@, else @NIX_REMOTE@, else
 -- @auto@, the daemon's default address being where this machine's daemon
@@ -670,10 +717,11 @@ refuseUpstreamManaged commandName = \case
 -- @--substituter@ and @--trusted-key@ append to theirs, so a flag adds to
 -- the configured set rather than being overridden by it; @--fallback@ and
 -- @--keep-failed@ only turn theirs on; @--substitute@ and
--- @--no-substitute@ set @substitute@ either way; a sandbox flag replaces
--- @sandbox@; and @--timeout@ and @--max-silent-time@ replace theirs.  What
--- the evaluator's flags say is read beside the configuration
--- ('evalPolicyFor', 'lookupPathSources').
+-- @--no-substitute@ set @substitute@ either way, as
+-- @--accept-flake-config@ and @--no-accept-flake-config@ set theirs; a
+-- sandbox flag replaces @sandbox@; and @--timeout@ and @--max-silent-time@
+-- replace theirs.  What the evaluator's flags say is read beside the
+-- configuration ('evalPolicyFor', 'lookupPathSources').
 cliSettings :: CliOpts -> NixConfig -> NixConfig
 cliSettings opts config =
   config
@@ -684,7 +732,8 @@ cliSettings opts config =
       ncSubstitute = fromMaybe (ncSubstitute config) (optSubstitute opts),
       ncSandbox = optSandbox opts <|> ncSandbox config,
       ncBuildTimeout = fromMaybe (ncBuildTimeout config) (optTimeout opts),
-      ncMaxSilentTime = fromMaybe (ncMaxSilentTime config) (optMaxSilentTime opts)
+      ncMaxSilentTime = fromMaybe (ncMaxSilentTime config) (optMaxSilentTime opts),
+      ncAcceptFlakeConfig = fromMaybe (ncAcceptFlakeConfig config) (optAcceptFlakeConfig opts)
     }
 
 -- | The assignments the flags that set a setting stand for, named as
@@ -892,6 +941,15 @@ readerGone failure
 -- ('escapeFilterFor').
 cliLogger :: IO Logger
 cliLogger = (`handleLogger` stderr) <$> escapeFilterFor stderr
+
+-- | The user's home, found when something first asks for it and once in a
+-- run, as upstream finds it, since finding it can warn.  Making the kept
+-- answer's 'MVar' is the only effect of the 'unsafePerformIO', and does not
+-- depend on when it runs, and @NOINLINE@ keeps GHC from making it more than
+-- once.
+userHome :: IO (Either T.Text OsPath)
+userHome = unsafePerformIO (readOnce (cliLogger >>= readHome))
+{-# NOINLINE userHome #-}
 
 -- | Write bytes to stdout as they are, flushed here, so a reader that went
 -- away ends the command quietly ('toStdout') rather than at exit.

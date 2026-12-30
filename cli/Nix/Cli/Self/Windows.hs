@@ -315,7 +315,7 @@ everyUserMarks = do
 readUserFolders :: IO (Either Text UserFolders)
 readUserFolders = runExceptT $ do
   cache <- ExceptT (readCacheHome (readHome quiet))
-  profile <- ExceptT (readProfileEnvironment quiet)
+  profile <- ExceptT (readProfileEnvironment (readHome quiet))
   liftIO $ do
     fetches <- fetchCacheDirectory
     downloads <- OP.decodeFS (cacheDirectory cache)

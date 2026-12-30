@@ -236,10 +236,10 @@ defaultProfilePath env = profilesDirectory env </> asciiPath "profile"
 -- | Read where this user's profiles are from the environment, as upstream
 -- does: @NIX_STATE_HOME@, then on Unix @XDG_STATE_HOME@ and on Windows
 -- the Local AppData known folder, which is asked only when
--- @NIX_STATE_HOME@ is unset; and the home, with any warning finding it
--- gives told to the logger.
-readProfileEnvironment :: Logger -> IO (Either Text ProfileEnvironment)
-readProfileEnvironment logger = runExceptT $ ProfileEnvironment <$> ExceptT readStateHome <*> ExceptT (readHome logger)
+-- @NIX_STATE_HOME@ is unset; and the home, given as the action that finds
+-- it, such as 'readHome'.
+readProfileEnvironment :: IO (Either Text OsPath) -> IO (Either Text ProfileEnvironment)
+readProfileEnvironment home = runExceptT $ ProfileEnvironment <$> ExceptT readStateHome <*> ExceptT home
 
 -- | The state home: @NIX_STATE_HOME@ when it is set, else the host's own.
 readStateHome :: IO (Either Text StateHome)

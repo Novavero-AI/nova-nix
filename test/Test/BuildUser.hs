@@ -16,6 +16,7 @@ module Test.BuildUser
     testBuildUsersUnprivilegedIO,
     buildUsersRootFlag,
     buildUsersRootChild,
+    runsAsRoot,
   )
 where
 
