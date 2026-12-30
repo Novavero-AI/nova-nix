@@ -903,6 +903,53 @@
       ]
     },
     {
+      "description": "Evaluates the outputs of the flake `FLAKE` refers to and holds each to what its name says it is, as `nix flake check` does: `packages`, `devShells`, `checks` and `formatter` hold derivations by system, `apps` apps, `overlays` functions of `final`, `templates` a path and a description, `nixosModules` modules, `nixosConfigurations` systems, `bundlers` functions by system and `hydraJobs` derivations at any depth. What `legacyPackages` holds is not looked at. An output of another name is warned of unless another tool gives it a meaning, and so is one with an old name, such as `defaultPackage`.\n\nThen it builds each `checks.SYSTEM.NAME` of this machine's system, one derivation after another. A check whose outputs the store holds or a cache has is neither built nor downloaded, unless `--print-out-paths` or `--out-link` asks for them. The outputs of other systems are left out, and those systems named at the end, unless `--all-systems` is given.\n\nIt ends at the first thing that is wrong, or with `--keep-going` once it has reported everything. Import from derivation is refused in `hydraJobs`, as Hydra refuses it, unless `allow-import-from-derivation` is set to `true`.\n\nThe settings the flake asks for in its `nixConfig` are used as `accept-flake-config` says: once the user has allowed them, for the evaluation and for the builds.\n\nThe experimental feature `flakes` has to be on. The flake is evaluated purely unless `--impure` is given. An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. With an input that is not locked, such as a Git work tree with changes, the file is not written, with a warning, unless `--allow-dirty-locks` is given. A flake that has no place for the file, such as one on GitHub or in the store, is refused where the file would have to change, unless a flag such as `--no-write-lock-file` or `--output-lock-file` keeps it from being written there.",
+      "examples": [
+        {
+          "arguments": [
+            "flake",
+            "check"
+          ],
+          "command": "nova-nix flake check",
+          "description": "Check the working directory's flake.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "flake",
+            "check",
+            "--no-build",
+            "--all-systems"
+          ],
+          "command": "nova-nix flake check --no-build --all-systems",
+          "description": "Check that a flake evaluates for every system, and build nothing.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "flake",
+            "check",
+            "./project",
+            "--keep-going"
+          ],
+          "command": "nova-nix flake check ./project --keep-going",
+          "description": "Report every failure of another flake.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix flake check",
+      "synopsis": [
+        {
+          "summary": "Check the outputs of a flake, and build its checks",
+          "usage": "nova-nix flake check FLAKE"
+        },
+        {
+          "summary": "Check those of the working directory's flake",
+          "usage": "nova-nix flake check"
+        }
+      ]
+    },
+    {
       "description": "Copies the closure of each `PATH`, or with `--all` every valid path except derivations, to the binary cache at `URL`. A `PATH` is a store path, in full or as its base name; a derivation is refused, since a binary cache serves outputs. Paths the cache already holds are skipped, and every NAR is in place before any narinfo announces it. A narinfo carries the signatures the store holds of its path, and the path's content address, as the narinfo upstream's `nix copy` writes does; a signature whose key name is not UTF-8 is left out, with a warning, where upstream writes the name's bytes. An `http://` or `https://` `URL` is a nova-cache server, which adds its own signature to what it receives, and a narinfo is read back to check that the server signed it. A `file://` `URL` names a directory, which gets the layout upstream's `nix copy --to file://` writes, so that any web server can serve it and a substituter can read it through the same `URL`: `nix-cache-info`, a narinfo for each path, signed with the secret key in `--secret-key-file`, and the NARs under `nar/`. The key file is one `key generate-secret` writes, or upstream's `nix key generate-secret` or `nix-store --generate-binary-cache-key`, and a substituter of the cache trusts the public key `key convert-secret-to-public` prints for it. It prints how many paths it pushed and how many the cache already held. Through a daemon (see `--store`) each path's references, NAR hash, deriver, signatures and content address are the daemon's, and its files are read from the store's directory, as upstream's client of a daemon on the same machine reads them.",
       "examples": [
         {
@@ -2419,6 +2466,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Add a search path entry (repeatable), ahead of the entries of `nix-path`; `PATH` may be the URL of an archive, which is downloaded into the store and unpacked",
@@ -2439,6 +2487,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Set `nix-path` to `ENTRIES`, separated by spaces, in place of what `nix.conf` and `NIX_PATH` gave it (repeatable, in order with `--extra-nix-path`)",
@@ -2458,6 +2507,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Add `ENTRIES`, separated by spaces, after the entries `nix-path` has (repeatable, in order with `--nix-path`)",
@@ -2515,6 +2565,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Confine reads to the search path roots and what the evaluation itself writes, leaving the default search path entries out; fetch only `allowed-uris`",
@@ -2534,6 +2585,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Confine reads as `--restrict-eval` does, with no search path but the bundled `<nix/*>`, no `currentTime`, `currentSystem` or `storePath`, and pinned fetches only (`allowed-uris` applies only under `--restrict-eval`)",
@@ -2553,6 +2605,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Turn pure evaluation off, which `pure-eval` may have on, and which `derivation show` has on for `--expr` whatever that says, as `nix derivation show` does; a later `--pure-eval` turns it on again",
@@ -2574,6 +2627,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Use the settings a flake asks for in its `nixConfig` without asking, as `accept-flake-config = true` does",
@@ -2595,6 +2649,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Ask about the settings a flake asks for, as `accept-flake-config = false` does",
@@ -2616,6 +2671,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at",
@@ -2637,6 +2693,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Take each input of the flake `FLAKE` refers to, by its name, for what that flake locks it to, before any flake registry is looked at",
@@ -2669,6 +2726,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Lock the input at the path `INPUT`, such as `nixpkgs` or `home-manager/nixpkgs`, to what `FLAKE` refers to in place of what its flake says. `flake lock` and `flake update` write that to the lock file, which keeps it until the input is updated; any other command uses it for itself and writes no lock file",
@@ -2690,6 +2748,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Read `FILE` in place of the flake's `flake.lock`; it needs the setting `allow-dirty`",
@@ -2711,6 +2770,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not",
@@ -2731,6 +2791,7 @@
         "nova-nix trust",
         "nova-nix derivation show",
         "nova-nix flake lock",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on",
@@ -2750,12 +2811,69 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it",
       "name": "--no-write-lock-file",
       "spellings": [
         "--no-write-lock-file"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix flake check"
+      ],
+      "description": "Build no check",
+      "name": "--no-build",
+      "spellings": [
+        "--no-build"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix flake check"
+      ],
+      "description": "Take the outputs of every system, not this machine's alone",
+      "name": "--all-systems",
+      "spellings": [
+        "--all-systems"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix flake check"
+      ],
+      "description": "Go on past a failure, and report every one",
+      "name": "--keep-going",
+      "spellings": [
+        "--keep-going"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix flake check"
+      ],
+      "description": "Print the path of each output of the checks, in the order of the paths of their `.drv` files; outputs a cache has are downloaded",
+      "name": "--print-out-paths",
+      "spellings": [
+        "--print-out-paths"
+      ]
+    },
+    {
+      "argument": "PATH",
+      "commands": [
+        "nova-nix flake check"
+      ],
+      "description": "Link the outputs of the checks, in the order of the paths of their `.drv` files: `PATH` for the first, `PATH-1` for the second and so on, with `-NAME` after it for an output other than `out`; outputs a cache has are downloaded",
+      "name": "--out-link",
+      "spellings": [
+        "-o",
+        "--out-link"
       ]
     },
     {
@@ -2771,6 +2889,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Commit the lock file, and nothing else, when it was written in a Git work tree; `commit-lock-file-summary` gives the summary",
@@ -2792,6 +2911,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Write a lock file with an input that is not locked but has a NAR hash, such as a Git work tree with changes, as `allow-dirty-locks = true` does",
@@ -2813,6 +2933,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Write no such lock file, as `allow-dirty-locks = false` does",
@@ -2832,6 +2953,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Make `builtins.traceVerbose` behave as `builtins.trace`; without it, the first argument is never forced",
@@ -2851,6 +2973,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Refuse to build or substitute what a path's context names when `import` or another builtin reads the path, even an output already valid",
@@ -2872,6 +2995,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets `builtins.getFlake` evaluate a flake, and `builtins.fetchTree`, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
@@ -2891,6 +3015,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Try this binary cache before building",
@@ -2910,6 +3035,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Trust signatures by this public key (`NAME:BASE64`) from any substituter",
@@ -2929,6 +3055,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Build from source if substitution fails",
@@ -2948,6 +3075,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Substitute what a cache holds, as `substitute = true` does",
@@ -2967,6 +3095,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Substitute nothing, and build each missing output, as `substitute = false` does",
@@ -2985,6 +3114,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Keep the directory of a build that fails, and the rebuild of an output `--check` finds different as `PATH.check`",
@@ -3004,6 +3134,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Kill a builder that has run for `N` seconds, as `timeout` does",
@@ -3022,6 +3153,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Kill a builder that has written nothing to its log for `N` seconds, as `max-silent-time` does",
@@ -3192,6 +3324,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Enable sandboxing",
@@ -3211,6 +3344,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Disable sandboxing",
@@ -3230,6 +3364,7 @@
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix derivation show",
+        "nova-nix flake check",
         "nova-nix profile add"
       ],
       "description": "Enable sandboxing, but allow builds to disable it",
@@ -3700,6 +3835,7 @@
         "nova-nix derivation show",
         "nova-nix flake lock",
         "nova-nix flake update",
+        "nova-nix flake check",
         "nova-nix push",
         "nova-nix store add",
         "nova-nix store add-fixed",

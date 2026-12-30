@@ -4,6 +4,7 @@ module Command.Flake
   )
 where
 
+import Command.FlakeCheck (checkFlakeOutputs)
 import Command.Locking (LockOptions, lockFlakeWith, readLockFlags, readWholeFlake, updating)
 import Command.NamedFlake (NamedFlake, openNamedFlake, settleFlake)
 import Command.Session (CommandStore, cliLogger, commandLineBytes, commandStoreDir, evalOrExit, failError, withFetchingSession, withReadOnlySession)
@@ -13,25 +14,27 @@ import Data.Maybe (fromMaybe)
 import Nix.Cli.Args (CliOpts (..), flakeByDefault)
 import Nix.Cli.Flake (FlakeCommand (..), flakeLocker)
 import Nix.Cli.Locking (updatedInputs)
-import Nix.Config (NixConfig (..))
+import Nix.Config (AssignedSettings, NixConfig (..))
 import Nix.Flake.Directory (FlakeSearch (..))
 import Nix.Flake.Lock.Walk (UpdatedInputs)
 import Nix.Logger (logWarning)
 import Nix.Substituter (OpeningScope)
 
 -- | Run one of the commands.  What the command line says is read whole
--- before the store is chosen.
-flakeCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> FlakeCommand -> IO ()
-flakeCommand config opts chosenStore openings dataDir command = do
+-- before the store is chosen.  The settings given are those a file, the
+-- environment or a flag has set.
+flakeCommand :: NixConfig -> CliOpts -> AssignedSettings -> IO CommandStore -> OpeningScope -> FilePath -> FlakeCommand -> IO ()
+flakeCommand config opts assigned chosenStore openings dataDir command = do
   options <- readLockFlags config (flakeLocker command) (optLockFlags opts)
   case command of
     FlakeLock given -> lockedAs options given
     FlakeUpdate given inputs -> inputsToUpdate inputs >>= \updates -> lockedAs (updating updates options) given
+    FlakeCheck given flags -> reading given $ \named store -> checkFlakeOutputs config opts assigned store openings dataDir options flags named
   where
-    lockedAs options given = do
+    lockedAs options given = reading given (\named store -> lockGivenFlake config opts store openings dataDir options named)
+    reading given action = do
       named <- readWholeFlake config SearchUp (fromMaybe flakeByDefault given)
-      store <- chosenStore
-      lockGivenFlake config opts store openings dataDir options named
+      chosenStore >>= action named
 
 -- | The inputs that @flake update@ is given, with what there is to say of
 -- them.

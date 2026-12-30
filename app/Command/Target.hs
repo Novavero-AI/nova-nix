@@ -24,6 +24,7 @@ module Command.Target
     attributeAt,
     FlakeOutput (..),
     withFlakeOutput,
+    flakeOutputs,
     HeldDerivation (..),
     evalTargetDerivations,
     evalTargetInstallable,
@@ -281,15 +282,20 @@ withFlakeOutput config opts storeDir store dataDir regions target action = do
 flakeOutput :: NixConfig -> FlakeTarget -> EvalIO FlakeOutput
 flakeOutput config target = do
   callable <- openNamedFlake (ftFlake target) >>= lockFlakeWith config (ftLocking target) (ftFlake target)
-  outputs <- callableValue callable >>= outputsOf
+  outputs <- flakeOutputs (ftFlake target) callable
   (path, value) <- findAttribute (lookUpOutput outputs) shown (ftCandidates target) >>= either throwEvalError pure
   pure (FlakeOutput callable path value)
   where
     shown = nfShown (ftFlake target)
-    outputsOf = \case
-      VAttrs whole -> attrSetLookup "outputs" whole >>= maybe noOutputs pure
-      _ -> noOutputs
-    noOutputs = throwEvalError ("flake '" <> shown <> "' has no outputs")
+
+-- | The outputs of a named flake, given what calling it takes.
+flakeOutputs :: NamedFlake -> CallableFlake -> EvalIO Thunk
+flakeOutputs named callable =
+  callableValue callable >>= \case
+    VAttrs whole -> attrSetLookup "outputs" whole >>= maybe noOutputs pure
+    _ -> noOutputs
+  where
+    noOutputs = throwEvalError ("flake '" <> nfShown named <> "' has no outputs")
 
 -- | A derivation that a target holds.  What it tells is read when it is
 -- asked for, so that one that does not evaluate fails only then.

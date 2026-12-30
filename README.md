@@ -79,10 +79,9 @@ says what each release changed.
 
 nova-nix is experimental. Commands take a flake, as in
 `nova-nix build '.#hello'`, and `builtins.getFlake` evaluates one; of the `flake`
-commands only `flake lock` and `flake update` are implemented, and `nix-shell`
-is not. Builds
-are sandboxed by default on Linux, and on Windows where nova-nix's service runs
-them, which an
+commands only `flake check`, `flake lock` and `flake update` are implemented, and
+`nix-shell` is not. Builds are sandboxed by default on Linux, and on Windows
+where nova-nix's service runs them, which an
 [install for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md#on-windows)
 sets up. A build on Windows without the service runs as you, with no sandbox,
 and on macOS a build is sandboxed only with `sandbox = true`.

@@ -3,10 +3,13 @@ module Nix.Cli.Flake
   ( FlakeCommand (..),
     flakeCommands,
     flakeLocker,
+    evaluatesOutputs,
     flakeArgument,
   )
 where
 
+import Data.Maybe (isJust)
+import Nix.Cli.FlakeOutputs (CheckFlags, checkFlag, defaultCheckFlags)
 import Nix.Cli.Locking (Locker (..))
 
 -- | What is asked of a flake, given by its reference as the command line
@@ -17,28 +20,54 @@ data FlakeCommand
   | -- | @flake update@: the inputs at the paths given are locked anew, or
     -- every one where there is none.
     FlakeUpdate !(Maybe String) ![String]
+  | -- | @flake check@: its outputs are held to what they are to be, and its
+    -- checks are built.
+    FlakeCheck !(Maybe String) !CheckFlags
   deriving (Eq, Show)
 
 -- | The commands by the word that names each, before any argument is read.
 flakeCommands :: [(String, FlakeCommand)]
-flakeCommands = [("lock", FlakeLock Nothing), ("update", FlakeUpdate Nothing [])]
+flakeCommands =
+  [ ("lock", FlakeLock Nothing),
+    ("update", FlakeUpdate Nothing []),
+    ("check", FlakeCheck Nothing defaultCheckFlags)
+  ]
 
 -- | What a command locks the flake for.
 flakeLocker :: FlakeCommand -> Locker
 flakeLocker command = case command of
   FlakeLock _ -> LocksInputs
   FlakeUpdate _ _ -> UpdatesInputs
+  FlakeCheck _ _ -> UsesFlake
+
+-- | Whether a command evaluates what the flake's outputs hold, and so takes
+-- the flags of an evaluation and of the builds one can ask for.
+evaluatesOutputs :: FlakeCommand -> Bool
+evaluatesOutputs command = case command of
+  FlakeLock _ -> False
+  FlakeUpdate _ _ -> False
+  FlakeCheck _ _ -> True
 
 -- | Read a command's own argument, the first of those that are left, which
 -- is no flag that commands share, and give the arguments after it.  The
--- operand of @flake lock@ is its flake, and those of @flake update@ are
--- inputs, whose flake is @--flake@'s.
+-- operand of a command is its flake, but those of @flake update@ are inputs,
+-- whose flake is @--flake@'s.
 flakeArgument :: FlakeCommand -> String -> [String] -> Either String (FlakeCommand, [String])
-flakeArgument command argument rest = case (command, argument, rest) of
-  (FlakeUpdate _ inputs, "--flake", given : after) -> Right (FlakeUpdate (Just given) inputs, after)
-  (FlakeUpdate _ _, "--flake", []) -> Left "--flake requires a value"
-  (FlakeLock _, '-' : _, _) -> Left ("unknown flake lock flag: " ++ argument)
-  (FlakeUpdate _ _, '-' : _, _) -> Left ("unknown flake update flag: " ++ argument)
-  (FlakeLock Nothing, _, _) -> Right (FlakeLock (Just argument), rest)
-  (FlakeLock (Just _), _, _) -> Left "flake lock takes one FLAKE, not two"
-  (FlakeUpdate flake inputs, _, _) -> Right (FlakeUpdate flake (inputs ++ [argument]), rest)
+flakeArgument command argument rest = case command of
+  FlakeLock given -> operand "lock" FlakeLock given
+  FlakeUpdate given inputs -> case (argument, rest) of
+    ("--flake", flake : after) -> Right (FlakeUpdate (Just flake) inputs, after)
+    ("--flake", []) -> Left "--flake requires a value"
+    ('-' : _, _) -> unknown "update"
+    _ -> Right (FlakeUpdate given (inputs ++ [argument]), rest)
+  FlakeCheck given flags -> case checkFlag (argument : rest) of
+    Just flag -> (\(change, after) -> (FlakeCheck given (change flags), after)) <$> flag
+    Nothing -> operand "check" (`FlakeCheck` flags) given
+  where
+    unknown word = Left ("unknown flake " ++ word ++ " flag: " ++ argument)
+    -- A command's one operand, the flake.
+    operand word named given = case argument of
+      '-' : _ -> unknown word
+      _
+        | isJust given -> Left ("flake " ++ word ++ " takes one FLAKE, not two")
+        | otherwise -> Right (named (Just argument), rest)

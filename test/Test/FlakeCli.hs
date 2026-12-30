@@ -10,23 +10,30 @@ module Test.FlakeCli
     testFlakeSettingsCLI,
     testFlakeProfileCLI,
     testFlakeLockCLI,
+    testFlakeCheckCLI,
   )
 where
 
+import qualified Codec.Archive.Tar as Tar
 import Control.Exception (bracket, finally)
 import Control.Monad (filterM)
 import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft)
 import Data.Foldable (for_)
-import Data.List (isSuffixOf)
+import Data.List (isPrefixOf, isSuffixOf, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, mapMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import HttpFixture (Reply (..), httpResponse, withHttpServer)
+import Data.Traversable (for)
+import HttpFixture (Reply (..), httpResponse, withCountedDirectoryServer, withHttpServer)
 import qualified Nix.Cli.Args as Cli
+import Nix.Cli.Flake (FlakeCommand (..))
+import Nix.Cli.FlakeOutputs (CheckFlags (..), ChecksBuilt (..), PathsPrinted (..))
 import Nix.Cli.Locking (LockFlag (..))
 import Nix.Eval (currentSystemStr)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -34,13 +41,15 @@ import Nix.Eval.Policy (ForgeArchives (..), hostPathRules)
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Fetch.Input (InputContext (..), narHashText)
 import Nix.Fetch.Url (bytesToTextLossy, runChecked)
+import Nix.Flake.Check.Build (AfterFailure (..))
 import Nix.Flake.Lock (LockedNode (..), NodeInput (..), inputPathText, inputsByPath, readLockFile)
+import Nix.Flake.Output (Coverage (..))
 import Nix.Flake.Ref (flakeRefToString)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Store (closeStore, isValid, openStore)
-import Nix.Store.Path (StoreDir (..))
+import Nix.Store.Path (StoreDir (..), parseStorePathBaseName)
 import qualified NovaCache.NAR as NAR
 import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory)
 import qualified System.Directory as Dir
@@ -50,7 +59,7 @@ import System.IO (hSetBinaryMode)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import Test.BuildUser (runsAsRoot)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, testLogger, urlPathOf, withTestShell)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedReason, fileUrlOf, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, tarDir, tarFile, testLogger, urlPathOf, withTestShell)
 
 -- ---------------------------------------------------------------------------
 -- The command line
@@ -109,7 +118,24 @@ testFlakeArguments = do
         assertEqual
           "accepts"
           [Right Nothing, Right (Just True), Right (Just False), Right (Just True)]
-          (map (fmap Cli.optAcceptFlakeConfig . Cli.parseArgs) [["eval", ".#a"], ["eval", "--accept-flake-config", ".#a"], ["build", "--accept-flake-config", ".#a", "--no-accept-flake-config"], ["eval", ".#a", "--accept-flake-config"]])
+          (map (fmap Cli.optAcceptFlakeConfig . Cli.parseArgs) [["eval", ".#a"], ["eval", "--accept-flake-config", ".#a"], ["build", "--accept-flake-config", ".#a", "--no-accept-flake-config"], ["eval", ".#a", "--accept-flake-config"]]),
+      runTest "flake check builds the checks of this system and stops at a failure, unless a flag says otherwise" $
+        assertEqual
+          "checks"
+          [ Right (Cli.CmdFlake (FlakeCheck Nothing (CheckFlags BuildChecks LocalSystem StopBuilding PrintNoPaths Nothing))),
+            Right (Cli.CmdFlake (FlakeCheck (Just "./x") (CheckFlags LeaveChecks AllSystems BuildTheRest PrintOutPaths (Just "r"))))
+          ]
+          (map parsed [["flake", "check"], ["flake", "check", "--no-build", "--all-systems", "./x", "--keep-going", "--print-out-paths", "--out-link", "r"]])
+          `andThen` assertEqual "short" (parsed ["flake", "check", "--out-link", "r"]) (parsed ["flake", "check", "-o", "r"])
+          `andThen` assertEqual "no value" (Left "--out-link requires a value") (parsed ["flake", "check", "--out-link"]),
+      runTest "flake check takes what an evaluation takes, purely, and flake lock does not" $
+        assertEqual "taken" (Right True) (purely ["flake", "check", "--no-allow-import-from-derivation"])
+          `andThen` assertEqual "lock" (Right False) (purely ["flake", "lock"]),
+      runTest "flake check takes one flake, and no flag of another command" $
+        assertEqual
+          "refused"
+          [Left "unknown flake check flag: --json", Left "flake check takes one FLAKE, not two"]
+          (map parsed [["flake", "check", "--json"], ["flake", "check", ".", "."]])
     ]
   where
     flake = Cli.FromFlake ".#a^dev"
@@ -886,3 +912,243 @@ testFlakeLockCLI =
         LeadsTo (_, node) -> bytesToTextLossy <$> flakeRefToString ctx (nodeLocked node)
         Follows target -> pure ("-> " <> inputPathText target)
     ctx = InputContext (parseFeatures "flakes") hostPathRules TrustForgeArchives
+
+-- ---------------------------------------------------------------------------
+-- Checking the outputs
+-- ---------------------------------------------------------------------------
+
+-- | A flake whose outputs are given, with a function that builds with the
+-- shell given: of a name and a script, with the names of its outputs.
+outputsFlake :: Text -> Text -> Text
+outputsFlake shell outputs =
+  T.unlines
+    [ "{",
+      "  outputs = { self }:",
+      "    let",
+      "      system = \"" <> currentSystemStr <> "\";",
+      "      builds = name: outputs: script: derivation { inherit name system outputs; builder = " <> nixQuotedPath (T.unpack shell) <> "; args = [ \"-c\" script ]; };",
+      "      good = name: builds name [ \"out\" ] \"printf ${name} > $out\";",
+      "      bad = name: builds name [ \"out\" ] \"exit 3\";",
+      "    in " <> outputs <> ";",
+      "}"
+    ]
+
+-- | A line with the hash of each store path in it left out, since the shell
+-- the test runs decides it.
+withoutHashes :: Text -> Text
+withoutHashes line = case T.breakOn storeLead line of
+  (before, found)
+    | T.null found -> before
+    | otherwise -> before <> storeLead <> withoutHashes (T.drop (T.length storeLead + 33) found)
+  where
+    storeLead = "/nix/store/"
+
+-- | Commands on a flake, each with a name of its own, whose input is an archive
+-- a server has and the store lost once the flake was locked: the first run of
+-- each fetches it, the second asks the server for nothing, and every source in
+-- the store is one it holds.  The input is no flake, and is first needed by the
+-- outputs for its hash alone.  Reading a file of it would add it to the store.
+fetchesOnce :: FilePath -> Run -> [(FilePath, [String])] -> IO TestResult
+fetchesOnce root run commands = do
+  createDirectoryIfMissing True (root </> "served")
+  withCountedDirectoryServer (root </> "served") $ \base count -> do
+    endings <- for commands $ \(name, args) -> do
+      let named = T.pack name
+          ran arguments = (\(code, _, _) -> code) <$> run name "" arguments
+      BL.writeFile (root </> "served" </> (name <> ".tar")) (Tar.write [tarDir "leaf", tarFile "leaf/name" (BL.fromStrict (TE.encodeUtf8 named))])
+      createDirectoryIfMissing True (root </> name)
+      BS.writeFile (root </> name </> "flake.nix") . TE.encodeUtf8 $
+        "{ inputs.leaf = { url = \"" <> base <> "/" <> named <> ".tar\"; flake = false; }; outputs = { self, leaf }: { templates = if leaf.narHash == \"\" then 1 else { }; }; }"
+      locked <- ran ["flake", "lock"]
+      lost <- sources >>= \held -> ran (["store", "delete"] ++ held)
+      before <- count
+      first <- ran ("flake" : args)
+      between <- count
+      second <- ran ("flake" : args)
+      after <- count
+      pure (name, [locked, lost, first, second], between > before, after - between)
+    left <- sources
+    store <- openStore testLogger (StoreDir (root </> "store"))
+    held <- traverse (maybe (pure False) (isValid store) . parseStorePathBaseName . T.pack) left
+    closeStore store
+    pure $
+      assertEqual "runs" [(name, replicate 4 ExitSuccess, True, 0) | (name, _) <- commands] endings
+        `andThen` assertEqual "a flake's tree and its input's" True (length left >= 2)
+        `andThen` assertEqual "held" [] [source | (source, False) <- zip left held]
+  where
+    sources = filter ("-source" `isSuffixOf`) <$> Dir.listDirectory (root </> "store")
+
+-- | @flake check@: what it says of outputs, which checks it builds and in
+-- what order, and what it prints and links.
+testFlakeCheckCLI :: IO [Bool]
+testFlakeCheckCLI = withTestShell $ \shell -> do
+  let flake name outputs = (name, [("flake.nix", outputsFlake shell outputs)])
+      checks set = "{ checks.${system} = " <> set <> "; }"
+  withFlakes
+    "flake-check"
+    [ flake "passing" "{ checks.${system}.a = good \"passes\"; packages.a-b.left = 1; }",
+      flake "failing" (checks "{ a = bad \"first\"; b = bad \"second\"; }"),
+      flake "below" (checks "{ a = builds \"above\" [ \"out\" ] \"cat ${bad \"below\"} > $out\"; }"),
+      flake "pair" (checks "{ a = builds \"pair\" [ \"out\" \"dev\" ] \"printf out > $out; printf dev > $dev\"; b = good \"single\"; }"),
+      flake "wrong" "{ checks.${system}.a = 1; overlays.a = 1; }",
+      flake "importing" "{ packages.${system}.a = derivation { name = \"x${toString (import (good \"1\"))}\"; inherit system; builder = \"/none\"; }; hydraJobs = { }; }",
+      flake "jobs" importingJob,
+      ("allowing", [("flake.nix", T.replace "{\n  outputs" "{\n  nixConfig.allow-import-from-derivation = true;\n  outputs" (outputsFlake shell importingJob))]),
+      flake "choosing" "(if import (good \"3\") == 3 then { overlays.default = final: prev: { }; } else { })",
+      flake "unheld" (checks "{ a = { type = \"derivation\"; name = \"n\"; drvPath = \"/nix/store/00000000000000000000000000000000-absent.drv\"; }; }"),
+      flake "cached" (checks "{ a = good \"cached\"; b = good \"cached-too\"; }"),
+      flake "packaged" "{ packages.${system}.a = good \"packaged\"; }",
+      ("searching", [("flake.nix", searchingFlake), ("found.nix", foundTemplate)]),
+      ("leaf", [("flake.nix", "{ outputs = { self }: { }; }")])
+    ]
+    $ \root run -> do
+      links <- symlinksAvailable
+      let check name args = (\(code, out, err) -> (code, map withoutHashes out, map withoutHashes err)) <$> run name "" (["flake", "check"] ++ args)
+          onSystem = T.replace "SYSTEM" currentSystemStr
+          evaluated output name = [onSystem ("checking derivation checks.SYSTEM." <> output <> "..."), "derivation evaluated to /nix/store/" <> name <> ".drv"]
+          cannotBuild name reason = ["Cannot build '/nix/store/" <> name <> ".drv'.", "       " <> reason, "       Output paths:", "         /nix/store/" <> name]
+          failed lead name reason = case cannotBuild name reason of
+            first : rest -> (lead <> first) : rest
+            [] -> []
+          attribute output name = onSystem ("error: failed to build attribute 'checks.SYSTEM." <> output <> "', build of '/nix/store/" <> name <> ".drv^*' failed: ")
+          building name = "building '/nix/store/" <> name <> ".drv'..."
+          opening = ["evaluating flake...", "checking flake output 'checks'..."]
+          same (code, out, err) = (code, out, map (T.replace "\\" "/") err)
+          comes label name args = comesTo label (same <$> check name args)
+          runs (code, out, err) = (code, out, filter ("running " `T.isPrefixOf`) err)
+      sequence $
+        [ runTestM "a check is built, and found built the next time, and what was left out is said at the end" $ do
+            (code, out, err) <- check "passing" []
+            again <- check "passing" []
+            pure $
+              assertEqual "first" (ExitSuccess, [], []) (code, out, filter (`notElem` err) (evaluated "a" "passes" ++ ["running 1 flake checks...", building "passes", "all checks passed!"]))
+                `andThen` assertEqual "end" ["all checks passed!", "warning: The check omitted these incompatible systems: a-b", "Use '--all-systems' to check all."] (reverse (take 3 (reverse err)))
+                `andThen` assertEqual "again" (ExitSuccess, [], ["running 0 flake checks..."]) (runs again),
+          comes "the first check that fails ends the command, with status 1" "failing" [] (ExitFailure 1, [], opening ++ evaluated "a" "first" ++ evaluated "b" "second" ++ ["running 2 flake checks...", building "first"] ++ failed (attribute "a" "first") "first" (exitedReason 3)),
+          runTestM "with --keep-going each is built and reported" $ do
+            (code, out, err) <- check "failing" ["--keep-going"]
+            pure $
+              assertEqual "status" (ExitFailure 1, []) (code, out)
+                `andThen` assertEqual "built" [building "first", building "second"] (filter ("building " `T.isPrefixOf`) err)
+                `andThen` assertEqual "reported" (Set.fromList [attribute "a" "first" <> "Cannot build '/nix/store/first.drv'.", attribute "b" "second" <> "Cannot build '/nix/store/second.drv'."]) (Set.fromList (filter ("error: failed to build" `T.isPrefixOf`) err))
+                `andThen` assertEqual "end" ["error: some errors were encountered during the evaluation"] (take 1 (reverse err)),
+          runTestM "an input that fails is reported at once and at the end, and the check that needs it with it" $ do
+            (code, out, err) <- check "below" ["--keep-going"]
+            let reason = exitedReason 3
+                reports = Set.fromList [failed (attribute "a" "above") "above" "Reason: 1 dependency failed.", failed "error: build of '/nix/store/below.drv^*' failed: " "below" reason]
+                expected = opening ++ evaluated "a" "above" ++ ["running 2 flake checks...", building "below"] ++ failed "error: " "below" reason
+            pure $
+              assertEqual "status" (ExitFailure 1, []) (code, out)
+                `andThen` assertEqual "before" expected (take (length expected) err)
+                `andThen` assertEqual "reports" reports (Set.fromList (chunksOf 4 (take 8 (drop (length expected) err)))),
+          comes "without it the input alone is reported" "below" [] (ExitFailure 1, [], opening ++ evaluated "a" "above" ++ ["running 2 flake checks...", building "below"] ++ failed "error: build of '/nix/store/below.drv^*' failed: " "below" (exitedReason 3)),
+          runTestM "an output that is wrong is reported before anything is built, and --keep-going reports each" $ do
+            stopped <- check "wrong" ["--no-build"]
+            (code, _, err) <- check "wrong" ["--no-build", "--keep-going"]
+            let messages (_, _, said) = filter (\line -> "is not a derivation" `T.isInfixOf` line || "is not a function" `T.isInfixOf` line || "drvPath" `T.isInfixOf` line || "some errors" `T.isInfixOf` line) said
+            pure $
+              assertEqual "stopped" [onSystem "       error: flake attribute 'checks.SYSTEM.a' is not a derivation"] (messages stopped)
+                `andThen` assertEqual "status" (ExitFailure 1) code
+                `andThen` assertEqual "each" [onSystem "       error: flake attribute 'checks.SYSTEM.a' is not a derivation", onSystem "error: 'checks.SYSTEM.drvPath' does not exist", "       error: overlay is not a function, but an integer instead", "error: some errors were encountered during the evaluation"] (messages (code, [], err)),
+          runTestM "an import from derivation is built, but not under --no-build, which writes no derivation" $ do
+            -- Before the other, which leaves the derivation in the store.
+            (left, _, err) <- check "importing" ["--no-build"]
+            (code, _, _) <- check "importing" []
+            pure (assertEqual "left" (ExitFailure 1, ["       error: path '/nix/store/1.drv' is not valid"]) (left, take 1 (reverse err)) `andThen` assertEqual "built" ExitSuccess code),
+          runTestM "Hydra's jobs import from no derivation, unless a setting of the user or one taken from the flake says that they may" $ do
+            let jobs name config args = (\(code, _, err) -> (code, any ("because the option 'allow-import-from-derivation' is disabled" `T.isSuffixOf`) err)) <$> run name config (["flake", "check"] ++ args)
+            left <- jobs "jobs" "" []
+            set <- jobs "jobs" "allow-import-from-derivation = true\n" []
+            untaken <- jobs "allowing" "" ["--no-accept-flake-config"]
+            taken <- jobs "allowing" "" ["--accept-flake-config"]
+            pure (assertEqual "endings" [(ExitFailure 1, True), (ExitSuccess, False), (ExitFailure 1, True), (ExitSuccess, False)] [left, set, untaken, taken]),
+          runTestM "under --no-build the outputs themselves import from no derivation, unless a setting says that they may" $ do
+            let choosing config args = (\(code, _, err) -> (code, any ("because the option 'allow-import-from-derivation' is disabled" `T.isSuffixOf`) err)) <$> run "choosing" config (["flake", "check"] ++ args)
+            built <- choosing "" []
+            -- The store holds the derivation by now.
+            left <- choosing "" ["--no-build"]
+            set <- choosing "allow-import-from-derivation = true\n" ["--no-build"]
+            pure (assertEqual "endings" [(ExitSuccess, False), (ExitFailure 1, True), (ExitSuccess, False)] [built, left, set]),
+          runTestM "a check whose derivation the store does not hold is not built" $ do
+            (code, _, err) <- check "unheld" []
+            (asked, _, why) <- check "unheld" ["--print-out-paths"]
+            pure $
+              assertEqual "ending" (ExitSuccess, True) (code, "running 0 flake checks..." `elem` err)
+                `andThen` assertEqual "asked for its paths" (ExitFailure 1, True) (asked, any ("/nix/store/absent.drv" `T.isInfixOf`) why),
+          runTestM "a derivation that is checked and not built is in the store" $ do
+            (code, _, err) <- run "packaged" "" ["flake", "check"]
+            let named = mapMaybe (T.stripPrefix "derivation evaluated to /nix/store/") err
+            written <- traverse (doesFileExist . (\name -> root </> "store" </> T.unpack name)) named
+            pure (assertEqual "written" (ExitSuccess, [True]) (code, written)),
+          runTestM "what a check fetched is in the store, and a second one asks for nothing" $
+            fetchesOnce root run [("checked", ["check"]), ("checked-only", ["check", "--no-build"])],
+          runTestM "an impure check finds what the command line and the configuration put on the search path" $ do
+            let found = "found=" <> (root </> "searching" </> "found.nix")
+                ending config args = (\(code, _, err) -> (code, any ("cannot look up '<found>' in pure evaluation mode" `T.isInfixOf`) err)) <$> run "searching" config (["flake", "check"] ++ args)
+            flagged <- ending "" ["--impure", "-I", found]
+            configured <- ending ("nix-path = " <> found <> "\n") ["--impure"]
+            purely <- ending "" ["-I", found]
+            pure (assertEqual "endings" [(ExitSuccess, False), (ExitSuccess, False), (ExitFailure 1, True)] [flagged, configured, purely]),
+          runTestM "a check locks an input that is not locked, and writes the lock file unless a flag says otherwise" $ do
+            createDirectoryIfMissing True (root </> "taking")
+            BS.writeFile (root </> "taking" </> "flake.nix") (TE.encodeUtf8 ("{ inputs.leaf.url = \"path:" <> urlPathOf (root </> "leaf") <> "\"; outputs = { self, leaf }: { overlays.default = final: prev: { }; }; }"))
+            let ending args = do
+                  (code, _, err) <- check "taking" args
+                  written <- doesFileExist (root </> "taking" </> "flake.lock")
+                  pure (code, any ("requires lock file changes but they're not allowed due to '--no-update-lock-file'" `T.isInfixOf`) err, written)
+            endings <- traverse ending [["--no-write-lock-file"], ["--no-update-lock-file"], ["--override-input", "leaf", "../passing"], []]
+            pure (assertEqual "endings" [(ExitSuccess, False, False), (ExitFailure 1, True, False), (ExitSuccess, False, False), (ExitSuccess, False, True)] endings),
+          runTestM "what a cache has is neither built nor downloaded, unless its paths are asked for" $ do
+            let cache = root </> "cache"
+                cached args = run "cached" ("substituters = " <> T.unpack (fileUrlOf cache) <> "\nrequire-sigs = false\n") (["flake", "check"] ++ args)
+                counted (code, _, err) = (code, filter (\line -> any (`T.isPrefixOf` line) ["running ", "building "]) err)
+            (_, key, _) <- run "cached" "" ["key", "generate-secret", "--key-name", "flake-check-1"]
+            BS.writeFile (root </> "key") (TE.encodeUtf8 (T.concat key))
+            (_, made, _) <- run "cached" "" ["flake", "check", "--print-out-paths"]
+            let outputs = map T.unpack made
+                names = map takeFileName outputs
+                ran args = (\(code, _, _) -> code) <$> run "cached" "" args
+                removed = ran (["store", "delete"] ++ names)
+            pushed <- ran (["push", "--cache", T.unpack (fileUrlOf cache), "--secret-key-file", root </> "key"] ++ names)
+            deleted <- removed
+            left <- cached []
+            fetchedYet <- traverse Dir.doesPathExist outputs
+            asked <- cached ["--print-out-paths"]
+            fetched <- traverse Dir.doesPathExist outputs
+            -- What the cache sends is no longer what it says it has.
+            deletedAgain <- removed
+            archives <- Dir.listDirectory (cache </> "nar")
+            for_ archives $ \archive -> BS.writeFile (cache </> "nar" </> archive) "broken"
+            (failedCode, _, first) <- cached ["--print-out-paths"]
+            (keptCode, _, both) <- cached ["--print-out-paths", "--keep-going"]
+            let blamed err = [attributeName | line <- err, attributeName <- ["a", "b"], onSystem ("error: failed to build attribute 'checks.SYSTEM." <> attributeName <> "', build of '/nix/store/") `T.isPrefixOf` line]
+            pure $
+              assertEqual "moved" (2, replicate 3 ExitSuccess) (length names, [pushed, deleted, deletedAgain])
+                `andThen` assertEqual "left" ((ExitSuccess, ["running 0 flake checks..."]), [False, False]) (counted left, fetchedYet)
+                `andThen` assertEqual "asked" ((ExitSuccess, ["running 0 flake checks..."]), [True, True]) (counted asked, fetched)
+                `andThen` assertEqual "a fetch that fails" (ExitFailure 1, 1) (failedCode, length (blamed first))
+                `andThen` assertEqual "with --keep-going" (ExitFailure 1, ["a", "b"]) (keptCode, sort (blamed both)),
+          runTestM "the paths of a check's outputs are printed in the order of their names" $ do
+            (code, out, _) <- check "pair" ["--print-out-paths"]
+            let printed = map (T.drop 33 . T.pack . takeFileName . T.unpack) out
+            pure (assertEqual "printed" (ExitSuccess, True) (code, printed `elem` [["pair-dev", "pair", "single"], ["single", "pair-dev", "pair"]]))
+        ]
+          ++ [ runTestM "the outputs of each check are printed and linked in one order" $ do
+                 (code, out, _) <- check "pair" ["--print-out-paths", "--out-link", "r"]
+                 names <- filter ("r" `isPrefixOf`) <$> Dir.listDirectory (root </> "pair")
+                 leads <- traverse (\name -> (,) name . drop 33 . takeFileName <$> Dir.getSymbolicLinkTarget (root </> "pair" </> name)) (sort names)
+                 let printed = map (T.pack . takeFileName . T.unpack) out
+                     pairFirst = [("r", "pair"), ("r-1", "single"), ("r-dev", "pair-dev")]
+                     singleFirst = [("r", "single"), ("r-1", "pair"), ("r-1-dev", "pair-dev")]
+                 pure $
+                   assertEqual "status" ExitSuccess code
+                     `andThen` assertEqual "one order" True ((map (T.drop 33) printed, leads) `elem` [(["pair-dev", "pair", "single"], pairFirst), (["single", "pair-dev", "pair"], singleFirst)])
+             | links
+             ]
+  where
+    searchingFlake = "{ outputs = { self }: { templates = import <found>; }; }"
+    foundTemplate = "{ t = { path = ./.; description = \"found\"; }; }"
+    importingJob = "{ hydraJobs.a = derivation { name = \"x${toString (import (good \"2\"))}\"; inherit system; builder = \"/none\"; }; }"
+    chunksOf size items = case splitAt size items of
+      (_, []) -> [items | not (null items)]
+      (chunk, rest) -> chunk : chunksOf size rest
