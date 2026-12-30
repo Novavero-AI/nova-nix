@@ -34,13 +34,13 @@ import Data.Version (Version)
 import Nix.Cli.Exchange (Install (..), Steps (..), binFolder, copyRelease, posixInstallName, programAt, programEntry, putWholeAgain, replaceRelease)
 import Nix.Cli.Release (saysRelease)
 import Nix.Cli.Self.Plan (EncryptAsked, Place (..), Scope (..), StorePart (..))
-import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, kindAt, kindOf, leftAsItWas, letGoFolder, placeAt, putStartup, readStartup, runStorePart, statusAt, strayNotes, unclaimedRoot)
+import Nix.Cli.Self.Posix (CommonPlaces (..), asRoot, attempt, commonPlaces, holdFolder, kindAt, kindOf, leftAsItWas, letGoFolder, ownHome, placeAt, putStartup, readStartup, runStorePart, statusAt, unclaimedRoot)
 import Nix.Cli.Self.Posix.InstallPlan (Flaw (..), Found (..), InstallFound (..), Node (..), Position (..), Refusal (..), Step (..), StoreFound (..), flawOf, groupIsPrivate, pathFolders, refusalText)
 import Nix.Cli.Self.Posix.Plan (insideStore)
 import qualified Nix.Cli.Self.Posix.Volume as Volume
 import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import Nix.Cli.Self.Run (Machine (..))
-import Nix.Cli.Self.StartupFile (StartupFile (..), Written (..), withInstallerLine)
+import Nix.Cli.Self.StartupFile (StartupFile (..), Written (..), installerLines, strayNotes, withInstallerLine)
 import Nix.Store.Path (StoreDir (..))
 import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..))
@@ -152,7 +152,7 @@ look :: Places -> IO Found
 look places = do
   let common = placeCommon places
       nixRoot = takeDirectory (placeStoreDir common)
-  homeStatus <- try (Posix.getFileStatus (placeHome common))
+  ownsHome <- ownHome common
   -- What is in a folder that the user may not enter is told by none of the
   -- looks below.
   there <- kindAt nixRoot
@@ -165,7 +165,7 @@ look places = do
   pure
     Found
       { foundHome = placeHome common,
-        foundOwnHome = either (\(_ :: IOException) -> True) ((== placeUser common) . Posix.fileOwner) homeStatus,
+        foundOwnHome = ownsHome,
         foundEveryUser = everyUser,
         foundStoreDir = placeStoreDir common,
         foundStore = store,
@@ -279,7 +279,7 @@ lookInstall places = do
         Left why -> pure (file, False, [why <> byHand places])
         Right found -> do
           let bytes = fromMaybe BS.empty found
-          pure (file, withInstallerLine dialect bytes /= bytes, strayNotes file bytes)
+          pure (file, withInstallerLine dialect bytes /= bytes, strayNotes (installerLines dialect) path bytes)
 
 -- | What to add to what is said of a startup file that is left.
 byHand :: Places -> Text

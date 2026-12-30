@@ -14,7 +14,10 @@ module Nix.Cli.Daemon.Posix
     Accounts (..),
     thisMachine,
     lookAt,
+    lookAround,
+    walkToGive,
     lookToInstall,
+    openToOthers,
     perform,
   )
 where
@@ -82,18 +85,21 @@ thisMachine say
 lookAt :: Places -> Word32 -> IO Found
 lookAt places ownerId = do
   found <- lookAround places ownerId
-  case (foundOwner found, foundNix found) of
-    (Just owner, Just _)
-      | installTraces found,
-        null (foundLinks found),
-        null (foundMounts found) -> do
-          there <- isJust <$> statusAt (storeIn (foundNixPath found))
-          if there
-            then do
-              (survey, _) <- surveyTrees places (handBackTrees places owner)
-              pure found {foundSurvey = survey}
-            else pure found
-    _ -> pure found
+  if installTraces found then walkToGive places found else pure found
+
+-- | Survey the store as it is handed back, where it is there and can be.
+walkToGive :: Places -> Found -> IO Found
+walkToGive places found = case (foundOwner found, foundNix found) of
+  (Just owner, Just _)
+    | null (foundLinks found),
+      null (foundMounts found) -> do
+        there <- isJust <$> statusAt (storeIn (foundNixPath found))
+        if there
+          then do
+            (survey, _) <- surveyTrees places (handBackTrees places owner)
+            pure found {foundSurvey = survey}
+          else pure found
+  _ -> pure found
 
 -- | What a look finds for an install, given the id of the user whose store
 -- may be taken, the program the daemon is to run, and @build-users-group@ as
@@ -240,7 +246,8 @@ openToOthers places taking path = from 0 (splitDirectories path)
     -- The most links a system follows on the way to one file.
     mostLinks = 40
 
--- | What both commands look at.  The store is not walked.
+-- | What every command of an install for every user looks at.  The store is
+-- not walked.
 lookAround :: Places -> Word32 -> IO Found
 lookAround places ownerId = do
   let nix = placeNix places

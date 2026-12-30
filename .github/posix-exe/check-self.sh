@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Check nova-nix self install and self uninstall for one user on Linux and
 # macOS, from a release made of a release tree, over nothing and over an install
-# of the installer's script.  With sudo it makes and removes /nix, which on
-# macOS is an APFS volume, and on Linux it installs zsh, fish and the sandbox's
-# programs with apt, so it runs on a machine that is thrown away and that has no
+# of the installer's script, and self uninstall --daemon over an install for
+# every user of that script.  With sudo it makes and removes /nix, which on
+# macOS is an APFS volume, the build users and the daemon's service, and on
+# Linux it installs zsh, fish and the sandbox's programs with apt, so it runs on
+# a machine that is thrown away, that has systemd or launchd and that has no
 # /nix.
 #
 # Usage: .github/posix-exe/check-self.sh RELEASE
@@ -127,13 +129,20 @@ labelled_volumes() {
   diskutil apfs list | grep -c 'nova-nix Store' || true
 }
 
-# /nix is the user's, and on macOS a volume that is mounted again at boot.
-nix_is_ours() {
+# /nix is the user's, and on macOS a volume.
+nix_is_the_users() {
   if [ "$os" = Linux ]; then
     [ "$(stat -c '%u %a' /nix)" = "$(id -u) 755" ] || fail "/nix is not this user's with mode 755"
   else
     [ "$(stat -f '%u %Lp' /nix)" = "$(id -u) 755" ] || fail "/nix is not this user's with mode 755"
     [ "$(volume_field /nix VolumeName)" = 'nova-nix Store' ] || fail "the store's volume is not mounted at /nix"
+  fi
+}
+
+# The same, and on macOS mounted again at boot as self install has it.
+nix_is_ours() {
+  nix_is_the_users
+  if [ "$os" = Darwin ]; then
     [ "$(grep -c ' /nix apfs rw,noatime,noauto,nobrowse,nosuid,owners$' /etc/fstab)" = 1 ] || fail "fstab does not name the volume"
     sudo launchctl print "system/$label" >/dev/null || fail "the boot job is not loaded"
     [ -x "$support/nova-nix-mount" ] || fail "the boot job has no script"
@@ -300,6 +309,78 @@ check_encryption() {
   store_gone
 }
 
+# The startup files of the system that the script writes to on an install for
+# every user, and the program it installs.
+system_startup=(/etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zshrc /etc/profile.d/nova-nix.sh
+  /etc/paths.d/nova-nix /etc/fish/conf.d/nova-nix.fish /usr/local/etc/fish/conf.d/nova-nix.fish
+  /opt/homebrew/etc/fish/conf.d/nova-nix.fish /opt/local/etc/fish/conf.d/nova-nix.fish)
+daemon_program=/nix/var/nova-nix/bin/nova-nix
+
+# Each startup file, of the system and of the user, with the sum of its bytes,
+# or as not there.
+all_startup() {
+  local file
+  for file in "${system_startup[@]}" "${startup[@]/#/$HOME/}" "$HOME/.zshenv" "$HOME/.zprofile" "$ZDOTDIR/.zprofile" "$fish_file"; do
+    if [ -e "$file" ]; then
+      echo "$file $(cksum <"$file")"
+    else
+      echo "$file is not there"
+    fi
+  done
+}
+
+# Fail, printing the files that differ, unless every startup file is as the
+# listing given says.
+startup_unchanged() {
+  local now
+  now=$(all_startup)
+  [ "$1" = "$now" ] || fail "a startup file is not as it was before the install: $(diff <(echo "$1") <(echo "$now"))"
+}
+
+# Nothing of the daemon or its program is left.
+daemon_gone() {
+  [ ! -e "$every_user" ] || fail "$every_user is still there"
+  [ ! -e /nix/var/nova-nix ] || fail "the daemon's program is still there"
+  if [ "$os" = Linux ]; then
+    ! getent group nixbld >/dev/null || fail "the group nixbld is still there"
+  else
+    ! dscl . -read /Groups/nixbld >/dev/null 2>&1 || fail "the group nixbld is still there"
+  fi
+}
+
+# An install for every user of the script's, removed by the program it
+# installed, once keeping the store and once with it.
+check_daemon() {
+  local files copies
+  # The script has root read the release.
+  chmod 0755 "$work"
+  # The user has a store and a profile already, which the install takes over.
+  install_and_build
+  "$nova_nix" self uninstall --yes
+  files=$(all_startup)
+
+  sh "$work/install.sh" --daemon --from "$work/from"
+  [ "$files" != "$(all_startup)" ] || fail "the installer wrote no startup file"
+  "$daemon_program" self uninstall --daemon --dry-run
+  [ -e "$every_user" ] && [ -x "$daemon_program" ] || fail "a dry run removed the install"
+  "$daemon_program" self uninstall --daemon --yes
+  daemon_gone
+  nix_is_the_users
+  [ -x "$HOME/.nix-profile/bin/checked" ] || fail "the store or the profile is gone"
+  startup_unchanged "$files"
+
+  sh "$work/install.sh" --daemon --from "$work/from"
+  "$daemon_program" self uninstall --daemon --remove-store --yes
+  daemon_gone
+  store_gone
+  startup_unchanged "$files"
+  [ ! -L "$HOME/.nix-profile" ] || fail "$HOME/.nix-profile is still there"
+  if [ "$os" = Darwin ]; then
+    copies=$(sudo find -H "${TMPDIR:-/tmp}" /private/var/root -maxdepth 1 -name 'nova-nix-uninstall.*')
+    [ -z "$copies" ] || fail "a copy of the program is left: $copies"
+  fi
+}
+
 # Over nothing, from the unpacked release.
 "$release_program" self install --yes
 nix_is_ours
@@ -346,6 +427,9 @@ install_and_build
 before=$(snapshot)
 "$nova_nix" self uninstall --remove-store --dry-run
 [ "$before" = "$(snapshot)" ] || fail "a dry run changed something"
+"$nova_nix" self uninstall --daemon --remove-store --yes
+[ "$before" = "$(snapshot)" ] || fail "an uninstall for every user changed one user's install"
+[ -x "$HOME/.nix-profile/bin/checked" ] || fail "an uninstall for every user took one user's store or profile"
 
 # Its file alone says there is an install for every user, whose store this is.
 sudo mkdir -p "$(dirname "$every_user")"
@@ -403,3 +487,5 @@ if [ "$os" = Darwin ]; then
   check_encryption
   startup_as_before
 fi
+
+check_daemon

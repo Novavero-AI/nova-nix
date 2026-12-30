@@ -11,6 +11,12 @@ module Nix.Cli.Self.Posix
     Places (..),
     machineAt,
 
+    -- * What @self uninstall --daemon@ does too ("Nix.Cli.Self.Posix.Daemon")
+    thisPlaces,
+    userState,
+    takeOutLines,
+    runAsRoot,
+
     -- * What an install does too ("Nix.Cli.Self.Posix.Install")
     CommonPlaces (..),
     commonPlaces,
@@ -23,9 +29,9 @@ module Nix.Cli.Self.Posix
     kindOf,
     kindAt,
     placeAt,
+    ownHome,
     unclaimedRoot,
     readStartup,
-    strayNotes,
     putStartup,
     leftAsItWas,
   )
@@ -45,7 +51,6 @@ import Data.Maybe (isJust, isNothing)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Nix.Cli.Exchange (binFolder, lockName, nextName, posixInstallName, programEntry)
 import Nix.Cli.Self.Plan (Place (..), StoreFate (..), StorePart (..), storePartArguments, storePartFailed)
 import Nix.Cli.Self.Posix.Files (attempt, kindAt, kindOf, renameOver, statusAt)
@@ -53,7 +58,7 @@ import Nix.Cli.Self.Posix.Plan
 import qualified Nix.Cli.Self.Posix.Volume as Volume
 import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import Nix.Cli.Self.Run (Machine (..))
-import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), ZshReads (..), lineMark, startupFiles, strayLines, withoutInstallerLines)
+import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), ZshReads (..), installerLines, startupFiles, strayNotes, withoutInstallerLines, withoutLines)
 import Nix.Cli.Self.UserState (UserState (..), leftInPlace)
 import qualified Nix.Cli.Self.UserState as UserState
 import Nix.Fetch.CacheHome (cacheDirectory, fetchCacheDirectory, readCacheHome)
@@ -134,7 +139,11 @@ data Places = Places
 
 -- | This machine, given where to say what a step passes over or leaves.
 thisMachine :: (Text -> IO ()) -> IO (Either Text (Machine StoreFate Found Step))
-thisMachine say =
+thisMachine say = thisPlaces say >>= traverse (machineAt say)
+
+-- | The places of this machine, or why there are none.
+thisPlaces :: (Text -> IO ()) -> IO (Either Text Places)
+thisPlaces say =
   commonPlaces say >>= \case
     Left why -> pure (Left why)
     Right common -> do
@@ -149,9 +158,8 @@ thisMachine say =
           downloads <- folder (cacheDirectory cacheHome)
           profileHome <- folder (peHome environment)
           state <- folder (stateDirectory environment)
-          Right
-            <$> machineAt
-              say
+          pure $
+            Right
               Places
                 { placeCommon = common,
                   placeFetches = takeDirectory fetches,
@@ -171,13 +179,17 @@ asRoot common command arguments =
           else placeRun common "/usr/bin/sudo" (["--", command] <> arguments)
       )
 
--- | Have root do its part for the store's volume, and say why it was not done.
--- Where @sudo@ did not run it, the answer is the command for a person to run
--- as root another way.
+-- | Have root do its part for the store's volume ('runAsRoot').
 runStorePart :: CommonPlaces -> StorePart -> IO (Either Text ())
-runStorePart common part = do
+runStorePart common part = runAsRoot common (storePartArguments part (fromIntegral (placeUser common)))
+
+-- | Have the program do its part as root, through @sudo@ where the user is
+-- another, given the arguments, and say why it was not done.  Where @sudo@ did
+-- not run it, the answer is the command for a person to run as root another
+-- way.
+runAsRoot :: CommonPlaces -> [String] -> IO (Either Text ())
+runAsRoot common arguments = do
   let program = placeProgram common
-      arguments = storePartArguments part (fromIntegral (placeUser common))
   ran <- attempt (placeRun common "/usr/bin/sudo" (["--set-home", "--", program] <> arguments))
   pure $ case ran of
     Right ExitSuccess -> Right ()
@@ -222,11 +234,17 @@ installRoot places = placeHome (placeCommon places) </> posixInstallName
 -- Looking
 -- ---------------------------------------------------------------------------
 
+-- | Whether the home folder is not another account's, as it is under @su -m@.
+ownHome :: CommonPlaces -> IO Bool
+ownHome common =
+  either (\(_ :: IOException) -> True) ((== placeUser common) . Posix.fileOwner)
+    <$> try (Posix.getFileStatus (placeHome common))
+
 look :: Places -> StoreFate -> IO Found
 look places fate = do
   own <- placeAt (installRoot places)
   everyUser <- any isJust <$> traverse statusAt (placeEveryUser (placeCommon places))
-  homeStatus <- try (Posix.getFileStatus (placeHome (placeCommon places)))
+  ownsHome <- ownHome (placeCommon places)
   let removes = fate == RemoveStore
       store = placeStoreDir (placeCommon places)
   storeThere <- (== Just TreeDirectory) <$> kindAt store
@@ -243,7 +261,7 @@ look places fate = do
   pure
     Found
       { foundHome = placeHome (placeCommon places),
-        foundOwnHome = either (\(_ :: IOException) -> True) ((== placeUser (placeCommon places)) . Posix.fileOwner) homeStatus,
+        foundOwnHome = ownsHome,
         foundRoot = installRoot places,
         foundOwn = own,
         foundEveryUser = everyUser,
@@ -370,20 +388,13 @@ startupAt file@(StartupFile path dialect _) =
       -- The fish file holds the installer's lines alone, so an empty one is
       -- what a run that was cut short leaves.
       let ours = withoutInstallerLines dialect bytes /= bytes || dialect == Fish && BS.null bytes && not link
-      pure (file, ours, strayNotes file bytes)
+      pure (file, ours, strayNotes (installerLines dialect) path bytes)
 
 -- | What a startup file holds, where it is there, or why it cannot be read.
 readStartup :: FilePath -> IO (Either Text (Maybe ByteString))
 readStartup path =
   first (("Cannot read " <> T.pack path <> ": ") <>)
     <$> attempt (Dir.doesFileExist path >>= \there -> if there then Just <$> BS.readFile path else pure Nothing)
-
--- | A line each for what a startup file has that ends as the installer's lines
--- do and is none of them.
-strayNotes :: StartupFile -> ByteString -> [Text]
-strayNotes (StartupFile path dialect _) = map stray . strayLines dialect
-  where
-    stray line = T.pack path <> " keeps a line that ends with '" <> TE.decodeUtf8Lenient lineMark <> "' and is not the installer's: " <> TE.decodeUtf8Lenient line
 
 -- ---------------------------------------------------------------------------
 -- Performing
@@ -432,11 +443,9 @@ perform say places = \case
           unless removed $
             leftInPlace say root ("/bin/rmdir did not remove it" <> byHand root)
   RemoveUserState -> done (userState say places)
-  RemoveStartupLines (StartupFile path dialect _) -> done . leftAsItWas say path $ do
-    kept <- putStartup path (withoutInstallerLines dialect)
-    -- The fish file goes once nothing is left in it.
-    link <- (== Just TreeLink) <$> kindAt path
-    when (dialect == Fish && BS.null kept && not link) (Dir.removeFile path)
+  RemoveStartupLines (StartupFile path dialect _) ->
+    -- The fish file holds the installer's lines alone.
+    done (leftAsItWas say path (takeOutLines (dialect == Fish) (installerLines dialect) path))
   RemoveFiles root -> done $ do
     let bin = root </> binFolder
     kindAt bin >>= \case
@@ -459,6 +468,14 @@ perform say places = \case
       Right () -> pure ()
   where
     done = fmap Right
+
+-- | Take these lines out of a startup file, and where the file is one that
+-- goes once nothing is left in it, remove it then.
+takeOutLines :: Bool -> [ByteString] -> FilePath -> IO ()
+takeOutLines goes ours path = do
+  kept <- putStartup path (withoutLines ours)
+  link <- (== Just TreeLink) <$> kindAt path
+  when (goes && BS.null kept && not link) (Dir.removeFile path)
 
 -- | Do a thing to a startup file, and where that fails say that it is left.
 leftAsItWas :: (Text -> IO ()) -> FilePath -> IO () -> IO ()

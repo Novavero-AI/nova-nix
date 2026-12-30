@@ -5,6 +5,7 @@ module Test.DaemonTree
     writeNode,
     otherGroup,
     placesIn,
+    noAccounts,
     nodeAt,
   )
 where
@@ -40,6 +41,10 @@ otherGroup = do
   own <- User.getEffectiveGroupID
   groups <- User.getGroups
   pure (fromIntegral (case filter (/= own) groups of group : _ -> group; [] -> own))
+
+-- | The places on a machine with none of an install's accounts.
+noAccounts :: Places -> Places
+noAccounts places = places {placeAccounts = (placeAccounts places) {accountNamed = \_ -> pure Nothing, groupNamed = \_ -> pure Nothing}}
 
 -- | The places of a folder, and the programs run there, the last last.
 -- @userdel@ and @groupdel@ take from the accounts as they would.
