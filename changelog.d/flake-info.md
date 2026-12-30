@@ -1,0 +1,1 @@
+- **`nova-nix flake info` does what `flake metadata` does.** It warns that the name is deprecated, as `nix flake info` does.

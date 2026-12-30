@@ -28,6 +28,8 @@ data FlakeCommand
     FlakeShow !(Maybe String) !ShowFlags
   | -- | @flake metadata@: what is known of its tree and its inputs is told.
     FlakeMetadata !(Maybe String) !JsonFlags
+  | -- | @flake info@: the same, under a name that is deprecated.
+    FlakeInfo !(Maybe String) !JsonFlags
   | -- | @flake prefetch@: its tree is put into the store.
     FlakePrefetch !(Maybe String) !PrefetchFlags
   | -- | @flake archive@: its tree is, and those of its inputs.
@@ -49,6 +51,7 @@ flakeCommands =
     ("check", FlakeCheck Nothing defaultCheckFlags),
     ("show", FlakeShow Nothing defaultShowFlags),
     ("metadata", FlakeMetadata Nothing defaultJsonFlags),
+    ("info", FlakeInfo Nothing defaultJsonFlags),
     ("prefetch", FlakePrefetch Nothing defaultPrefetchFlags),
     ("archive", FlakeArchive Nothing defaultArchiveFlags),
     ("clone", FlakeClone Nothing Nothing),
@@ -66,6 +69,7 @@ flakeLocker command = case command of
   FlakeCheck _ _ -> Just UsesFlake
   FlakeShow _ _ -> Just UsesFlake
   FlakeMetadata _ _ -> Just UsesFlake
+  FlakeInfo _ _ -> Just UsesFlake
   FlakeArchive _ _ -> Just UsesFlake
   FlakePrefetch _ _ -> Nothing
   FlakeClone _ _ -> Nothing
@@ -83,6 +87,7 @@ evaluatesOutputs command = case command of
   FlakeInit _ -> True
   FlakeNew _ _ -> True
   FlakeMetadata _ _ -> False
+  FlakeInfo _ _ -> False
   FlakePrefetch _ _ -> False
   FlakeArchive _ _ -> False
   FlakeClone _ _ -> False
@@ -105,9 +110,8 @@ flakeArgument command argument rest = case command of
   FlakeShow given flags -> case showFlag argument of
     Just change -> Right (FlakeShow given (change flags), rest)
     Nothing -> operand "show" (`FlakeShow` flags) given
-  FlakeMetadata given flags -> case jsonFlag argument of
-    Just change -> Right (FlakeMetadata given (change flags), rest)
-    Nothing -> operand "metadata" (`FlakeMetadata` flags) given
+  FlakeMetadata given flags -> told "metadata" FlakeMetadata given flags
+  FlakeInfo given flags -> told "info" FlakeInfo given flags
   FlakePrefetch given flags -> own prefetchFlag (FlakePrefetch given) flags (operand "prefetch" (`FlakePrefetch` flags) given)
   FlakeArchive given flags -> own archiveFlag (FlakeArchive given) flags (operand "archive" (`FlakeArchive` flags) given)
   FlakeClone given to -> case destinationFlag (argument : rest) of
@@ -126,6 +130,10 @@ flakeArgument command argument rest = case command of
         | isJust to -> Left "flake new takes one DIRECTORY, not two"
         | otherwise -> Right (FlakeNew (Just argument) template, rest)
   where
+    -- What a command takes that has only the flags of JSON.
+    told word named given flags = case jsonFlag argument of
+      Just change -> Right (named given (change flags), rest)
+      Nothing -> operand word (`named` flags) given
     -- One of the flags a command has to itself, or what else it takes.
     own flag named flags other = maybe other (fmap (\(change, after) -> (named (change flags), after))) (flag (argument : rest))
     unknown word = Left ("unknown flake " ++ word ++ " flag: " ++ argument)
