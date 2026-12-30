@@ -302,6 +302,9 @@ checked](../architecture/windows.md#how-windows-is-checked)).
   is one entry, where upstream cuts every colon that does not follow a URL's
   scheme or `flake:`. An entry keeps the whitespace inside it too, where
   upstream cuts every entry at whitespace.
+- A flake reference that starts with a drive is a path, with either separator:
+  `C:/src/tool` as well as `C:\src\tool`. Upstream reads the `C` of the first as
+  a URL's scheme and refuses it.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 - A UTF-8 byte-order mark at the start of `nix.conf` is skipped. Upstream reads

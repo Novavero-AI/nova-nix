@@ -422,6 +422,7 @@ import Nix.Eval.Policy
     storeRootPrefix,
     symlinkedAncestor,
     uriAccess,
+    walkHostPath,
     walkPath,
     windowsLinkTargetJoins,
   )
@@ -18263,6 +18264,11 @@ testWalkPathRules = do
       -- Upstream's bound on the links followed in one path.
       walks "a chain of 1024 links is followed" PosixPaths (chained 1024) "/c/l1024/f" "/c/l0/f",
       runTest "a chain of 1025 links is refused" (assertEqual "loops" (Left "loops") (walkOver PosixPaths (chained 1025) "/c/l1025/f" :: Either Text BS.ByteString)),
+      runTest "a chain of 1023 links is followed in a path of the host's own, and one of 1024 refused" $
+        assertEqual
+          "reached"
+          [Just "/c/l0/f", Nothing]
+          [runIdentity (walkHostPath PosixPaths (Identity . (`Map.lookup` Map.fromList (chained count))) ("/c/l" <> BS8.pack (show count) <> "/f")) | count <- [1023, 1024]],
       -- An allowed path is text, so a component with no UTF-8 reading
       -- matches none: a path through one is allowed where a prefix
       -- before it is.

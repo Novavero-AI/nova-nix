@@ -1,12 +1,16 @@
+{-# LANGUAGE LambdaCase #-}
+
 -- | Flake references as upstream reads and writes them (flakeref.cc at
 -- 2.36.0): an input and the subdirectory of its tree that holds the
 -- flake, read from a URL-like string with an optional @#fragment@, from
 -- attributes, and back to a string.
 --
 -- A string is read in upstream's order: first as a flake ID
--- (@nixpkgs\/branch#attr@), then as a URL, then as a path.  The path form
--- here is the one with no base directory, as @builtins.parseFlakeRef@
--- reads it, where a path must be absolute.
+-- (@nixpkgs\/branch#attr@), then as a URL, then as a path; but on Windows
+-- one that starts with a drive is a path at once ('refSpelling').  The path
+-- form here is the one with no base directory, as @builtins.parseFlakeRef@
+-- reads it, where a path must be absolute.  "Nix.Flake.Directory" reads a
+-- reference against a directory, as a command does.
 module Nix.Flake.Ref
   ( -- * References
     FlakeRef (..),
@@ -17,18 +21,29 @@ module Nix.Flake.Ref
     flakeRefFromAttrs,
     flakeRefAttrs,
     flakeRefToString,
+
+    -- * How a reference is spelled
+    RefSpelling (..),
+    PathSpelling (..),
+    refSpelling,
+    pathSpellingUrl,
+    flakeRefFromUrl,
+    dirParam,
   )
 where
 
-import Control.Monad (guard)
+import Control.Monad (guard, when)
 import Control.Monad.Writer.Strict (tell)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
+import Nix.Eval.CanonPath (driveDesignatorLength)
+import Nix.Eval.Policy (PathRules (..), isDriveBytes)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeStrAttr)
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputToUrlString)
 import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), bytesToTextLossy, decodeQuery, emptyAuthority, isAbsoluteHostPath, parseUrl, pathToUrlPath, percentDecode, refuse, runChecked)
@@ -43,21 +58,20 @@ data FlakeRef = FlakeRef
 
 -- | Read a flake reference and its fragment, as upstream's
 -- @parseFlakeRefWithFragment@ reads one given no base directory: as a
--- flake ID, else as a URL, else as an absolute path.  A string that is
--- not a URL by the grammar is read as a path; one that is a URL but no
--- input is refused as the input refuses it.  A reference to a flake
+-- flake ID, else as a URL, else as an absolute path ('refSpelling').  A
+-- string that is not a URL by the grammar is read as a path, and so is one
+-- that starts with a drive on Windows; any other that is a URL but no input
+-- is refused as the input refuses it.  A reference to a flake
 -- must name a tree ('RequireTree', upstream's @isFlake@), so that a
 -- plain @file:@ URL names a tarball; a search path entry's may name a
 -- file ('AllowFile').
 parseFlakeRefWithFragment :: InputContext -> TreeRequirement -> ByteString -> Checked (FlakeRef, ByteString)
-parseFlakeRefWithFragment ctx tree ref = case flakeIdParts ref of
-  Just (idPart, fragment) -> do
-    input <- inputFromUrl ctx tree (ParsedUrl "flake" Nothing (BC.split '/' idPart) Map.empty BS.empty)
-    (,) (FlakeRef input BS.empty) <$> percentDecode fragment
-  Nothing -> do
-    let (asUrl, warnings) = runChecked (parseUrl Lenient ref)
-    tell warnings
-    either (const (pathFlakeRef ctx tree ref)) (fromParsedUrl ctx tree) asUrl
+parseFlakeRefWithFragment ctx tree ref =
+  refSpelling (icPathRules ctx) ref >>= \case
+    SpelledUrl url -> flakeRefFromUrl ctx tree url
+    SpelledPath spelled
+      | isAbsoluteHostPath (icPathRules ctx) (spelledPath spelled) -> flakeRefFromUrl ctx tree (pathSpellingUrl (icPathRules ctx) spelled)
+      | otherwise -> refuse ("flake reference '" <> bytesToTextLossy ref <> "' is not an absolute path")
 
 -- | Read a flake reference that has no fragment.
 parseFlakeRef :: InputContext -> TreeRequirement -> ByteString -> Checked FlakeRef
@@ -69,33 +83,59 @@ parseFlakeRef ctx tree ref = do
 
 -- | A flake reference from a URL: its @dir@ parameter the subdirectory,
 -- and its fragment returned beside it.
-fromParsedUrl :: InputContext -> TreeRequirement -> ParsedUrl -> Checked (FlakeRef, ByteString)
-fromParsedUrl ctx tree url = do
+flakeRefFromUrl :: InputContext -> TreeRequirement -> ParsedUrl -> Checked (FlakeRef, ByteString)
+flakeRefFromUrl ctx tree url = do
   let subdir = Map.findWithDefault BS.empty dirParam (urlQuery url)
   input <- inputFromUrl ctx tree url {urlQuery = Map.delete dirParam (urlQuery url), urlFragment = BS.empty}
   pure (FlakeRef input subdir, urlFragment url)
 
--- | A path flake reference, as upstream reads one with no base
--- directory: the path up to the first @?@ or @#@, the query up to the
--- next @#@, read leniently, and the fragment, decoded.  The path must be
--- absolute.
-pathFlakeRef :: InputContext -> TreeRequirement -> ByteString -> Checked (FlakeRef, ByteString)
-pathFlakeRef ctx tree ref = do
-  let (path, afterPath) = BC.break (`elem` ("?#" :: String)) ref
-      (queryPart, fragmentPart) = case BC.stripPrefix "?" afterPath of
-        Just afterMark -> BC.break (== '#') afterMark
-        Nothing -> (BS.empty, afterPath)
-      fragment = BS.drop 1 fragmentPart
-  -- The fragment is @.*@ in upstream's pattern, which matches no line
-  -- break.
-  if BC.any (`elem` ("\n\r" :: String)) fragment
-    then refuse ("invalid flakeref '" <> bytesToTextLossy ref <> "'")
-    else do
-      query <- decodeQuery Lenient queryPart
-      decodedFragment <- percentDecode fragment
-      if isAbsoluteHostPath (icPathRules ctx) path
-        then fromParsedUrl ctx tree (ParsedUrl "path" (Just emptyAuthority) (pathToUrlPath (icPathRules ctx) path) query decodedFragment)
-        else refuse ("flake reference '" <> bytesToTextLossy ref <> "' is not an absolute path")
+-- | What a flake reference's text is, before it is read as an input.
+data RefSpelling
+  = -- | A URL, or a flake ID as the @flake:@ URL it abbreviates.
+    SpelledUrl !ParsedUrl
+  | SpelledPath !PathSpelling
+  deriving (Eq, Show)
+
+-- | A path as a reference spells one, absolute or not, with its query and
+-- its fragment decoded.
+data PathSpelling = PathSpelling
+  { spelledPath :: !ByteString,
+    spelledQuery :: !(Map ByteString ByteString),
+    spelledFragment :: !ByteString
+  }
+  deriving (Eq, Show)
+
+-- | Which of the forms a reference is in: a flake ID, else a URL, else a
+-- path.  A path is what comes before the first @?@ or @#@, its query what
+-- follows up to the next @#@, read leniently, and its fragment the rest.
+--
+-- On Windows a reference that starts with a drive is a path, however its
+-- separators are written.  The grammar of a URL reads @C:\/w@ and @C:sub@ as
+-- one of the scheme @C@, but no input has a scheme of one letter.
+refSpelling :: PathRules -> ByteString -> Checked RefSpelling
+refSpelling rules ref
+  | rules == WindowsPaths, isDriveBytes (BS.take driveDesignatorLength ref) = SpelledPath <$> pathSpelling
+  | Just (idPart, fragment) <- flakeIdParts ref = SpelledUrl . ParsedUrl "flake" Nothing (BC.split '/' idPart) Map.empty <$> percentDecode fragment
+  | otherwise = do
+      let (asUrl, warnings) = runChecked (parseUrl Lenient ref)
+      tell warnings
+      either (const (SpelledPath <$> pathSpelling)) (pure . SpelledUrl) asUrl
+  where
+    pathSpelling = do
+      let (path, afterPath) = BC.break (`elem` ("?#" :: String)) ref
+          (queryPart, fragmentPart) = case BC.stripPrefix "?" afterPath of
+            Just afterMark -> BC.break (== '#') afterMark
+            Nothing -> (BS.empty, afterPath)
+          fragment = BS.drop 1 fragmentPart
+      -- The fragment is @.*@ in upstream's pattern, which matches no line
+      -- break.
+      when (BC.any (`elem` ("\n\r" :: String)) fragment) $
+        refuse ("invalid flakeref '" <> bytesToTextLossy ref <> "'")
+      PathSpelling path <$> decodeQuery Lenient queryPart <*> percentDecode fragment
+
+-- | The @path:@ URL a path stands for.
+pathSpellingUrl :: PathRules -> PathSpelling -> ParsedUrl
+pathSpellingUrl rules (PathSpelling path query fragment) = ParsedUrl "path" (Just emptyAuthority) (pathToUrlPath rules path) query fragment
 
 -- | A flake ID reference's ID and ref or revision, and its fragment
 -- still encoded, when the whole string is one: upstream's pattern of a
