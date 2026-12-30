@@ -1586,7 +1586,9 @@ nameCases() {
   ln -s loop "$fixture/loop"
   if upstreamAtLeast 2.34.9; then
     fails "eval of a flake that is not there" eval --json "$fixture/gone#set"
-    fails "eval of a flake at a symlink to itself" eval --json "$fixture/loop#set"
+    # Upstream names what was left of the path to follow, which is nothing.
+    apart "1:error: infinite symlink recursion in path ''" "1:error: infinite symlink recursion in path '$fixture/loop'" \
+      running bothAsMeant "eval of a flake at a symlink to itself" eval --json "$fixture/loop#set"
     flake nesting '{ outputs = { self }: { value = "nesting"; }; }'
     mkdir "$flakes/nesting/sub"
     printf '{ outputs = { self }: { value = "nested"; }; }\n' >"$flakes/nesting/sub/flake.nix"
