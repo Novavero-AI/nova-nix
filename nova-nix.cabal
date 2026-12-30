@@ -214,6 +214,7 @@ library
     Nix.Fetch.Forge
     Nix.Fetch.GitConvert
     Nix.Fetch.Input
+    Nix.Fetch.Kept
     Nix.Fetch.Submodule
     Nix.Fetch.Tar
     Nix.Fetch.Tree

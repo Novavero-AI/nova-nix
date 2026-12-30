@@ -73,7 +73,7 @@ module Nix.Eval.IO
     allowEvalPath,
 
     -- * Downloads
-    readUrl,
+    readKeptUrl,
 
     -- * Scratch space
     newScratchDirectory,
@@ -340,6 +340,7 @@ import Nix.Fetch.Download
 import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
 import Nix.Fetch.Forge (Commit, ForgeRepository, archiveUrl, commitFromDigest, commitRevision, forgeCredential, forgeRepository, refCommit)
 import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TarballUrl, TreeRequirement (..), heldToFinal, inputFromUrl, inputName, inputNarHash, inputRev, isFinalInput, narHashText, notFinalInput, tarballParsedUrl, tarballUrl, tarballUrlText)
+import Nix.Fetch.Kept (fetchKept)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (Checked, Leniency (..), isZipUrl, parseUrl, refuse, resolvePseudoUrl, runChecked)
 import Nix.Fetch.WorkTree (Admission (..), WorkTreeFiles (..), WorkTreeNode (..), admission)
@@ -1443,11 +1444,12 @@ forgeCommit credential repository input =
 -- ('sessionFlakeRegistries'), in their order, each read once a session
 -- ('readRegistrySource'), as upstream reads each once a process.  The global
 -- registry at a URL is downloaded without @allowed-uris@, as upstream
--- downloads it whenever it consults the registries, and is named in a
--- warning by its URL, where upstream names the copy it adds to its store; a
--- download that fails fails the lookup and is tried again by the next.  A
--- registry is read past the access checks, as upstream reads it through the
--- host's accessor.
+-- downloads it whenever it consults the registries, and kept as it is
+-- ('readKeptUrl'), in the cache where upstream adds it to its store.  It is
+-- named in a warning by its URL, where upstream names the copy in the store.
+-- With no copy kept, a download that fails fails the lookup and is tried
+-- again by the next.  A registry is read past the access checks, as upstream
+-- reads it through the host's accessor.
 flakeRegistries :: EvalIO Registries
 flakeRegistries = do
   st <- EvalIO ask
@@ -1457,7 +1459,7 @@ flakeRegistries = do
     case Map.lookup kind known of
       Just entries -> pure entries
       Nothing -> do
-        (entries, warnings) <- wrapIO (runExceptT (readRegistrySource ctx (readUrl (esLogger st) (esTransferPolicy st) (esStoreDir st)) source)) >>= either throwOutside pure
+        (entries, warnings) <- wrapIO (runExceptT (readRegistrySource ctx (readKeptUrl (esLogger st) (esTransferPolicy st) (esDownloadCache st) (esStoreDir st)) source)) >>= either throwOutside pure
         mapM_ warnMessage warnings
         EvalIO (liftIO (modifyIORef' (esRegistryEntries st) (Map.insert kind entries)))
         pure entries
@@ -3760,6 +3762,16 @@ downloadSourceOf storeDir credential url = case fileUrlRead storeDir url of
 -- ('downloadSourceOf').
 readUrl :: Logger -> TransferPolicy -> SP.StoreDir -> Text -> IO (Either Text BS.ByteString)
 readUrl logger policy storeDir url = either (pure . Left) (downloadBytes logger policy url) (downloadSourceOf storeDir Nothing url)
+
+-- | 'readUrl' of a file kept in the download cache, where there is one, for
+-- the @tarball-ttl@ ('fetchKept').
+readKeptUrl :: Logger -> TransferPolicy -> IO (Maybe DownloadCache) -> SP.StoreDir -> Text -> IO (Either Text BS.ByteString)
+readKeptUrl logger policy cache storeDir url = case downloadSourceOf storeDir Nothing url of
+  Left refusal -> pure (Left refusal)
+  Right source -> do
+    available <- cache
+    now <- floor <$> getPOSIXTime
+    fetchKept logger available now (\held -> downloadBytesConditional logger policy held url source) url
 
 -- | What a tarball fetch refuses of a @file:@ URL before it downloads
 -- anything (@downloadTarball_@ in tarball.cc): a path with nothing

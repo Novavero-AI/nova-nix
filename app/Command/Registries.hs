@@ -11,7 +11,7 @@ where
 
 import Command.Locking (lockFlakeWith, readLockFlags, readWholeFlake)
 import Command.NamedFlake (NamedFlake (..), openNamedFlake)
-import Command.Session (CommandStore, cliLogger, commandInputContext, commandStoreDir, evalOrExit, flakeRegistryFiles, flakeRegistrySources, toStdout, withFetchingSession, withReadOnlySession)
+import Command.Session (CommandStore, cliLogger, commandInputContext, commandStoreDir, evalOrExit, flakeRegistryFiles, flakeRegistrySources, toStdout, userHome, withFetchingSession, withReadOnlySession)
 import Control.Monad (foldM)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text.Encoding as TE
@@ -21,10 +21,11 @@ import Nix.Cli.Args (CliOpts (..))
 import Nix.Cli.Locking (LockFlag (..), Locker (..))
 import Nix.Cli.Registry (RegistryAccess (..))
 import Nix.Cli.RegistryFlag (RegistryFlag (..))
-import Nix.Config (NixConfig)
+import Nix.Config (NixConfig (..))
 import Nix.Eval (MonadEval (..), inputStep)
-import Nix.Eval.IO (EvalIO, readUrl)
+import Nix.Eval.IO (EvalIO, readKeptUrl)
 import Nix.Fetch.Attrs (AttrValue (..))
+import Nix.Fetch.CacheHome (lazyDownloadCache)
 import Nix.Fetch.Input (Scheme (..), schemeName)
 import Nix.Flake.Callable (CallableFlake (..))
 import Nix.Flake.Directory (FlakeSearch (..))
@@ -61,12 +62,13 @@ registryAccess opts config chosenStore = do
   logger <- cliLogger
   (user, _) <- flakeRegistryFiles
   sources <- flakeRegistrySources opts config
+  cache <- lazyDownloadCache logger (ncTarballTtl config) userHome
   pure
     RegistryAccess
       { raContext = commandInputContext config,
         raUserRegistry = user,
         raSources = sources,
-        raDownload = \url -> chosenStore >>= \store -> readUrl logger (settingsTransferPolicy config) (commandStoreDir store) url,
+        raDownload = \url -> chosenStore >>= \store -> readKeptUrl logger (settingsTransferPolicy config) cache (commandStoreDir store) url,
         raLogger = logger,
         raPrint = toStdout . TIO.putStrLn
       }

@@ -23,6 +23,8 @@
 -- the server says the body stays at.
 -- The body itself is the store object, so the cache holds only what is
 -- needed to find it, to describe it and to ask whether it is still current.
+-- The one body the cache holds itself is that of a file no store has: the
+-- global flake registry ("Nix.Fetch.Kept"), which upstream adds to its store.
 --
 -- This cache differs from upstream's in these ways:
 --
@@ -78,16 +80,25 @@ module Nix.Fetch.Cache
     encodeEntry,
     decodeEntry,
 
+    -- * Files the cache holds
+    KeptFile (..),
+    encodeKept,
+    decodeKept,
+
     -- * Storage
     lookupEntry,
     recordEntry,
+    lookupKept,
+    recordKept,
   )
 where
 
 import Control.Exception (IOException, try)
+import Control.Monad (guard)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Int (Int64)
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -126,17 +137,19 @@ downloadCacheName = "nova-nix-fetcher-v1"
 -- Keys
 -- ---------------------------------------------------------------------------
 
--- | What names an entry: a downloaded file, or the tree an archive
--- unpacks to.  The two never share an entry, since one URL can be fetched
--- either way.  An entry says the store holds what its digest and the name
--- of the fetch give, and the store is asked, so an entry made for one
--- store is no result in another that does not hold it.
+-- | What names an entry: a downloaded file, the tree an archive unpacks to,
+-- or a file the cache holds.  No two share an entry, since one URL can be
+-- fetched in each way.  Of the first two an entry says the store holds what its
+-- digest and the name of the fetch give, and the store is asked, so an entry
+-- made for one store is no result in another that does not hold it.
 data Key
   = -- | A downloaded file: its URL and the name it is added to the store
     -- under, which one URL's body has several of.
     FileKey !Text !Text
   | -- | An unpacked archive: its URL alone.
     TarballKey !Text
+  | -- | A file the cache holds itself: its URL alone.
+    KeptKey !Text
   deriving (Eq, Show)
 
 -- | The key of the same download as another URL names it: a URL the
@@ -145,6 +158,7 @@ withKeyUrl :: Text -> Key -> Key
 withKeyUrl url key = case key of
   FileKey _ name -> FileKey url name
   TarballKey _ -> TarballKey url
+  KeptKey _ -> KeptKey url
 
 -- | The name of a key's file: the SHA-256 of its parts, each led by its
 -- length so no two keys spell alike, in lowercase base-16.
@@ -154,6 +168,7 @@ keyFileName key = T.unpack (bytesToHexText (sha256Digest (BS.concat (map part pa
     parts = case key of
       FileKey url name -> ["file", url, name]
       TarballKey url -> ["tarball", url]
+      KeptKey url -> ["kept", url]
     part text = let bytes = TE.encodeUtf8 text in BS8.pack (show (BS.length bytes)) <> ":" <> bytes
 
 -- ---------------------------------------------------------------------------
@@ -220,6 +235,7 @@ notModifiedETag :: Key -> Entry -> Maybe ETag -> Maybe ETag
 notModifiedETag key entry answered = case key of
   FileKey _ _ -> answered
   TarballKey _ -> entryETag entry
+  KeptKey _ -> answered
 
 -- | The first line of an entry's file, which names the format.  An entry of
 -- another format is none, so one that says less than an entry has to is
@@ -279,6 +295,35 @@ decodeEntry bytes = case BS8.split '\n' bytes of
 digestBytes :: Int
 digestBytes = 32
 
+-- | The lines 'encodeEntry' writes.
+entryLines :: Int
+entryLines = 6
+
+-- ---------------------------------------------------------------------------
+-- Files the cache holds
+-- ---------------------------------------------------------------------------
+
+-- | A downloaded file with its bytes, whose SHA-256 its entry has.
+data KeptFile = KeptFile
+  { keptEntry :: !Entry,
+    keptBytes :: !BS.ByteString
+  }
+  deriving (Eq, Show)
+
+-- | A file as the cache holds it: its entry, then its bytes, so that one
+-- rename puts both in place.
+encodeKept :: KeptFile -> BS.ByteString
+encodeKept file = encodeEntry (keptEntry file) <> keptBytes file
+
+-- | The file the bytes hold, or nothing where they hold no entry, or other
+-- bytes after it than the entry says.
+decodeKept :: BS.ByteString -> Maybe KeptFile
+decodeKept held = do
+  end <- listToMaybe (drop (entryLines - 1) (BS8.elemIndices '\n' held))
+  let (header, bytes) = BS.splitAt (end + 1) held
+  entry <- decodeEntry header
+  KeptFile entry bytes <$ guard (sha256Digest bytes == downloadedDigest (entryDownloaded entry))
+
 -- ---------------------------------------------------------------------------
 -- Storage
 -- ---------------------------------------------------------------------------
@@ -287,18 +332,35 @@ digestBytes = 32
 -- that is absent, that cannot be read, or that is not what 'encodeEntry'
 -- writes is none: the cache is only a way to skip a download.
 lookupEntry :: DownloadCache -> Key -> IO (Maybe Entry)
-lookupEntry cache key = do
+lookupEntry = lookupAs decodeEntry
+
+-- | The file a key names, if the cache holds it whole, as 'lookupEntry' finds
+-- an entry.
+lookupKept :: DownloadCache -> Key -> IO (Maybe KeptFile)
+lookupKept = lookupAs decodeKept
+
+-- | What a key's file reads as, where it is there and reads.
+lookupAs :: (BS.ByteString -> Maybe a) -> DownloadCache -> Key -> IO (Maybe a)
+lookupAs decode cache key = do
   contents <- try (BS.readFile (entryPath cache key))
   pure $ case contents of
     Left (_ :: IOException) -> Nothing
-    Right bytes -> decodeEntry bytes
+    Right bytes -> decode bytes
 
 -- | Store the entry a key names, replacing any, whole or not at all.  A
 -- failure is the caller's to tell of, since a download that could not be
 -- kept is still a download.
 recordEntry :: DownloadCache -> Key -> Entry -> IO (Either IOException ())
-recordEntry cache key entry =
-  try (createDirectoryIfMissing True (entriesDirectory cache) >> writeCacheFile (entryPath cache key) (encodeEntry entry))
+recordEntry cache key = recordBytes cache key . encodeEntry
+
+-- | Store the file a key names, as 'recordEntry' stores an entry.
+recordKept :: DownloadCache -> Key -> KeptFile -> IO (Either IOException ())
+recordKept cache key = recordBytes cache key . encodeKept
+
+-- | Write a key's file, in the entries' directory, made where there is none.
+recordBytes :: DownloadCache -> Key -> BS.ByteString -> IO (Either IOException ())
+recordBytes cache key bytes =
+  try (createDirectoryIfMissing True (entriesDirectory cache) >> writeCacheFile (entryPath cache key) bytes)
 
 -- | The directory the entries are in.
 entriesDirectory :: DownloadCache -> FilePath

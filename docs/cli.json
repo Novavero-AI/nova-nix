@@ -1725,7 +1725,7 @@
       ]
     },
     {
-      "description": "Prints each entry of the flake registries on a line, as `nix registry list` does: its registry, the flake reference it maps, and the one it maps it to. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. Every registry is read before a line is printed, so nothing is printed when the global one cannot be downloaded. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
+      "description": "Prints each entry of the flake registries on a line, as `nix registry list` does: its registry, the flake reference it maps, and the one it maps it to. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL, and kept as `tarball-ttl` says. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. Every registry is read before a line is printed, so nothing is printed when the global one cannot be downloaded and none is kept. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
       "examples": [
         {
           "arguments": [
@@ -1804,7 +1804,7 @@
       ]
     },
     {
-      "description": "Prints what each flake reference names on a line, as `nix registry resolve` does: the first entry that maps the reference replaces it, and the search starts again until none does. A branch or a revision the reference has and the entry does not is kept, so with `nixpkgs` mapped to `github:NixOS/nixpkgs`, `nixpkgs/nixos-unstable` is `github:NixOS/nixpkgs/nixos-unstable`. A flake ID that no registry maps is refused. The flake is not fetched. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
+      "description": "Prints what each flake reference names on a line, as `nix registry resolve` does: the first entry that maps the reference replaces it, and the search starts again until none does. A branch or a revision the reference has and the entry does not is kept, so with `nixpkgs` mapped to `github:NixOS/nixpkgs`, `nixpkgs/nixos-unstable` is `github:NixOS/nixpkgs/nixos-unstable`. A flake ID that no registry maps is refused. The flake is not fetched. The registries are the user's, the `registry.json` beside the user's `nix.conf`; the system's, beside the system's; and the global one, which `flake-registry` names and which is downloaded where it is at a URL, and kept as `tarball-ttl` says. They are consulted in that order. One that is not there holds nothing, and one that cannot be read is warned of. A flake reference is a flake ID (`nixpkgs`, or `nixpkgs/BRANCH`), a URL (`github:NixOS/nixpkgs`) or an absolute path. Reading a flake ID, or most other references, needs the experimental feature `flakes`.",
       "examples": [
         {
           "arguments": [
@@ -2467,7 +2467,7 @@
         "name": "stalled-download-timeout"
       },
       {
-        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL, a tarball or file input of `builtins.fetchTree` or a flake, or the page of GitHub, GitLab or SourceHut that says which commit an input's branch or tag names is reused before the server is asked whether it is current, `0` asking every time; a commit's own archive is not asked for again; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
+        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL, a tarball or file input of `builtins.fetchTree` or a flake, the global flake registry, or the page of GitHub, GitLab or SourceHut that says which commit an input's branch or tag names is reused before the server is asked whether it is current, `0` asking every time; a commit's own archive is not asked for again; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
         "flag": null,
         "name": "tarball-ttl"
       },
@@ -2552,7 +2552,7 @@
         "name": "experimental-features"
       },
       {
-        "description": "The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` is given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
+        "description": "The global flake registry, in which a search path entry `flake:REF`, and what `registry resolve` is given, is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one that a flake ID given to `builtins.fetchTree` or by an input of a flake is looked up in: a URL, which a lookup downloads and keeps as `tarball-ttl` says, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
         "flag": null,
         "name": "flake-registry"
       },

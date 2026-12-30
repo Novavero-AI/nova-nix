@@ -19,9 +19,10 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Either (fromRight, isLeft)
-import Data.List (isPrefixOf)
+import Data.List (isPrefixOf, isSuffixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Nix.Cli.Args as Cli
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.HostLink (ParentSteps (..), resolveHostPath)
@@ -41,7 +42,7 @@ import System.IO (IOMode (AppendMode), withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), andThen, assertEqual, fileUrlOf, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, fileUrlOf, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable, urlPathOf)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -413,6 +414,31 @@ testRegistryCLI = do
           place system (written [])
           downloaded <- runUnder (flakes <> "flake-registry = " <> T.unpack (fileUrlOf global) <> "\n") ["list"]
           pure (assertEqual "downloaded" (ExitSuccess, ["global flake:global github:o/r", "global flake:alias flake:global/v1"], []) downloaded),
+        expecting "a global registry at a URL is kept, for the commands and a search path entry alike, and used past its time when it cannot be downloaded" $ do
+          place user (written [])
+          place system (written [])
+          let served = root </> "served.json"
+              tree = root </> "leaf"
+              url = T.unpack (fileUrlOf served)
+              configured ttl = flakes <> "flake-registry = " <> url <> "\ntarball-ttl = " <> ttl <> "\n"
+              entries = ["global flake:leaf path:" <> T.unpack (urlPathOf tree)]
+              looksUp ttl = do
+                let asked = ["eval", "--store", root </> "store", "-I", "leaf=flake:leaf", "--expr", "builtins.readFile <leaf/here>"]
+                (code, out, _) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe asked) {Proc.env = Just (environment (configured ttl)), Proc.cwd = Just work}) ""
+                pure (code, filter (`notElem` ("\r\n" :: String)) out)
+          place (tree </> "here") "found"
+          place served (written [mapping "leaf" ("path:" <> TE.encodeUtf8 (T.pack (shown tree)))])
+          -- The entry's download is what the command after it goes by.
+          found <- looksUp "3600"
+          Dir.removeFile served
+          kept <- runUnder (configured "3600") ["list"]
+          (code, out, said) <- runUnder (configured "0") ["list"]
+          again <- looksUp "3600"
+          pure $
+            assertEqual "looked up" (ExitSuccess, "\"found\"") found
+              `andThen` assertEqual "kept" (ExitSuccess, entries, []) kept
+              `andThen` assertEqual "past its time" (ExitSuccess, entries, [(True, True)]) (code, out, [(("warning: unable to download '" <> url <> "': ") `isPrefixOf` line, "; using cached version" `isSuffixOf` line) | line <- said])
+              `andThen` assertEqual "looked up again" (ExitSuccess, "\"found\"") again,
         expecting "a global registry that cannot be downloaded fails a list before it prints, and no command that does not read it" $ do
           let absent = runUnder (flakes <> "flake-registry = " <> T.unpack (fileUrlOf (root </> "absent.json")) <> "\n")
           (listCode, listed, listSaid) <- absent ["list"]

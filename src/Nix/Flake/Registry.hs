@@ -63,8 +63,8 @@ data RegistrySource
     -- setting names by an absolute path.  One that is not there holds
     -- no entry.
     RegistryFile !OsPath
-  | -- | The global registry at a URL, which upstream downloads whenever it
-    -- consults the registries; its download failing fails the lookup.
+  | -- | The global registry at a URL.  A download that fails fails the lookup,
+    -- unless a copy is kept.
     RegistryUrl !Text
   deriving (Eq, Show)
 
