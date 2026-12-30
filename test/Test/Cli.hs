@@ -21,6 +21,7 @@ module Test.Cli
     testDevelopCLI,
     testPrintDevEnvCleanupCLI,
     testBuildUmaskCLI,
+    testNamesInPlainLocaleCLI,
     testBuildFileLimitCLI,
     testTerminationCLI,
     testSandboxSessionsCLI,
@@ -60,7 +61,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper)
-import Data.Either (isLeft)
+import Data.Either (isLeft, isRight)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -107,6 +108,7 @@ import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
+import qualified Nix.Process as Process
 import qualified Nix.Profile.Generation as Gen
 import Nix.Realise (BuildFault (..), MissingPaths (..), faultStatus)
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath, prepareLockDirectory)
@@ -3139,6 +3141,69 @@ testBuildUmaskCLI = do
               _ -> pure (Left ("exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err))
             sequence [runTest "a builder the CLI runs gets upstream's file-creation mask, whatever the CLI was started with" (assertEqual "umask" (Right "0022") seen)]
         )
+
+-- | The CLI takes a name for its bytes in the C locale too, whose letters
+-- are ASCII's, as a service or a container is often run in it.  The store,
+-- the directory for scratch files and a Git repository are here in a folder
+-- with another letter in its name.  POSIX only: a name on Windows is UTF-16
+-- in any locale.
+testNamesInPlainLocaleCLI :: IO [Bool]
+testNamesInPlainLocaleCLI = do
+  putStrLn "cli/names-in-plain-locale"
+  if SI.os == "mingw32"
+    then do
+      putStrLn "  SKIP  POSIX only"
+      pure []
+    else do
+      tmpBase <- getTemporaryDirectory
+      let root = tmpBase </> "nova-nix-test-cli-names"
+          accented = "caf\233"
+          folder = root </> accented
+          scratch = folder </> "tmp"
+          store = folder </> "store"
+          -- A byte that is no UTF-8, as base holds one.
+          unspelled = "\56553"
+          quoted text = "\"" <> text <> "\""
+      ambient <- isolatedStoreEnvironment root
+      exe <- builtExecutable
+      let set = [("LC_ALL", "C"), ("TMPDIR", scratch), ("NIX_CONFIG", noCachesConfig <> "sandbox = false\n")]
+          started command args =
+            (Proc.proc exe (command : "--store" : store : args))
+              { Proc.env = Just (set <> filter ((`notElem` map fst set) . fst) ambient),
+                Proc.std_in = Proc.NoStream,
+                Proc.std_out = Proc.CreatePipe
+              }
+          -- Its exit, and the line it prints.
+          run command args = Process.withCreateProcess (started command args) $ \_ out _ process -> do
+            printed <- maybe (pure BS.empty) BS.hGetContents out
+            (,T.unpack (T.strip (bytesText printed))) <$> Proc.waitForProcess process
+          -- Write a file, and answer whether the volume took its name: APFS
+          -- takes none that is no UTF-8.
+          written file bytes = isRight <$> (try (createDirectoryIfMissing True (takeDirectory file) >> BS.writeFile file bytes) :: IO (Either IOException ()))
+      bracket_
+        (forceRemoveIfExists root >> createDirectoryIfMissing True scratch)
+        (forceRemoveIfExists root)
+        $ sequence
+          [ runTestM "fetchGit fetches a repository in a folder with an accented name, in the C locale" $ do
+              _ <- makeGitFixture (root </> "made") [("a.txt", "one\n")]
+              names <- filterM (\name -> written (root </> "made" </> name) "two\n") [accented, unspelled]
+              _ <- fixtureGit (root </> "made") ["add", "-A"]
+              _ <- fixtureGit (root </> "made") ["commit", "--quiet", "-m", "names"]
+              Dir.renameDirectory (root </> "made") (folder </> "repository")
+              (code, tree) <- run "eval" ["--raw", "--expr", "(builtins.fetchGit " <> quoted (folder </> "repository") <> ").outPath"]
+              fetched <- if code == ExitSuccess then Dir.listDirectory (store </> takeFileName tree) else pure []
+              pure (assertEqual "fetched" (ExitSuccess, sort ("a.txt" : names)) (code, sort fetched)),
+            runTestM "a builder is given an argument with its bytes, in the C locale" $ do
+              (code, path) <- run "build" ["--no-out-link", "--expr", "derivation { name = \"argument\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" ''printf %s \"$1\" > \"$out\"'' \"sh\" " <> quoted accented <> " ]; }"]
+              given <- if code == ExitSuccess then BS.readFile path else pure BS.empty
+              pure (assertEqual "given" (ExitSuccess, "caf\xC3\xA9") (code, given)),
+            runTestM "the encoding of names keeps a byte that is no UTF-8, so a file in a folder named with one is evaluated, in the C locale" $ do
+              let file = folder </> unspelled </> "one.nix"
+              held <- written file "\"read\""
+              if held
+                then assertEqual "evaluated" (ExitSuccess, "read") <$> run "eval" ["--raw", file]
+                else Pass <$ putStrLn "  SKIP  this volume names files in UTF-8"
+          ]
 
 -- | The CLI raises its soft limit on open files as far as the process may,
 -- whatever it was started with, and a builder it runs inherits the raised

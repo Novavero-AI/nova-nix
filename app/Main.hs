@@ -310,7 +310,7 @@ import Nix.Develop.Shell
     shellModeFor,
     shellProgramFor,
   )
-import Nix.Environment (argumentBytes)
+import Nix.Environment (argumentBytes, useUtf8Names)
 import Nix.ErrorText (errorPrefix, errorReport, reportUnder)
 import Nix.Eval
   ( AttrSet,
@@ -589,6 +589,8 @@ resolveDataDir = do
 -- nothing.  Any other command runs as 'runCommand' says.
 main :: IO ()
 main = do
+  -- Before the arguments are read, which are names too.
+  useUtf8Names
   args <- getArgs
   case selfDeleteFinish args of
     -- The copy that deletes an uninstalled program reads nothing and sets
@@ -1900,9 +1902,9 @@ withCommandLineFeatures opts config = do
 -- | A config file's bytes, or why it could not be read: nothing at the
 -- path, or something that will not open (a directory, a permission
 -- refusal).  The open takes the 'OsPath' itself, so a POSIX name reaches
--- it as the bytes it was spelled from rather than through the locale's
--- codec.  Only 'IOException' is caught: an interrupt must abort the run,
--- not read as an absent file.
+-- it as the bytes it was spelled from rather than through a 'FilePath'.
+-- Only 'IOException' is caught: an interrupt must abort the run, not read
+-- as an absent file.
 readConfigFile :: OsPath -> IO (Either Config.ConfigReadFailure BS.ByteString)
 readConfigFile path = do
   result <- try (OsFile.readFile' path) :: IO (Either IOException BS.ByteString)
