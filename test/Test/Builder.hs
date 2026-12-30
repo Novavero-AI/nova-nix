@@ -371,6 +371,7 @@ import Nix.Http
   )
 import Nix.Http.Manager (UnmarkedSocket (..))
 import Nix.Http.Timeout (ConnectPhase (..), TransferTimeout (..), defaultTransferTimeouts)
+import Nix.Json (Json (..), renderJson)
 import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
 import Nix.Logger
   ( ActivityStart (..),
@@ -9434,8 +9435,25 @@ genManifest = manifestOf <$> QC.resize 4 (QC.listOf ((,) <$> genElementName <*> 
       Manifest.FlakeSource
         <$> QC.elements ["github:o/r", "path:/x"]
         <*> QC.elements ["github:o/r/0123abc", "path:/x?narHash=sha256-x"]
-        <*> QC.elements ["packages.x86_64-linux.hello", "hello"]
+        <*> QC.elements ["packages.x86_64-linux.hello", "hello", "packages.x86_64-linux.default"]
         <*> QC.elements [Nothing, Just Proto.AllOutputs, Proto.namedOutputs (Set.fromList [Proto.OutputName "out", Proto.OutputName "dev"])]
+
+-- | A manifest as version 1 or 2 held it: its elements in an array, which
+-- names none of them, and under version 1 the older names of a flake's
+-- references.
+olderManifest :: Integer -> Manifest.Manifest -> Json
+olderManifest version manifest = JsonObject (Map.fromList [("version", JsonInt version), ("elements", JsonArray elements)])
+  where
+    elements = case Manifest.manifestJson manifest of
+      JsonObject members | Just (JsonObject byName) <- Map.lookup "elements" members -> map spelled (Map.elems byName)
+      _ -> []
+    spelled element = case element of
+      JsonObject fields | version == 1 -> JsonObject (Map.mapKeys olderKey fields)
+      _ -> element
+    olderKey key = case key of
+      "url" -> "uri"
+      "originalUrl" -> "originalUri"
+      _ -> key
 
 -- | A profile's generations in order of number, distinct, each made at a
 -- moment among a few, with a current generation that is one of them, one
@@ -9518,6 +9536,76 @@ testProfileManifest = do
         propertyHolds $
           QC.forAll genManifest $ \manifest ->
             Manifest.parseManifest (Manifest.renderManifest manifest) QC.=== Right manifest,
+      runTest "an element a flake made is named by its directory, else its attribute, else its repository, else the end of its path" $
+        let named url attribute outputs = Manifest.elementName flake {Manifest.elementSource = Just (Manifest.FlakeSource url url attribute outputs)}
+            byDefault url = named url "packages.x86_64-linux.default" Nothing
+            only output = Proto.namedOutputs (Set.singleton (Proto.OutputName output))
+         in assertEqual
+              "a directory"
+              (map Right ["sub", "a/b.c", "tool"])
+              [byDefault "path:/w?dir=sub", named "github:o/tool?dir=a/b.c" "hello" Nothing, byDefault "github:o/tool?dir="]
+              `andThen` assertEqual
+                "an attribute"
+                (map Right ["hello", "hello", "hello", "x86_64-linux", "defaultPackage", "ripgrep_14-x"])
+                [ named "github:o/tool" "packages.x86_64-linux.hello" Nothing,
+                  named "github:o/tool" "hello" (Just Proto.AllOutputs),
+                  named "github:o/tool" "default.hello" (only "default.x"),
+                  named "github:o/tool" "a.defaultPackage.x86_64-linux" Nothing,
+                  named "github:o/tool" "defaultPackage" Nothing,
+                  named "flake:nixpkgs" "legacyPackages.x86_64-linux.ripgrep_14-x" Nothing
+                ]
+              `andThen` assertEqual
+                "a repository"
+                (map Right ["tool", "tool", "tool", "tool", "tool", "tool"])
+                [ byDefault "github:o/tool",
+                  byDefault "github:o/tool/v1.2/x",
+                  byDefault "gitlab:o/tool/main",
+                  byDefault "sourcehut:~o/tool",
+                  named "github:o/tool/main" "defaultPackage.x86_64-linux" Nothing,
+                  named "github:o/tool" "packages.x86_64-linux.\"a.b\"" (only "out")
+                ]
+              `andThen` assertEqual
+                "the end of a path"
+                (map Right ["project", "tool", "tool", "tool", "main", "main", "x"])
+                [ byDefault "path:/w/project",
+                  byDefault "git+ssh://git@h/o/tool?ref=main",
+                  byDefault "git+file:///w/tool",
+                  byDefault "https://h/tool",
+                  byDefault "github:o/tool.nix/main",
+                  byDefault "sourcehut:~o/tool/main",
+                  byDefault "github:o/tool.nix/feature%2Fx"
+                ]
+              `andThen` assertEqual
+                "its identifier, where its URL names nothing"
+                [ Right "flake:nixpkgs#packages.x86_64-linux.default",
+                  Right "path:/w/my.app#packages.x86_64-linux.default^out",
+                  Right "github:o/tool.nix#packages.x86_64-linux.default",
+                  Right "https://h/#packages.x86_64-linux.default"
+                ]
+                [byDefault "flake:nixpkgs", named "path:/w/my.app" "packages.x86_64-linux.default" (only "out"), byDefault "github:o/tool.nix", byDefault "https://h/"]
+              `andThen` assertEqual
+                "a URL that cannot be read"
+                (Left "'github:o/tool#a|b' is not a valid URL: leftover")
+                (named "github:o/tool" "a|b" Nothing)
+              `andThen` assertEqual
+                "a directory that is not text"
+                (Left "its name is not UTF-8")
+                (byDefault "path:/w?dir=%FF"),
+      -- What upstream's profile add wrote for a flake's package, and for one
+      -- output of another.
+      runTest "a manifest upstream wrote is written again as it was, and as versions 1 and 2 held it, its elements named as upstream named them" $
+        let written =
+              [ "{\"elements\":{\"hello\":{\"active\":true,\"attrPath\":\"packages.x86_64-linux.hello\",\"originalUrl\":\"path:/private/tmp/flake-cases/flakes/named\",\"outputs\":null,\"priority\":5,\"storePaths\":[\"/nix/store/fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello\"],\"url\":\"path:/private/tmp/flake-cases/flakes/named?lastModified=1700000000&narHash=sha256-rdtnjZI6wYyF/95Kfeu1SbdXXwzClvDgy0FIiUUNGGo%3D\"}},\"version\":3}",
+                "{\"elements\":{\"two\":{\"active\":true,\"attrPath\":\"packages.x86_64-linux.two\",\"originalUrl\":\"path:/private/tmp/flake-cases/flakes/named\",\"outputs\":[\"dev\"],\"priority\":5,\"storePaths\":[\"/nix/store/hhx0bnlrc2n83lv29ql3775iska394mi-two-dev\"],\"url\":\"path:/private/tmp/flake-cases/flakes/named?lastModified=1700000000&narHash=sha256-rdtnjZI6wYyF/95Kfeu1SbdXXwzClvDgy0FIiUUNGGo%3D\"}},\"version\":3}"
+              ]
+            again manifest = map (fmap Manifest.renderManifest) (Right manifest : [Manifest.parseManifest (renderJson (olderManifest version manifest)) | version <- [1, 2]])
+         in assertEqual "written" [Right (replicate 3 (Right bytes)) | bytes <- written] (map (fmap again . Manifest.parseManifest) written),
+      runTestM "a version 1 or 2 manifest holds its elements in order, each under its own name" $
+        propertyHolds $
+          QC.forAll ((,) <$> QC.elements [1, 2] <*> genManifest) $ \(version, manifest) ->
+            let elements = Map.elems (Manifest.manifestElements manifest)
+             in fmap (\own -> Right (manifestOf (zip own elements))) (traverse Manifest.elementName elements)
+                  QC.=== Right (Manifest.parseManifest (renderJson (olderManifest version manifest))),
       runTest "versions 1 and 2 are read, their elements named by their paths" $
         assertEqual
           "version 1"
@@ -9528,9 +9616,23 @@ testProfileManifest = do
             (Right (manifestOf [("hello", manifestElement [hello]), ("hello-1", (manifestElement [helloMan]) {Manifest.elementActivity = Inactive})]))
             (parsed ("{\"version\":2,\"elements\":[{\"active\":true,\"storePaths\":[\"" <> canonical hello <> "\"]},{\"active\":false,\"storePaths\":[\"" <> canonical helloMan <> "\"]}]}"))
           `andThen` assertEqual
-            "version 1's flake element, named from its URL upstream"
-            (Left (Manifest.UnnamedFlakeElement "0"))
-            (parsed "{\"version\":1,\"elements\":[{\"active\":true,\"storePaths\":[],\"uri\":\"github:o/r\",\"originalUri\":\"github:o/r\",\"attrPath\":\"x\",\"outputs\":null}]}"),
+            "version 1's flake elements, under its names of their references"
+            ( Right
+                ( manifestOf
+                    [ ("x", Manifest.Element Set.empty Active 7 (Just (Manifest.FlakeSource "flake:r" "github:o/r/0123abc" "packages.x" Nothing))),
+                      ("x-1", Manifest.Element Set.empty Active Manifest.defaultPriority (Just (Manifest.FlakeSource "github:o/x" "github:o/x" "defaultPackage.x86_64-linux" Nothing)))
+                    ]
+                )
+            )
+            ( parsed
+                "{\"version\":1,\"elements\":[\
+                \{\"active\":true,\"priority\":7,\"storePaths\":[],\"originalUri\":\"flake:r\",\"uri\":\"github:o/r/0123abc\",\"attrPath\":\"packages.x\"},\
+                \{\"active\":true,\"storePaths\":[],\"originalUri\":\"github:o/x\",\"uri\":\"github:o/x\",\"attrPath\":\"defaultPackage.x86_64-linux\",\"outputs\":null}]}"
+            )
+          `andThen` assertEqual
+            "a flake element whose URL cannot be read"
+            (Left (Manifest.MalformedElement "0" "'github:o/r#a|b' is not a valid URL: leftover"))
+            (parsed "{\"version\":2,\"elements\":[{\"active\":true,\"storePaths\":[],\"originalUrl\":\"github:o/r\",\"url\":\"github:o/r\",\"attrPath\":\"a|b\"}]}"),
       runTest "a version other than 1 to 3, a missing one included, is refused in upstream's words" $
         assertEqual "4" (Left (Manifest.UnsupportedVersion 4)) (parsed "{\"version\":4,\"elements\":{}}")
           `andThen` assertEqual "missing" (Left (Manifest.UnsupportedVersion 0)) (parsed "{\"elements\":{}}")

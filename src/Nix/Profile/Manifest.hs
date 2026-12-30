@@ -31,6 +31,7 @@ module Nix.Profile.Manifest
     -- * Names
     elementIdentifier,
     flakeAttribute,
+    elementName,
     drvNameName,
     addElement,
 
@@ -77,8 +78,10 @@ import qualified Data.Text.Encoding as TE
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Daemon.Protocol (OutputName (..), OutputsSpec (AllOutputs), namedOutputs, outputsSpecNames)
 import Nix.DrvName (drvNameDash)
+import Nix.Fetch.Url (Leniency (..), parseUrl, runChecked)
 import Nix.HostPath (hostPathText)
 import Nix.Json (Json (..), parseJson, renderJson)
+import Nix.Profile.ElementName (flakeElementName)
 import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
 import System.OsPath (OsPath)
 import qualified Text.Regex.TDFA as RE
@@ -149,10 +152,6 @@ data ManifestError
   | -- | An element, by the key or index it was read under, that is not
     -- what upstream reads, and why.
     MalformedElement !Text !Text
-  | -- | An element of a version 1 or 2 manifest that a flake made, which
-    -- upstream names from its flake reference's URL (the @ProfileManifest@
-    -- constructor in profile.cc) and which is not read here, by its index.
-    UnnamedFlakeElement !Text
   deriving (Eq, Show)
 
 -- | The members a manifest's version names a flake element's references
@@ -163,7 +162,8 @@ data UrlKeys = UrlKeys !Text !Text
 -- | Read a manifest's bytes, as upstream's @ProfileManifest@ constructor
 -- in profile.cc reads @manifest.json@: the version, 0 when it is
 -- missing, then each element, by its key in an object or its index in
--- the array versions 1 and 2 hold.  A missing @elements@ or @storePaths@
+-- the array versions 1 and 2 hold, which gives it no name, so that it
+-- takes its own ('elementName').  A missing @elements@ or @storePaths@
 -- is empty, @active@ is required, and @priority@ defaults to
 -- 'defaultPriority'.  An element whose @url@ is not empty came from a
 -- flake.
@@ -194,9 +194,8 @@ parseManifest bytes = do
     indexed keys manifest (index, value) = do
       let label = T.pack (show index)
       element <- parseElement keys label value
-      case elementSource element of
-        Just _ -> Left (UnnamedFlakeElement label)
-        Nothing -> Right (addElement (elementIdentifier element) element manifest)
+      name <- first (MalformedElement label) (elementName element)
+      Right (addElement name element manifest)
 
 -- | One element of a manifest.
 parseElement :: UrlKeys -> Text -> Json -> Either ManifestError Element
@@ -288,8 +287,6 @@ manifestErrorText path failure = case failure of
   ManifestNotJson reason -> "profile manifest " <> quoted <> " cannot be read: " <> reason
   UnsupportedVersion version -> "profile manifest " <> quoted <> " has unsupported version " <> T.pack (show version)
   MalformedElement label reason -> "profile manifest " <> quoted <> " has an element " <> label <> " that cannot be read: " <> reason
-  UnnamedFlakeElement label ->
-    "profile manifest " <> quoted <> " has an element " <> label <> " that a flake made, which upstream names from its URL and nova-nix cannot"
   where
     quoted = "\"" <> hostPathText path <> "\""
 
@@ -312,6 +309,20 @@ elementIdentifier element = case elementSource element of
 -- profile.cc): what @profile list@ prints as its flake attribute.
 flakeAttribute :: FlakeSource -> Text
 flakeAttribute source = sourceAttrPath source <> maybe "" (("^" <>) . T.intercalate "," . outputsSpelled) (sourceOutputs source)
+
+-- | The name an element goes by where nothing gives it one, which
+-- 'addElement' then makes one no other element has: for an element a
+-- flake made the one its URL gives ('flakeElementName'), and its
+-- identifier for any other and where the URL gives none.  Refused, with
+-- why, where a flake's element has no URL that can be read.
+elementName :: Element -> Either Text Text
+elementName element = case elementSource element of
+  Nothing -> Right identifier
+  Just _ -> do
+    url <- fst (runChecked (parseUrl Lenient (TE.encodeUtf8 identifier)))
+    maybe (Right identifier) (first (const "its name is not UTF-8") . TE.decodeUtf8') (flakeElementName url)
+  where
+    identifier = elementIdentifier element
 
 -- | Outputs as upstream spells them: @*@ for every output, else the
 -- names in order.
