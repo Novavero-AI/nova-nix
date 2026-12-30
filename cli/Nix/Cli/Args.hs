@@ -18,6 +18,8 @@ module Nix.Cli.Args
     storeFlagOf,
     Target (..),
     Source (..),
+    namesFlake,
+    commandTarget,
     PurityFlag (..),
     evaluatesPurelyByDefault,
     AutoArg (..),
@@ -45,9 +47,10 @@ module Nix.Cli.Args
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (mfilter)
+import Control.Monad (mfilter, (<=<))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int64)
+import Data.List (isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -116,6 +119,9 @@ data CliOpts = CliOpts
     -- | The last of @--pure-eval@ and @--impure@ given: each assigns
     -- upstream's pure-eval as it is read, so the later one stands.
     optPurity :: !PurityFlag,
+    -- | @--accept-flake-config@ or @--no-accept-flake-config@, the last
+    -- given: upstream's @accept-flake-config@ on this run.
+    optAcceptFlakeConfig :: !(Maybe Bool),
     -- | @--trace-verbose@: upstream's trace-verbose, turned on for this run.
     optTraceVerbose :: !Bool,
     -- | @--no-allow-import-from-derivation@: upstream's
@@ -391,6 +397,10 @@ data Target
   | -- | The source that @--file@ names, which is evaluated whatever it is, and
     -- never purely.
     FromFile !Source !(Maybe String)
+  | -- | An output of a flake, named by the flake's reference, the attribute
+    -- after a @#@ and the outputs after a @^@, as the command line spells
+    -- them.
+    FromFlake !String
   deriving (Eq, Show)
 
 -- | Where a command's expression comes from.  A name or an expression is
@@ -417,6 +427,9 @@ data Source
     TargetStdin
   deriving (Eq, Show)
 
+-- | What an argument that names a target names.
+data Named = NamedSource !Source | NamedFlake !String
+
 -- | The file @nix-instantiate@ reads given no file and no @--expr@
 -- (nix-instantiate.cc at 2.36.0): what @eval@ and @instantiate@ read
 -- given no target.
@@ -429,21 +442,26 @@ instantiatedByDefault = TargetFile "./default.nix"
 builtByDefault :: Source
 builtByDefault = TargetFile "."
 
--- | The source a command reads given none, for one that has a default.
--- @develop@, @print-dev-env@, @derivation show@ and @profile add@ model
--- @nix@ commands, whose default installable is the flake @.@, which
--- nova-nix does not read, so each still asks for a target.
-defaultSource :: TargetCommand -> Maybe Source
-defaultSource kind = case kind of
-  EvaluatesTarget -> Just instantiatedByDefault
-  BuildsTarget -> Just builtByDefault
-  BundlesTarget -> Just builtByDefault
-  TrustsTarget -> Just builtByDefault
-  InstantiatesTarget -> Just instantiatedByDefault
-  DevelopsTarget -> Nothing
-  PrintsDevEnv -> Nothing
-  ShowsDerivation -> Nothing
-  AddsToProfile -> Nothing
+-- | The flake in the working directory, or the one above it that the
+-- directory is part of.
+flakeByDefault :: String
+flakeByDefault = "."
+
+-- | What a command reads given no target.  @develop@, @print-dev-env@,
+-- @derivation show@ and @profile add@ model @nix@ commands, which read the
+-- flake of the working directory, and the others model commands that read a
+-- file there.
+namedByDefault :: TargetCommand -> Named
+namedByDefault kind = case kind of
+  EvaluatesTarget -> NamedSource instantiatedByDefault
+  BuildsTarget -> NamedSource builtByDefault
+  BundlesTarget -> NamedSource builtByDefault
+  TrustsTarget -> NamedSource builtByDefault
+  InstantiatesTarget -> NamedSource instantiatedByDefault
+  DevelopsTarget -> NamedFlake flakeByDefault
+  PrintsDevEnv -> NamedFlake flakeByDefault
+  ShowsDerivation -> NamedFlake flakeByDefault
+  AddsToProfile -> NamedFlake flakeByDefault
 
 -- | The flag that gives a source.
 data SourceFlag = FileFlag | ExprFlag
@@ -455,12 +473,31 @@ flaggedTarget = \case
   FileFlag -> FromFile
   ExprFlag -> FromSource
 
--- | The source an argument or @--file@ names: standard input for @-@, and
--- otherwise what 'fileSource' says.
-argumentSource :: String -> Source
-argumentSource = \case
+-- | The source @--file@ names: standard input for @-@, and otherwise what a
+-- file argument names, whatever flake it could be read as.
+flaggedFile :: String -> Source
+flaggedFile = \case
   "-" -> TargetStdin
   path -> fileSource path
+
+-- | What an argument names: standard input for @-@, a flake where its
+-- spelling says so, and otherwise a source.
+argumentNamed :: String -> Named
+argumentNamed argument
+  | argument == "-" = NamedSource TargetStdin
+  | namesFlake argument = NamedFlake argument
+  | otherwise = NamedSource (fileSource argument)
+
+-- | Whether an argument names a flake, which its spelling alone says: it
+-- holds a @#@, or starts as only a flake reference does.  What is on the
+-- disk does not, so that a command means the same thing everywhere.  Any
+-- other argument is a file or a directory, where upstream's @nix@ commands
+-- read each as a flake reference: @.@ is the @default.nix@ here, and @.#@
+-- the flake.
+namesFlake :: String -> Bool
+namesFlake argument = '#' `elem` argument || any (`isPrefixOf` argument) flakeSchemes
+  where
+    flakeSchemes = ["flake:", "path:", "github:", "gitlab:", "sourcehut:", "git+", "hg+", "tarball+", "file+"]
 
 -- | The source a file argument names: a search path lookup when it is
 -- longer than two characters and written in angle brackets, as upstream's
@@ -486,15 +523,37 @@ data PurityFlag
 purityFlag :: String -> Maybe PurityFlag
 purityFlag flag = lookup flag [("--pure-eval", FlaggedPure), ("--impure", FlaggedImpure)]
 
+-- | What a flag says about using the settings a flake asks for, for one that
+-- does.
+acceptFlakeConfigFlag :: String -> Maybe Bool
+acceptFlakeConfigFlag flag = lookup flag [("--accept-flake-config", True), ("--no-accept-flake-config", False)]
+
 -- | Whether a command evaluates purely when neither the command line nor
--- the @pure-eval@ setting asks.  @derivation show@ of an expression does,
--- as upstream's @nix@ commands do, and its @PATH@, @-@ and @\<NAME\>@
--- targets do not, as they stand for the file upstream's @--file@ names,
--- which turns pure evaluation off.  The other commands evaluate as
--- @nix-instantiate@ and @nix-build@ do, which do not either.
+-- the @pure-eval@ setting asks.  Each does for a flake, as upstream's @nix@
+-- commands do.  @derivation show@ of an expression does too, and its @PATH@,
+-- @-@ and @\<NAME\>@ targets do not, as they stand for the file upstream's
+-- @--file@ names, which turns pure evaluation off.  The other commands
+-- evaluate a file or an expression as @nix-instantiate@ and @nix-build@ do,
+-- which do not either.
 evaluatesPurelyByDefault :: Command -> Bool
-evaluatesPurelyByDefault (CmdDerivationShow (FromSource (TargetExpr _) _) _ _) = True
-evaluatesPurelyByDefault _ = False
+evaluatesPurelyByDefault asked = case (commandTarget asked, asked) of
+  (Just (FromFlake _), _) -> True
+  (Just (FromSource (TargetExpr _) _), CmdDerivationShow {}) -> True
+  _ -> False
+
+-- | What a command evaluates, for one that evaluates a target.
+commandTarget :: Command -> Maybe Target
+commandTarget = \case
+  CmdEval target -> Just target
+  CmdInstantiate target _ -> Just target
+  CmdBuild target _ _ -> Just target
+  CmdBundle target _ -> Just target
+  CmdDevelop target _ -> Just target
+  CmdPrintDevEnv target _ _ -> Just target
+  CmdTrust target _ _ -> Just target
+  CmdDerivationShow target _ _ -> Just target
+  CmdProfileAdd target _ _ -> Just target
+  _ -> Nothing
 
 -- | A value the function a target evaluates to is called with, the
 -- argument as 'System.Environment.getArgs' gave it, whose bytes the
@@ -715,6 +774,13 @@ data TargetCommand
   | -- | @profile add@, which builds it and adds it to a profile.
     AddsToProfile
 
+-- | Refuse @--arg@ and @--argstr@ beside a flake, wherever on the line they
+-- are: a flake's outputs are not called with them.
+refuseFlakeArguments :: CliOpts -> Either String CliOpts
+refuseFlakeArguments opts = case commandTarget (optCommand opts) of
+  Just (FromFlake _) | not (Map.null (optAutoArgs opts)) -> Left "error: '--arg' and '--argstr' are incompatible with flakes"
+  _ -> Right opts
+
 -- | The words that select a target command.
 targetWord :: TargetCommand -> String
 targetWord kind = case kind of
@@ -914,7 +980,7 @@ parseArgs = parseArgsMatching (nameMatchingFor currentHost)
 -- are one variable as the matching says: the shell's environment holds one
 -- variable for each, so the refusals are made for the names it would join.
 parseArgsMatching :: NameMatching -> [String] -> Either String CliOpts
-parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
+parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged Nothing False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -940,6 +1006,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       go (opts {optRestrictEval = True}) rest
     go opts (flag : rest)
       | Just purity <- purityFlag flag = go (opts {optPurity = purity}) rest
+      | Just accepts <- acceptFlakeConfigFlag flag = go (opts {optAcceptFlakeConfig = Just accepts}) rest
     go opts ("--trace-verbose" : rest) =
       go (opts {optTraceVerbose = True}) rest
     go opts ("--no-allow-import-from-derivation" : rest) =
@@ -1011,6 +1078,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       goTarget kind (opts {optRestrictEval = True}) targetArgs rest
     goTarget kind opts targetArgs (flag : rest)
       | Just purity <- purityFlag flag = goTarget kind (opts {optPurity = purity}) targetArgs rest
+      | Just accepts <- acceptFlakeConfigFlag flag = goTarget kind (opts {optAcceptFlakeConfig = Just accepts}) targetArgs rest
     goTarget kind opts targetArgs ("--trace-verbose" : rest) =
       goTarget kind (opts {optTraceVerbose = True}) targetArgs rest
     goTarget kind opts targetArgs ("--no-allow-import-from-derivation" : rest) =
@@ -1042,7 +1110,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goTarget kind opts targetArgs ("--expr" : expr : rest) =
       withSource kind opts targetArgs ExprFlag (TargetExpr expr) rest
     goTarget kind opts targetArgs (flag : path : rest)
-      | flag `elem` fileFlags = withSource kind opts targetArgs FileFlag (argumentSource path) rest
+      | flag `elem` fileFlags = withSource kind opts targetArgs FileFlag (flaggedFile path) rest
     goTarget kind opts targetArgs ("-" : rest) =
       withArgument kind opts targetArgs "-" rest
     goTarget kind opts targetArgs (flag : path : rest)
@@ -1126,7 +1194,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     -- A target command evaluates one expression, so a second target is a
     -- mistake worth naming rather than a silent last-one-wins.
     withArgument kind opts targetArgs argument rest = case baArgument targetArgs of
-      Just _ -> Left (targetWord kind ++ " takes one PATH, <NAME> or -, not two")
+      Just _ -> Left (targetWord kind ++ " takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two")
       Nothing -> goTarget kind opts (targetArgs {baArgument = Just argument}) rest
     withSource kind opts targetArgs flag source rest = case baSource targetArgs of
       Nothing -> goTarget kind opts (targetArgs {baSource = Just (flag, source)}) rest
@@ -1136,17 +1204,17 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     flagWord = \case
       FileFlag -> "--file"
       ExprFlag -> "--expr"
+    finishTarget kind opts targetArgs = (\target -> opts {optCommand = targetCommand kind target targetArgs}) <$> targetOf kind targetArgs
     -- Beside a flag that gives the source, the argument is an attribute path
     -- in it, or a dot for the whole of it, as upstream's nix commands read
     -- one.
-    finishTarget kind opts targetArgs = case (baSource targetArgs, baArgument targetArgs, baAttrPath targetArgs) of
+    targetOf kind targetArgs = case (baSource targetArgs, baArgument targetArgs, baAttrPath targetArgs) of
       (Just _, Just _, Just _) -> Left (oneAttributePath kind)
-      (Just (flag, source), argument, attrPath) -> finished (flaggedTarget flag source (mfilter (/= ".") argument <|> attrPath))
-      (Nothing, argument, attrPath) -> case argumentSource <$> argument <|> defaultSource kind of
-        Nothing -> Left (targetWord kind ++ " requires a PATH, <NAME>, -, --file FILE or --expr EXPR")
-        Just source -> finished (FromSource source attrPath)
-      where
-        finished target = Right opts {optCommand = targetCommand kind target targetArgs}
+      (Just (flag, source), argument, attrPath) -> Right (flaggedTarget flag source (mfilter (/= ".") argument <|> attrPath))
+      (Nothing, argument, attrPath) -> case (maybe (namedByDefault kind) argumentNamed argument, attrPath) of
+        (NamedSource source, _) -> Right (FromSource source attrPath)
+        (NamedFlake given, Nothing) -> Right (FromFlake given)
+        (NamedFlake given, Just path) -> Left (targetWord kind ++ ": -A selects from a file or an expression; name an attribute of a flake after its #, as in " ++ takeWhile (/= '#') given ++ "#" ++ path)
     oneAttributePath kind = targetWord kind ++ " accepts one attribute path"
     -- Sub-parser for the commands under derivation.
     goDerivation _ [] = Left "derivation: expected a subcommand (show)"

@@ -25,6 +25,12 @@ module Nix.Eval.IO
     failureRaised,
     refusingImports,
 
+    -- * What a session fetched
+    SessionFetches,
+    noFetches,
+    sessionFetches,
+    adoptFetches,
+
     -- * Sessions
     SessionSettings (..),
     SessionStore (..),
@@ -90,7 +96,7 @@ import Control.Exception
     try,
     tryJust,
   )
-import Control.Monad (foldM, forM, guard, mfilter, unless, void, when, (>=>))
+import Control.Monad (filterM, foldM, forM, guard, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ReaderT (..), ask, asks, local)
@@ -607,6 +613,9 @@ data EvalState = EvalState
     esRegistryEntries :: !(IORef Registries),
     -- | What each input fetched so far gave ('inputTree').
     esFetchedInputs :: !(IORef (Map Input FetchedInput)),
+    -- | The files whose parse warned of something, by the path each was read
+    -- at.  A command warns of each once, in whichever of its sessions.
+    esWarnedFiles :: !(IORef (Set BS.ByteString)),
     -- | The store paths of the writes a fetcher made, which upstream's
     -- fetchers add to the store in any mode, so a read-only session
     -- reads them where it refuses what evaluation computed.
@@ -827,6 +836,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
   searchPathEntries <- newIORef Map.empty
   copyPaths <- newIORef Set.empty
   fetchedInputs <- newIORef Map.empty
+  warnedFiles <- newIORef Set.empty
   fetched <- newIORef Set.empty
   allowedPaths <- newIORef noAllowedPaths
   added <- newIORef Set.empty
@@ -850,6 +860,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
         esFlakeRegistries = registries,
         esRegistryEntries = registryEntries,
         esFetchedInputs = fetchedInputs,
+        esWarnedFiles = warnedFiles,
         esFetched = fetched,
         esBaseDir = baseDir,
         esStoreDir = storeDir,
@@ -3274,6 +3285,16 @@ importParsed parse = warnOfParse parse >> parsedOrRefused (parseResult parse)
 warnOfParse :: Parse -> EvalIO ()
 warnOfParse (Parse warnings _) = mapM_ (warnMessageBytes . renderParseWarning) warnings
 
+-- | Report what the parse of a file, given by the path it was read at, warned
+-- of, unless an earlier parse of the file was reported.
+warnOfFile :: BS.ByteString -> Parse -> EvalIO ()
+warnOfFile file parse@(Parse warnings _) = unless (null warnings) $ do
+  cell <- EvalIO (asks esWarnedFiles)
+  warned <- EvalIO (liftIO (readIORef cell))
+  unless (Set.member file warned) $ do
+    EvalIO (liftIO (writeIORef cell (Set.insert file warned)))
+    warnOfParse parse
+
 -- | 'importParsed' for a parse whose warnings are already reported: the
 -- source it gave, or the failure of the import.
 parsedOrRefused :: Either SourceError ParsedSource -> EvalIO ParsedSource
@@ -3704,7 +3725,7 @@ importSource evaluable target = do
       interned <- sessionNames
       let parse = parseNixWithScope currentHost interned rootNames (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
       wrapIO (modifyIORef' cacheRef (Map.insert (importKey target) (ImportParsed (parseResult parse))))
-      warnOfParse parse
+      warnOfFile (importTargetAt target) parse
       evaluable (parseResult parse) >>= evaluatedImport target
 
 -- | What an import's value is kept under: what names the file, and the path
@@ -3783,6 +3804,30 @@ runEvalIOTraced st (EvalIO action) = do
       | Just (NixEvalError _ failure _) <- fromException err -> pure (Left failure)
       | Just (NixAbortError failure _ _) <- fromException err -> pure (Left failure)
       | otherwise -> pure (Left (untracedFailure (exceptionMessage err)))
+
+-- | What a session fetched for each input, for a later session of the same
+-- command to go on from, and the files it warned of.  A look at the same work
+-- tree twice could find two trees, and would warn of its changes twice, as
+-- another parse of a file would of what is in it.
+data SessionFetches = SessionFetches !(Map Input FetchedInput) !(Set BS.ByteString)
+
+-- | Nothing fetched.
+noFetches :: SessionFetches
+noFetches = SessionFetches Map.empty Set.empty
+
+-- | What a session has fetched so far.
+sessionFetches :: EvalState -> IO SessionFetches
+sessionFetches st = SessionFetches <$> readIORef (esFetchedInputs st) <*> readIORef (esWarnedFiles st)
+
+-- | Take over what an earlier session fetched, as this session's own
+-- fetches.  A tree the store no longer holds is left to be fetched again.
+adoptFetches :: SessionFetches -> EvalIO ()
+adoptFetches (SessionFetches fetches warned) = do
+  warnedCell <- EvalIO (asks esWarnedFiles)
+  EvalIO (liftIO (modifyIORef' warnedCell (<> warned)))
+  held <- Map.fromList <$> filterM (adoptStorePath . fetchedPath . snd) (Map.toList fetches)
+  cell <- EvalIO (asks esFetchedInputs)
+  EvalIO (liftIO (modifyIORef' cell (<> held)))
 
 -- | The failure an action raises, for a caller that reports it and goes on
 -- evaluating.

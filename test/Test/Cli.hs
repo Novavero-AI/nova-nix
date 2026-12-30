@@ -4202,18 +4202,7 @@ testInstantiateCLI = do
       dependency = derivationOf "dependency" ""
       dependent = "let dep = " <> dependency <> "; in " <> derivationOf "dependent" "args = [ \"-c\" \"echo ${dep}\" ]; "
       parsed = fmap Cli.optCommand . Cli.parseArgs
-      targetOf = fmap targetIn . parsed
-      targetIn = \case
-        Cli.CmdEval target -> Just target
-        Cli.CmdInstantiate target _ -> Just target
-        Cli.CmdBuild target _ _ -> Just target
-        Cli.CmdBundle target _ -> Just target
-        Cli.CmdDevelop target _ -> Just target
-        Cli.CmdPrintDevEnv target _ _ -> Just target
-        Cli.CmdTrust target _ _ -> Just target
-        Cli.CmdDerivationShow target _ _ -> Just target
-        Cli.CmdProfileAdd target _ _ -> Just target
-        _ -> Nothing
+      targetOf = fmap Cli.commandTarget . parsed
       instantiating = Cli.CmdInstantiate (Cli.FromSource (Cli.TargetExpr "1") Nothing)
   parses <-
     sequence
@@ -4227,18 +4216,18 @@ testInstantiateCLI = do
           assertEqual "a file" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetFile "f.nix") (Just "a.b")) Nothing)) (parsed ["instantiate", "f.nix", "-A", "a.b"])
             `andThen` assertEqual "a search path name" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetSearchPath "nixpkgs") (Just "hello")) Nothing)) (parsed ["instantiate", "<nixpkgs>", "--attr", "hello"])
             `andThen` assertEqual "no target" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing) Nothing)) (parsed ["instantiate"])
-            `andThen` assertEqual "two targets" (Left "instantiate takes one PATH, <NAME> or -, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
+            `andThen` assertEqual "two targets" (Left "instantiate takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
         -- nix-instantiate reads ./default.nix given no file and nix-build
         -- builds . given no target; a bare nova-nix is still a usage error.
-        runTest "eval and instantiate given no target read nix-instantiate's default, build and trust nix-build's, and the rest still ask for one" $
+        runTest "eval and instantiate given no target read nix-instantiate's default, build and trust nix-build's, and the rest the flake of the working directory" $
           assertEqual "eval" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing))) (parsed ["eval"])
             `andThen` assertEqual "eval with a flag" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing))) (parsed ["eval", "--strict"])
             `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.FromSource (Cli.TargetFile ".") (Just "hello")) (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "-A", "hello"])
             `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetFile ".") Nothing) Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust"])
             `andThen` assertEqual "no command" (Right Cli.CmdUsage) (parsed [])
-            `andThen` assertEqual "develop" (Left "develop requires a PATH, <NAME>, -, --file FILE or --expr EXPR") (parsed ["develop"])
-            `andThen` assertEqual "print-dev-env" (Left "print-dev-env requires a PATH, <NAME>, -, --file FILE or --expr EXPR") (parsed ["print-dev-env"])
-            `andThen` assertEqual "profile add" (Left "profile add requires a PATH, <NAME>, -, --file FILE or --expr EXPR") (parsed ["profile", "add"]),
+            `andThen` assertEqual "develop" (Right (Just (Cli.FromFlake "."))) (targetOf ["develop"])
+            `andThen` assertEqual "print-dev-env" (Right (Just (Cli.FromFlake "."))) (targetOf ["print-dev-env"])
+            `andThen` assertEqual "profile add" (Right (Just (Cli.FromFlake "."))) (targetOf ["profile", "add"]),
         -- `-` stands for the file each command reads, as upstream's `-`
         -- (nix-instantiate, nix-build) and `--file -` (the nix commands).
         runTest "- names standard input as the target of every command that takes one, and is one target" $
@@ -4246,11 +4235,11 @@ testInstantiateCLI = do
            in assertEqual "each command" (map (const (Right (Just (Cli.FromSource Cli.TargetStdin Nothing)))) targetCommands) [targetOf (command ++ ["-"]) | command <- targetCommands]
                 `andThen` assertEqual "among flags" (Right (Cli.CmdInstantiate (Cli.FromSource Cli.TargetStdin (Just "a")) (Just "root"))) (parsed ["instantiate", "--add-root", "root", "-", "-A", "a"])
                 `andThen` assertEqual "eval's flags after it" (Right (Cli.CmdEval (Cli.FromSource Cli.TargetStdin Nothing))) (parsed ["eval", "-", "--strict"])
-                `andThen` assertEqual "a second target" (Left "build takes one PATH, <NAME> or -, not two") (parsed ["build", "-", "f.nix"])
+                `andThen` assertEqual "a second target" (Left "build takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["build", "-", "f.nix"])
                 `andThen` assertEqual "a file named -" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./-") Nothing))) (parsed ["eval", "./-"]),
         runTest "a command's name after eval's target is an argument eval does not take, not a second command" $
-          assertEqual "eval" (Left "eval takes one PATH, <NAME> or -, not two") (parsed ["eval", "f.nix", "eval"])
-            `andThen` assertEqual "build with a target" (Left "eval takes one PATH, <NAME> or -, not two") (parsed ["eval", "f.nix", "build", "g.nix"]),
+          assertEqual "eval" (Left "eval takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["eval", "f.nix", "eval"])
+            `andThen` assertEqual "build with a target" (Left "eval takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["eval", "f.nix", "build", "g.nix"]),
         runTest "--file names the file whatever its name, and - standard input" $
           assertEqual
             "files"

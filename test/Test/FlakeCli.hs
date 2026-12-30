@@ -1,0 +1,561 @@
+-- | Tests of the commands that take a flake: which arguments name one, and,
+-- through the program itself, how one is found, what each command makes of its
+-- outputs, and the settings it asks for.
+module Test.FlakeCli
+  ( testFlakeArguments,
+    testFlakeEvalCLI,
+    testFlakeInputsCLI,
+    testFlakeBuildCLI,
+    testFlakeShellCLI,
+    testFlakeSettingsCLI,
+  )
+where
+
+import Control.Exception (bracket, finally)
+import Control.Monad (filterM)
+import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
+import qualified Data.ByteString as BS
+import Data.Either (isLeft)
+import Data.List (isSuffixOf)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes)
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import HttpFixture (Reply (..), httpResponse, withHttpServer)
+import qualified Nix.Cli.Args as Cli
+import Nix.Eval (currentSystemStr)
+import Nix.Eval.CanonPath (canonPathValue)
+import Nix.Fetch.Input (narHashText)
+import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
+import Nix.Json (Json (..), parseJson)
+import qualified Nix.Profile.Generation as Gen
+import Nix.Store (closeStore, isValid, openStore)
+import Nix.Store.Path (StoreDir (..))
+import qualified NovaCache.NAR as NAR
+import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory)
+import qualified System.Directory as Dir
+import System.Exit (ExitCode (..))
+import System.FilePath (searchPathSeparator, takeFileName, (</>))
+import System.IO (hSetBinaryMode)
+import qualified System.Info as SI
+import qualified System.Process as Proc
+import Test.BuildUser (runsAsRoot)
+import Test.Harness (andThen, assertEqual, bytesText, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, testLogger, urlPathOf, withTestShell)
+
+-- ---------------------------------------------------------------------------
+-- The command line
+-- ---------------------------------------------------------------------------
+
+-- | Which arguments of a command name a flake.
+testFlakeArguments :: IO [Bool]
+testFlakeArguments = do
+  putStrLn "flake-arguments"
+  sequence
+    [ runTest "an argument names a flake by its spelling alone" $
+        assertEqual "flakes" [] (filter (not . Cli.namesFlake) flakes)
+          `andThen` assertEqual "files" [] (filter Cli.namesFlake files),
+      runTest "every command takes a flake" $
+        assertEqual
+          "commands"
+          [ Right (Cli.CmdEval flake),
+            Right (Cli.CmdBuild flake (Cli.OutLinkAt "result") Gen.MakeChanges),
+            Right (Cli.CmdInstantiate flake Nothing),
+            Right (Cli.CmdBundle flake Nothing),
+            Right (Cli.CmdTrust flake Cli.TrustLines Cli.IndentedOnTerminal),
+            Right (Cli.CmdDerivationShow flake Cli.TargetDerivation Cli.IndentedOnTerminal),
+            Right (Cli.CmdPrintDevEnv flake Cli.DevEnvScript Cli.IndentedOnTerminal),
+            Right (Cli.CmdProfileAdd flake Cli.DefaultProfile Nothing)
+          ]
+          [parsed (command ++ [".#a^dev"]) | command <- [["eval"], ["build"], ["instantiate"], ["bundle"], ["trust"], ["derivation", "show"], ["print-dev-env"], ["profile", "add"]]],
+      runTest "with no target the commands that model nix's read the flake of the working directory, and the others a file" $
+        assertEqual
+          "targets"
+          (replicate 4 (Right (Just (Cli.FromFlake "."))) ++ replicate 3 (Right (Just (Cli.FromSource (Cli.TargetFile ".") Nothing))) ++ replicate 2 (Right (Just (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing))))
+          (map targetOf [["develop"], ["print-dev-env"], ["derivation", "show"], ["profile", "add"], ["build"], ["bundle"], ["trust"], ["eval"], ["instantiate"]]),
+      runTest "a flake is evaluated purely by every command, and a file is not" $
+        assertEqual "flakes" (replicate 3 (Right True)) (map purely [["eval", ".#a"], ["build", "path:."], ["develop"]])
+          `andThen` assertEqual "files" (replicate 2 (Right False)) (map purely [["eval", "."], ["build"]]),
+      runTest "--arg and --argstr are refused beside a flake, wherever they are" $
+        assertEqual
+          "refused"
+          (replicate 4 (Left "error: '--arg' and '--argstr' are incompatible with flakes"))
+          (map parsed [["eval", ".#a", "--argstr", "x", "y"], ["--arg", "x", "1", "eval", ".#a"], ["build", "--arg", "x", "1", ".#a"], ["develop", "--arg", "x", "1"]]),
+      runTest "-A is refused beside a flake, in either order, and beside the flake a command reads by default" $
+        assertEqual "refused" [True, True, True] (map (isLeft . parsed) [["build", ".#", "-A", "a"], ["build", "-A", "a", "path:."], ["develop", "-A", "a"]])
+          `andThen` assertEqual "message" (Left "build: -A selects from a file or an expression; name an attribute of a flake after its #, as in path:.#a") (parsed ["build", "-A", "a", "path:."]),
+      runTest "one target is taken, a flake or not" $
+        assertEqual "two" (Left "build takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["build", ".#a", "."])
+          `andThen` assertEqual "eval" True (isLeft (parsed ["eval", ".#a", ".#b"])),
+      runTest "the last of --accept-flake-config and --no-accept-flake-config stands" $
+        assertEqual
+          "accepts"
+          [Right Nothing, Right (Just True), Right (Just False), Right (Just True)]
+          (map (fmap Cli.optAcceptFlakeConfig . Cli.parseArgs) [["eval", ".#a"], ["eval", "--accept-flake-config", ".#a"], ["build", "--accept-flake-config", ".#a", "--no-accept-flake-config"], ["eval", ".#a", "--accept-flake-config"]])
+    ]
+  where
+    flake = Cli.FromFlake ".#a^dev"
+    parsed args = Cli.optCommand <$> Cli.parseArgs args
+    targetOf args = Cli.commandTarget <$> parsed args
+    purely args = Cli.evaluatesPurelyByDefault <$> parsed args
+    flakes = [".#", ".#hello", "#hello", "./x#", "nixpkgs#", "github:o/r", "github:o/r#hello", "path:./x", "flake:nixpkgs", "gitlab:o/r", "sourcehut:~o/r", "git+file:///x", "git+https://h/x", "hg+file:///x", "tarball+https://h/x", "file+https://h/x", "https://host/x.tar.gz#hello", "./a#b.nix"]
+    files = [".", "./x", "x.nix", "nixpkgs", "./github:x", "https://host/x.tar.gz", "/nix/store/x", "C:\\x", "path", "github", "flake.nix", "fileplus"]
+
+-- ---------------------------------------------------------------------------
+-- Running the program
+-- ---------------------------------------------------------------------------
+
+-- | What a run came to: its status, and the lines of its standard output and
+-- error.
+type Ran = (ExitCode, [Text], [Text])
+
+-- | A run of the program, in a directory below the fixture's, with lines
+-- added to its configuration.
+type Run = FilePath -> String -> [String] -> IO Ran
+
+-- | The same as a process that is not started yet.
+type Program = FilePath -> String -> [String] -> Proc.CreateProcess
+
+-- | Run a group of tests over a directory of flakes, each given by its name
+-- and its files, with a run of the program that has the feature flakes need
+-- turned on, a store and a home of its own, no registry and no sandbox, and
+-- looks for programs in the directory's @bin@ first.
+withFlakes :: String -> [(FilePath, [(FilePath, Text)])] -> (FilePath -> Run -> IO [Bool]) -> IO [Bool]
+withFlakes name flakes group = withFlakeProgram name flakes $ \root program -> group root (runOf program)
+
+-- | 'withFlakes' for a group that starts the program itself.
+withFlakeProgram :: String -> [(FilePath, [(FilePath, Text)])] -> (FilePath -> Program -> IO [Bool]) -> IO [Bool]
+withFlakeProgram name flakes group = do
+  putStrLn ("cli/" <> name)
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  let root = tmpBase </> ("nova-nix-test-cli-" <> name)
+  forceRemoveIfExists root
+  ambient <- withEmptyHome root <$> isolatedStoreEnvironment root
+  exe <- builtExecutable
+  dataDir <- Dir.makeAbsolute "data"
+  let environment config =
+        [ ("NIX_CONFIG", noCachesConfig <> "sandbox = false\nexperimental-features = flakes\nflake-registry =\n" <> config),
+          ("NIX_DATA_HOME", root </> "data"),
+          ("NIX_DATA_DIR", dataDir),
+          ("PATH", (root </> "bin") <> maybe "" (searchPathSeparator :) (lookup "PATH" ambient))
+        ]
+          ++ filter ((`notElem` ["NIX_CONFIG", "NIX_DATA_HOME", "NIX_DATA_DIR", "PATH", "out"]) . fst) ambient
+      program directory config args = (Proc.proc exe (args ++ ["--store", root </> "store"])) {Proc.env = Just (environment config), Proc.cwd = Just (root </> directory), Proc.std_in = Proc.NoStream}
+  flip finally (forceRemoveIfExists root) $ do
+    mapM_ (\(flake, files) -> mapM_ (uncurry (writeBelow (root </> flake))) files) flakes
+    group root program
+  where
+    writeBelow directory file text = do
+      createDirectoryIfMissing True directory
+      BS.writeFile (directory </> file) (TE.encodeUtf8 text)
+
+-- | The runs of a program.
+runOf :: Program -> Run
+runOf program directory config args = ranOf (program directory config args)
+
+-- | What a process comes to.
+ranOf :: Proc.CreateProcess -> IO Ran
+ranOf program =
+  Proc.withCreateProcess program {Proc.std_out = Proc.CreatePipe, Proc.std_err = Proc.CreatePipe} $ \_ outPipe errPipe process -> do
+    mapM_ (`hSetBinaryMode` True) (catMaybes [outPipe, errPipe])
+    out <- maybe (pure BS.empty) BS.hGetContents outPipe
+    err <- maybe (pure BS.empty) BS.hGetContents errPipe
+    code <- Proc.waitForProcess process
+    pure (code, textLines out, textLines err)
+  where
+    -- A byte that is not UTF-8 is read as the character of its number, so
+    -- that it differs from the character that stands for one.
+    textLines = T.lines . T.filter (/= '\r') . TE.decodeUtf8With (const (fmap (toEnum . fromIntegral)))
+
+-- | A test that a run comes to this.
+comesTo :: Text -> IO Ran -> Ran -> IO Bool
+comesTo label ran expected = runTestM label (assertEqual label expected <$> ran)
+
+-- | A test that a run succeeds, prints these lines and says nothing.
+prints :: Text -> IO Ran -> [Text] -> IO Bool
+prints label ran expected = comesTo label ran (ExitSuccess, expected, [])
+
+-- | A test that a run fails with these lines and prints nothing.
+fails :: Text -> IO Ran -> [Text] -> IO Bool
+fails label ran expected = comesTo label ran (ExitFailure 1, [], expected)
+
+-- ---------------------------------------------------------------------------
+-- The flakes
+-- ---------------------------------------------------------------------------
+
+-- | A flake with outputs of every kind a target reaches, whose packages the
+-- shell given builds.
+namedFlake :: Text -> Text
+namedFlake shell =
+  T.unlines
+    [ "{",
+      "  outputs = { self }:",
+      "    let",
+      "      system = \"" <> currentSystemStr <> "\";",
+      "      builder = " <> nixQuotedPath (T.unpack shell) <> ";",
+      "      package = name: derivation { inherit name system builder; args = [ \"-c\" \"printf ${name} > $out\" ]; };",
+      "      two = derivation { name = \"two\"; inherit system builder; outputs = [ \"out\" \"dev\" ]; args = [ \"-c\" \"printf out > $out; printf dev > $dev\" ]; };",
+      "    in {",
+      "      packages.${system} = {",
+      "        default = package \"default\";",
+      "        hello = package \"hello\" // { meta.priority = 3; };",
+      "        inherit two;",
+      "        man = two // { meta.outputsToInstall = [ \"out\" \"dev\" ]; };",
+      "        string = \"${two.dev}\";",
+      "        file = ./data;",
+      "        \"dotted.name\" = package \"dotted\";",
+      "      };",
+      "      legacyPackages.${system} = { old = package \"old\"; hello = package \"hidden\"; };",
+      "      devShells.${system}.hello = 1;",
+      "      set = { a = 1; b = [ \"x\" null ]; };",
+      "      shown = { drv = two; fails = throw \"no\\nmore\"; };",
+      "      twice = let once = { a = 1; }; in { first = once; second = once; };",
+      "      endless = let next = n: { inherit n; below = next (n + 1); }; in next 0;",
+      "      impure = builtins ? currentSystem;",
+      "      broken = throw \"broken\";",
+      "    };",
+      "}"
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Naming and evaluating
+-- ---------------------------------------------------------------------------
+
+-- | Flakes given to @eval@: how each is named, found and evaluated, and how a
+-- value of one prints.
+testFlakeEvalCLI :: IO [Bool]
+testFlakeEvalCLI = withTestShell $ \shell ->
+  withFlakes
+    "flake-eval"
+    [ ("named", [("flake.nix", namedFlake shell), ("data", "data"), ("default.nix", "\"the file\"")]),
+      ("named" </> "below", [("nothing", "")]),
+      ("latin", [("flake.nix", "{ outputs = { self }: { read = [ (builtins.readFile ./word) ]; }; }")]),
+      ("cursed", [("flake.nix", "{ outputs = { self }: let or = 1; same = x: x; in { value = builtins.length [ same or ]; }; }")]),
+      ("empty", [("nothing", "")])
+    ]
+    $ \root run -> do
+      _ <- makeGitFixture (root </> "tracked") [("flake.nix", "{ outputs = { self }: { files = builtins.attrNames (builtins.readDir ./.); }; }")]
+      BS.writeFile (root </> "tracked" </> "loose") "loose"
+      BS.writeFile (root </> "latin" </> "word") "caf\xE9"
+      BS.writeFile (root </> "registry.json") (TE.encodeUtf8 ("{\"version\":2,\"flakes\":[{\"from\":{\"type\":\"indirect\",\"id\":\"known\"},\"to\":{\"type\":\"path\",\"path\":" <> nixQuotedPath (T.unpack (canonPathValue (T.pack (root </> "named")))) <> "}}]}"))
+      createDirectoryIfMissing True (root </> "needy")
+      BS.writeFile (root </> "needy" </> "flake.nix") (TE.encodeUtf8 ("{ inputs.leaf.url = \"path:" <> urlPathOf (root </> "named") <> "\"; outputs = { self, leaf }: { value = leaf.set.a; }; }"))
+      let named = root </> "named"
+          eval directory args = run directory "" ("eval" : args)
+          shownPath path = "\"" <> canonPathValue (T.pack path) <> "\""
+          pathUrl = "path:" <> T.unpack (urlPathOf named)
+          notProvided attributes = "error: flake '" <> T.pack pathUrl <> "' does not provide attribute " <> attributes
+          onSystem = T.replace "SYSTEM" currentSystemStr
+      dirtied <- eval "tracked" ["--json", ".#files"]
+      _ <- fixtureGit (root </> "tracked") ["add", "-N", "loose"]
+      changed <- eval "tracked" ["--json", ".#files"]
+      sequence
+        [ prints "a flake is named by a path, a URL, a fragment alone and from below it" (concatRuns [eval "named" ["--json", ".#set.a"], eval "named" ["--json", "#set.a"], eval "empty" ["--json", "../named#set.a"], eval "empty" ["--json", pathUrl <> "#set.a"], eval "empty" ["--json", named <> "#set.a"]]) (replicate 5 "1"),
+          comesTo "a flake above the directory is found, and that is said" (eval ("named" </> "below") ["--json", ".#set.a"]) (ExitSuccess, ["1"], ["path " <> shownPath (named </> "below") <> " does not contain a 'flake.nix', searching up"]),
+          prints "a directory is its default.nix, and with a # its flake" (concatRuns [eval "named" ["."], eval "named" ["--raw", ".#default.name"], eval "named" []]) ["\"the file\"", "default", "\"the file\""],
+          prints "a value prints whole, with no --strict" (eval "named" [".#set"]) ["{ a = 1; b = [ \"x\" null ]; }"],
+          prints "--json writes the whole value with no --strict" (eval "named" ["--json", ".#set"]) ["{\"a\":1,\"b\":[\"x\",null]}"],
+          runTestM "a derivation in a value prints as its path, and a part that fails as its error" $ do
+            (code, path, _) <- eval "named" ["--raw", ".#two.drvPath"]
+            shown <- eval "named" [".#shown"]
+            pure (assertEqual "path" ExitSuccess code `andThen` assertEqual "shown" (ExitSuccess, ["{ drv = \x00AB" <> "derivation " <> T.concat path <> "\x00BB; fails = \x00AB" <> "error: no", "more\x00BB; }"], []) shown),
+          prints "a set in it twice prints as repeated the second time" (eval "named" [".#twice"]) ["{ first = { a = 1; }; second = \x00ABrepeated\x00BB; }"],
+          prints "a string that is not UTF-8 prints as its own bytes" (eval "latin" [".#read"]) ["[ \"caf\xE9\" ]"],
+          runTestM "what the parse of a flake.nix warns of is said once" $ do
+            (code, out, err) <- eval "cursed" ["--json", ".#value"]
+            pure (assertEqual "warned" (ExitSuccess, ["1"], 1) (code, out, length (filter ("uses `or` as an identifier" `T.isInfixOf`) err))),
+          fails "a value with no end is refused" (run "named" "max-call-depth = 100\n" ["eval", ".#endless"]) ["error: stack overflow; max-call-depth exceeded"],
+          prints "a name is looked for in packages, then in legacyPackages, then in the outputs" (concatRuns [eval "named" ["--raw", ".#hello.name"], eval "named" ["--raw", ".#old.name"], eval "named" ["--json", ".#set.a"]]) ["hello", "old", "1"],
+          prints "what follows a ^ is passed over" (eval "named" ["--json", ".#set.a^absent"]) ["1"],
+          prints "evaluation is pure, and is not with --impure" (concatRuns [eval "named" ["--json", ".#impure"], eval "named" ["--json", ".#impure", "--impure"]]) ["false", "true"],
+          fails "an output a flake has not is refused, with the places it was looked for in" (eval "empty" ["--json", pathUrl <> "#absent"]) [onSystem (notProvided "'packages.SYSTEM.absent', 'legacyPackages.SYSTEM.absent' or 'absent'")],
+          fails "an output misspelt is asked about" (eval "empty" ["--json", pathUrl <> "#helo"]) [onSystem (notProvided "'packages.SYSTEM.helo', 'legacyPackages.SYSTEM.helo' or 'helo'"), "       Did you mean hello?"],
+          prints "a registry names a flake" (run "empty" ("flake-registry = " <> (root </> "registry.json") <> "\n") ["eval", "--json", "known#set.a"]) ["1"],
+          fails "no registry names a flake" (eval "empty" ["absent#set"]) ["error: cannot find flake 'flake:absent' in the flake registries"],
+          fails "flakes have to be turned on" (run "named" "experimental-features =\n" ["eval", ".#set"]) ["warning: Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled", "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"],
+          fails "an outputs specifier that does not read is refused" (eval "named" [".#two^"]) ["error: invalid extended outputs specifier '.#two^'"],
+          runTestM "a flake whose lock file lacks an input is refused, naming the input" $ do
+            (code, out, err) <- eval "needy" ["--json", ".#value"]
+            written <- doesFileExist (root </> "needy" </> "flake.lock")
+            pure (assertEqual "refused" (ExitFailure 1, [], True, False) (code, out, any ("Added input 'leaf'" `T.isInfixOf`) err, written)),
+          runTestM "a work tree is what Git tracks, and a changed one is warned of once"
+            $ pure
+            $ assertEqual "clean but for a file Git does not know" (ExitSuccess, ["[\"flake.nix\"]"], []) dirtied
+              `andThen` assertEqual "changed" (ExitSuccess, ["[\"flake.nix\",\"loose\"]"], ["warning: Git tree '" <> canonPathValue (T.pack (root </> "tracked")) <> "' is dirty"]) changed
+        ]
+
+-- | What a command downloaded for a flake is valid in the store once it is
+-- through, and the next one asks the server for nothing.  Each input is a file
+-- that holds its own name.  The derivation names the second and nothing reads
+-- it, since a read has it added there and then.
+testFlakeInputsCLI :: IO [Bool]
+testFlakeInputsCLI = withTestShell $ \shell ->
+  withFlakes "flake-inputs" [("fetches", [])] $ \root run ->
+    withHttpServer (\path _ -> Send (httpResponse "200 OK" path)) $ \base requests _ -> do
+      let digest name = sha256Digest (NAR.serialise (NAR.NarRegular False ("/" <> TE.encodeUtf8 name)))
+          input name = "\"" <> name <> "\":{\"flake\":false,\"locked\":{\"narHash\":\"" <> bytesText (narHashText (digest name)) <> "\",\"type\":\"file\",\"url\":\"" <> base <> "/" <> name <> "\"},\"original\":{\"type\":\"file\",\"url\":\"" <> base <> "/" <> name <> "\"}}"
+          write file = BS.writeFile (root </> "fetches" </> file) . TE.encodeUtf8
+          eval args = run "fetches" "tarball-ttl = 0\n" ("eval" : args)
+          aterm = eval ["--aterm", ".#drv"]
+      createDirectoryIfMissing True (root </> "fetches")
+      write "flake.nix" . T.unlines $
+        [ "{",
+          "  inputs.one = { url = \"file+" <> base <> "/one\"; flake = false; };",
+          "  inputs.two = { url = \"file+" <> base <> "/two\"; flake = false; };",
+          "  outputs = { self, one, two }: {",
+          "    value = builtins.readFile one;",
+          "    drv = derivation { name = \"read\"; system = \"" <> currentSystemStr <> "\"; builder = " <> nixQuotedPath (T.unpack shell) <> "; inherit two; };",
+          "  };",
+          "}"
+        ]
+      write "flake.lock" ("{\"nodes\":{" <> input "one" <> "," <> input "two" <> ",\"root\":{\"inputs\":{\"one\":\"one\",\"two\":\"two\"}}},\"root\":\"root\",\"version\":7}")
+      values <- concatRuns [eval ["--json", ".#value"], eval ["--json", ".#value"]]
+      (code, first, _) <- aterm
+      (codeAgain, again, _) <- aterm
+      asked <- requests
+      paths <- either (fail . show) pure (traverse (makeFixedOutputPath "source" "sha256" NarIngestion . digest) ["one", "two"])
+      valid <- bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore (\store -> traverse (isValid store) paths)
+      sequence
+        [ runTestM "an input of a flake is downloaded once, and the command that did adds it to the store" . pure $
+            assertEqual "values" (ExitSuccess, ["\"/one\"", "\"/one\""], []) values
+              `andThen` assertEqual "derivations" (ExitSuccess, ExitSuccess, True) (code, codeAgain, first == again)
+              `andThen` assertEqual "requests" ["/one", "/two"] asked
+              `andThen` assertEqual "valid" [True, True] valid
+        ]
+
+-- | The runs after one another, as one: the first that fails, or else what
+-- they all wrote.
+concatRuns :: [IO Ran] -> IO Ran
+concatRuns runs = foldr joined (ExitSuccess, [], []) <$> sequence runs
+  where
+    joined (ExitSuccess, out, err) (code, outs, errs) = (code, out ++ outs, err ++ errs)
+    joined failed _ = failed
+
+-- ---------------------------------------------------------------------------
+-- Building
+-- ---------------------------------------------------------------------------
+
+testFlakeBuildCLI :: IO [Bool]
+testFlakeBuildCLI = withTestShell $ \shell ->
+  withFlakes
+    "flake-build"
+    [("named", [("flake.nix", namedFlake shell), ("data", "data"), ("default.nix", "{ }")])]
+    $ \root run -> do
+      links <- symlinksAvailable
+      let command = run "named" ""
+          build args = command (["build", "--no-out-link"] ++ args)
+          names (code, out, _) = (code, map (T.drop 33 . T.pack . takeFileName . T.unpack) out)
+          builds label args expected = runTestM label (assertEqual label (ExitSuccess, expected) . names <$> build args)
+          onSystem = T.replace "SYSTEM" currentSystemStr
+      sequence $
+        [ builds "a package is built and its path printed" [".#hello"] ["hello"],
+          builds "with no attribute the default package is" [".#"] ["default"],
+          builds "of a package with several outputs out is built" [".#two"] ["two"],
+          builds "or those it installs, in the order of their names" [".#man"] ["two-dev", "two"],
+          builds "or those after a ^" [".#man^dev"] ["two-dev"],
+          builds "or every one" [".#two^*"] ["two-dev", "two"],
+          builds "an output of a derivation that a string names is built" [".#string"] ["two-dev"],
+          builds "a path is copied to the store and printed" [".#file"] ["source"],
+          fails "an output a package has not is refused" (withoutPath <$> build [".#hello^absent"]) ["error: derivation 'DRV' does not have wanted outputs 'absent'"],
+          fails "a set is not searched for packages" (build [".#set"]) ["error: expected flake output attribute 'set' to be a derivation or path but found a set: { a = 1; b = \x00ABthunk\x00BB; }"],
+          fails "-A does not go with a flake" (build [".#", "-A", "hello"]) ["build: -A selects from a file or an expression; name an attribute of a flake after its #, as in .#hello"],
+          runTestM "instantiate, derivation show, trust and eval --aterm read the one derivation" $ do
+            (_, drv, _) <- command ["eval", "--raw", ".#two.drvPath"]
+            instantiated <- command ["instantiate", ".#two^dev"]
+            shown <- command ["derivation", "show", ".#two^dev"]
+            byDefault <- command ["derivation", "show"]
+            trusted <- command ["trust", "--json", ".#two"]
+            aterm <- command ["eval", "--aterm", ".#two"]
+            let shownNames (_, out, _) = case parseJson (T.concat out) of
+                  Right (JsonObject top) | Just (JsonObject derivations) <- Map.lookup "derivations" top -> map (T.drop 33) (Map.keys derivations)
+                  _ -> []
+                status (code, _, _) = code
+            pure $
+              assertEqual "instantiate" (map (T.pack . takeFileName . T.unpack) drv) ((\(_, out, _) -> map (T.pack . takeFileName . T.unpack) out) instantiated)
+                `andThen` assertEqual "derivation show" ["two.drv"] (shownNames shown)
+                `andThen` assertEqual "derivation show with no target" ["default.drv"] (shownNames byDefault)
+                `andThen` assertEqual "trust" ExitSuccess (status trusted)
+                `andThen` assertEqual "aterm" True ((\(_, out, _) -> any ("Derive(" `T.isPrefixOf`) out) aterm),
+          fails "a shell is looked for in devShells first" (command ["print-dev-env", ".#hello"]) ["error: expected flake output attribute '" <> onSystem "devShells.SYSTEM.hello" <> "' to be a derivation or path but found an integer: 1"],
+          runTestM "and then where a package is" $ do
+            (code, out, err) <- command ["develop", ".#absent"]
+            pure (assertEqual "looked for" (ExitFailure 1, [], [True]) (code, out, map (onSystem "attribute 'devShells.SYSTEM.absent', 'packages.SYSTEM.absent', 'legacyPackages.SYSTEM.absent' or 'absent'" `T.isInfixOf`) err))
+        ]
+          ++ [ runTestM "each output is linked by its name" $ do
+                 _ <- command ["build", ".#two^*"]
+                 _ <- command ["build", "--out-link", "file", ".#file"]
+                 targets <- traverse (Dir.getSymbolicLinkTarget . ((root </> "named") </>)) ["result", "result-dev", "file"]
+                 pure (assertEqual "links" ["two", "two-dev", "source"] (map (drop 33 . takeFileName) targets))
+             | links
+             ]
+  where
+    -- A message about a derivation, whose path the test shell decides.
+    withoutPath (code, out, err) = (code, out, map (\line -> let (start, path) = T.breakOn "/nix/store/" line in start <> if T.null path then "" else "DRV" <> T.dropWhile (/= '\'') path) err)
+
+-- ---------------------------------------------------------------------------
+-- Shells
+-- ---------------------------------------------------------------------------
+
+-- | A flake given to @develop@ and @print-dev-env@, with a stand-in for
+-- @bash@ that writes an environment as the builder of one, and as a shell
+-- prints its working directory and the file it is started with.
+testFlakeShellCLI :: IO [Bool]
+testFlakeShellCLI
+  | SI.os == "mingw32" = [] <$ (putStrLn "cli/flake-shell" >> putStrLn "  SKIP  POSIX only")
+  | otherwise =
+      withFlakes "flake-shell" [("shells" </> "below", [("nothing", "")]), ("bin", [("bash", standIn)])] $ \root run -> do
+        let bash = root </> "bin" </> "bash"
+            shells = root </> "shells"
+            shell args = run ("shells" </> "below") "" (args ++ ["--no-sandbox"])
+            text (_, out, _) = T.unlines out
+            holds piece = T.isInfixOf piece . text
+        BS.writeFile (shells </> "flake.nix") (TE.encodeUtf8 (shellFlake bash))
+        Dir.getPermissions bash >>= Dir.setPermissions bash . Dir.setOwnerExecutable True
+        interactive <- shell ["develop", "..#"]
+        phase <- shell ["develop", "..#", "--phase", "build"]
+        package <- shell ["develop", "..#package"]
+        printed <- shell ["print-dev-env", "..#"]
+        sequence
+          [ runTestM "the shell is devShells' default, with the prompt the flake asks for" . pure $
+              assertEqual "shell" [True, True] [holds "the-shell" interactive, holds "PS1='flake $(prompt)'" interactive],
+            runTestM "and an attribute that is no shell's is a package's" . pure $
+              assertEqual "package" [True, False] [holds "the-package" package, holds "the-shell" package],
+            runTestM "a phase runs in the flake's own directory, and a shell where it is started" . pure $
+              assertEqual "directories" (map T.pack [shells </> "below", shells]) (concatMap (\(_, out, _) -> take 1 out) [interactive, phase]),
+            runTestM "print-dev-env does not print the prompt" . pure $
+              assertEqual "script" [True, False] [holds "the-shell" printed, holds "prompt" printed]
+          ]
+  where
+    standIn =
+      T.unlines
+        [ "#!/bin/sh",
+          "if [ -n \"${out:-}\" ]; then",
+          "  printf '{\"bashFunctions\":{},\"variables\":{\"outputs\":{\"type\":\"exported\",\"value\":\"out\"},\"name\":{\"type\":\"exported\",\"value\":\"%s\"},\"out\":{\"type\":\"exported\",\"value\":\"%s\"}}}' \"$name\" \"$out\" > \"$out\"",
+          "else",
+          "  pwd",
+          "  for file; do :; done",
+          "  cat \"$file\"",
+          "fi"
+        ]
+    shellFlake bash =
+      T.unlines
+        [ "{",
+          "  nixConfig.bash-prompt = \"flake $(prompt)\";",
+          "  outputs = { self }:",
+          "    let made = name: derivation { inherit name; system = \"" <> currentSystemStr <> "\"; builder = " <> nixQuotedPath bash <> "; }; in {",
+          "      devShells." <> currentSystemStr <> ".default = made \"the-shell\";",
+          "      packages." <> currentSystemStr <> " = { default = made \"the-default\"; package = made \"the-package\"; };",
+          "    };",
+          "}"
+        ]
+
+-- ---------------------------------------------------------------------------
+-- Settings
+-- ---------------------------------------------------------------------------
+
+-- | The settings a flake asks for, with no terminal to ask in: those used
+-- without asking, those the user accepts or has kept an answer about, and
+-- those ignored.
+testFlakeSettingsCLI :: IO [Bool]
+testFlakeSettingsCLI = withTestShell $ \shell ->
+  withFlakeProgram
+    "flake-settings"
+    [ ("asks", [("flake.nix", asking shell "{ allow-import-from-derivation = false; bash-prompt = \"x\"; }")]),
+      ("bad", [("flake.nix", asking shell "{ max-call-depth = \"many\"; }")]),
+      ("computes", [("flake.nix", asking shell "{ sandbox = 1 == 1; }")]),
+      ("copies", [("flake.nix", asking shell "{ max-call-depth = ./data; }"), ("data", "data")]),
+      ("moves", [("flake.nix", asking shell "{ store = \"/nowhere\"; pure-eval = false; }")]),
+      ("loosens", [("flake.nix", asking shell "{ allow-import-from-derivation = true; }")]),
+      ("shows", [("flake.nix", asking shell "{ max-call-depth = \"ma\\nny\"; }")])
+    ]
+    $ \root program -> do
+      asRoot <- runsAsRoot
+      createDirectoryIfMissing True (root </> "opens")
+      BS.writeFile (root </> "opens" </> "flake.nix") (TE.encodeUtf8 ("{ nixConfig.restrict-eval = false; outputs = { self }: { value = builtins.readFile " <> nixQuotedPath (root </> "asks" </> "flake.nix") <> "; }; }"))
+      let run = runOf program
+          kept = root </> "data" </> "trusted-settings.json"
+          -- An import from derivation is refused only where the flake's
+          -- setting is used.
+          imports flags = ["eval", "--raw", ".#imported"] ++ flags
+          keeping answers action = do
+            createDirectoryIfMissing True (root </> "data")
+            BS.writeFile kept answers
+            action `finally` Dir.removeFile kept
+          -- The single files in the store that a path was copied to.
+          copies = Dir.listDirectory (root </> "store") >>= filterM (\entry -> ("-source" `isSuffixOf` entry &&) <$> doesFileExist (root </> "store" </> entry))
+          ignored name = ["warning: ignoring untrusted flake configuration setting '" <> name <> "'.", "Pass '--accept-flake-config' to trust it"]
+          -- A run without the line that says what it built, as only the first
+          -- one builds.
+          built (code, out, err) = (code, out, filter (not . ("building '" `T.isPrefixOf`)) err)
+          refused (code, _, err) = (code, any ("allow-import-from-derivation" `T.isInfixOf`) err, any ("ignoring untrusted" `T.isInfixOf`) err)
+          -- The program with a home that belongs to the superuser, so that it
+          -- goes on to the one the password database gives: that of whoever
+          -- runs the suite, which it only reads.  No variable names the data
+          -- directory without a home.
+          atHomeOfAnother started = started {Proc.env = (("HOME", "/") :) . filter ((`notElem` ["HOME", "NIX_DATA_HOME", "XDG_DATA_HOME"]) . fst) <$> Proc.env started}
+      sequence $
+        [ comesTo "a setting nobody trusts is ignored with a warning, and a prompt is used without one" (built <$> run "asks" "" (imports [])) (ExitSuccess, ["made"], ignored "allow-import-from-derivation"),
+          runTestM "with --accept-flake-config it is used, and nothing is said" $
+            assertEqual "refused" (ExitFailure 1, True, False) . refused <$> run "asks" "" (imports ["--accept-flake-config"]),
+          runTestM "and with the accept-flake-config setting, unless the flag turns it off" $ do
+            bySetting <- run "asks" "accept-flake-config = true\n" (imports [])
+            turnedOff <- run "asks" "accept-flake-config = true\n" (imports ["--no-accept-flake-config"])
+            pure (assertEqual "setting" (ExitFailure 1, True, False) (refused bySetting) `andThen` assertEqual "flag" (ExitSuccess, ["made"], ignored "allow-import-from-derivation") turnedOff),
+          runTestM "an answer that was kept is used, and said" $ do
+            (code, _, err) <- keeping "{\"allow-import-from-derivation\":{\"false\":true}}" (run "asks" "" (imports []))
+            no <- keeping "{\"allow-import-from-derivation\":{\"false\":false}}" (run "asks" "" (imports []))
+            let notice = "Using saved setting for 'allow-import-from-derivation = false' from " <> T.pack kept <> "."
+            pure $
+              assertEqual "trusted" (ExitFailure 1, [notice]) (code, take 1 err)
+                `andThen` assertEqual "untrusted" (ExitSuccess, ["made"], notice : ignored "allow-import-from-derivation") no,
+          runTestM "an answer about another value is none" $
+            assertEqual "ignored" (ExitSuccess, ["made"], ignored "allow-import-from-derivation") <$> keeping "{\"allow-import-from-derivation\":{\"true\":true}}" (run "asks" "" (imports [])),
+          runTestM "answers that do not read are refused, and are not written over" $ do
+            (code, out, err) <- keeping "{" (run "asks" "" (imports []))
+            pure (assertEqual "refused" (ExitFailure 1, [], [True]) (code, out, map (("error: cannot read the trusted settings in " <> T.pack kept) `T.isPrefixOf`) (take 1 err))),
+          fails "in the message a control character of the flake's is written as its escape" (run "shows" "" ["eval", "--json", ".#value", "--accept-flake-config"]) ["error: setting 'max-call-depth' has invalid value 'ma\\u000any'"],
+          runTestM "a flag that confines the evaluation holds whatever setting the user allows" $ do
+            open <- run "loosens" "allow-import-from-derivation = false\n" (imports ["--accept-flake-config"])
+            imported <- run "loosens" "" (imports ["--accept-flake-config", "--no-allow-import-from-derivation"])
+            (code, out, err) <- run "opens" "" ["eval", "--json", ".#value", "--impure", "--accept-flake-config", "--restrict-eval"]
+            pure $
+              assertEqual "over the configuration" (ExitSuccess, ["made"], []) (built open)
+                `andThen` assertEqual "no import from derivation" (ExitFailure 1, True, False) (refused imported)
+                `andThen` assertEqual "restricted" (ExitFailure 1, [], True) (code, out, any ("restricted mode" `T.isInfixOf`) err),
+          fails "a value a setting cannot take fails the command" (run "bad" "" ["eval", "--json", ".#value", "--accept-flake-config"]) ["error: setting 'max-call-depth' has invalid value 'many'"],
+          runTestM "a path is copied to the store once its setting is taken, and is the path of the copy" $ do
+            untaken <- run "copies" "" ["eval", "--json", ".#value"]
+            before <- copies
+            (code, _, err) <- run "copies" "" ["eval", "--json", ".#value", "--accept-flake-config"]
+            after <- copies
+            pure $
+              assertEqual "not taken" (ExitSuccess, ["1"], ignored "max-call-depth") untaken
+                `andThen` assertEqual "copies" ([], 1) (before, length after)
+                `andThen` assertEqual "refused" (ExitFailure 1, ["error: setting 'max-call-depth' has invalid value '/nix/store/" <> T.pack copy <> "'" | copy <- after]) (code, err),
+          runTestM "a setting is written out, and never computed" $ do
+            (code, _, err) <- run "computes" "" ["eval", "--json", ".#value"]
+            pure (assertEqual "refused" (ExitFailure 1, True) (code, any ("nixConfig" `T.isInfixOf`) err || any ("sandbox" `T.isInfixOf`) err)),
+          comesTo
+            "a flake moves neither the store nor pure evaluation, whatever is accepted, and that is said"
+            (run "moves" "" ["eval", "--json", ".#impure", "--accept-flake-config"])
+            (ExitSuccess, ["false"], ["warning: ignoring flake configuration setting '" <> name <> "', which no flake sets" | name <- ["pure-eval", "store"]]),
+          prints "a file's own nixConfig is no flake's" (run "asks" "" ["eval", "--json", "--expr", "(import ./flake.nix).nixConfig.bash-prompt", "--strict"]) ["\"x\""]
+        ]
+          ++ [ if SI.os == "mingw32" || asRoot
+                 then True <$ putStrLn "  SKIP  a home that is another user's (POSIX only, and not as root)"
+                 else runTestM "a home that is another user's is told of once, though the kept answers and the search path are both looked for in it" $ do
+                   (code, out, err) <- ranOf (atHomeOfAnother (program "asks" "" ["eval", "--json", ".#value", "--impure"]))
+                   pure (assertEqual "told" (ExitSuccess, ["1"], 1) (code, out, length (filter ("$HOME ('/') is not owned by you" `T.isInfixOf`) err)))
+             ]
+  where
+    asking shell settings =
+      T.unlines
+        [ "{",
+          "  nixConfig = " <> settings <> ";",
+          "  outputs = { self }: {",
+          "    value = 1;",
+          "    impure = builtins ? currentSystem;",
+          "    imported = builtins.readFile (derivation { name = \"made\"; system = \"" <> currentSystemStr <> "\"; builder = " <> nixQuotedPath (T.unpack shell) <> "; args = [ \"-c\" \"printf made > $out\" ]; });",
+          "  };",
+          "}"
+        ]

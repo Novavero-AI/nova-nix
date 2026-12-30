@@ -4,23 +4,32 @@
 -- what is asked, and the answers that are kept.
 module Test.FlakeSettings
   ( testFlakeSettings,
+    testFlakeQuestions,
   )
 where
 
+import Control.Exception (finally)
+import qualified Data.ByteString as BS
 import Data.Either (isLeft)
+import Data.Functor (void)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Config (ConfigAssignment (..))
+import Nix.Cli.FlakeSettings (settledConfig, takenSettings)
+import Nix.Config (ConfigAssignment (..), assignedSettings, defaultNixConfig, resolveConfig, storeSettingOverrides)
 import Nix.DataHome (DataHome (..), dataDirectory, readDataHome)
 import Nix.Flake.File (ConfigSetting (..), FlakeSetting (..))
 import Nix.Flake.Settings (AcceptSettings (..), AskedSetting (..), SettingRule (..), allowQuestion, askedSettings, ignoredWarning, neverUsedWarning, noTrustedSettings, readTrustedSettings, rememberAnswer, rememberQuestion, rememberedAnswer, renderTrustedSettings, savedNotice, saysYes, settingAssignments, settingRule)
 import Nix.HostPath (asciiPath)
+import Nix.Logger (plainLogger)
 import Numeric (showHex)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory)
+import System.FilePath ((</>))
 import qualified System.Info as SI
-import Test.Harness (andThen, assertEqual, quickly, runTest, runTestM, withEnvVar)
+import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, quickly, runTest, runTestM, withEnvVar)
 import qualified Test.QuickCheck as QC
 
 -- | What becomes of a flake's settings.
@@ -160,6 +169,80 @@ dataHomeTest
     isLocalAppData = \case
       LocalAppDataDataHome _ -> True
       _ -> False
+
+-- | The settings a command uses of those a flake asks for, the questions put
+-- to the user, and the answers kept for the next command.
+testFlakeQuestions :: IO [Bool]
+testFlakeQuestions = do
+  putStrLn "flake-questions"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-flake-questions"
+      kept = root </> "home" </> "data" </> "trusted-settings.json"
+      sandbox = AskedSetting "sandbox" "false"
+      substituters = AskedSetting "substituters" "https://a.invalid"
+      prompt = AskedSetting "bash-prompt" "$ "
+      keepAs = rememberQuestion
+      -- What a run comes to: the settings it uses, its questions, which are
+      -- answered from the list, and what it says.
+      taking home answers accept asked = do
+        said <- newIORef []
+        questions <- newIORef []
+        left <- newIORef answers
+        let note cell text = modifyIORef' cell (<> [text])
+            logger = plainLogger (\_ line -> note said (TE.decodeUtf8Lenient line)) (\_ -> pure ())
+            ask question = do
+              note questions question
+              readIORef left >>= \case
+                answer : rest -> answer <$ writeIORef left rest
+                [] -> pure False
+        taken <- withEnvVar "NIX_DATA_HOME" home . withEnvVar "XDG_DATA_HOME" "" $ takenSettings logger (if null answers then Nothing else Just ask) (pure (Right (asciiPath "h"))) accept asked
+        (,,) taken <$> readIORef questions <*> readIORef said
+      dataDir = root </> "home" </> "data"
+      fresh action = forceRemoveIfExists root >> createDirectoryIfMissing True root >> action
+  flip finally (forceRemoveIfExists root) $
+    sequence
+      [ runTestM "each setting is asked about by itself, and an answer that is kept is not asked for again" . fresh $ do
+          asked <- taking dataDir [True, True, False, True] AcceptTrusted [prompt, sandbox, substituters]
+          file <- BS.readFile kept
+          again <- taking dataDir [] AcceptTrusted [prompt, sandbox, substituters]
+          pure $
+            assertEqual "asked" (Right [prompt, sandbox], [allowQuestion sandbox, keepAs True, allowQuestion substituters, keepAs False], ["warning: " <> ignoredWarning substituters]) asked
+              `andThen` assertEqual "file" "{\"sandbox\":{\"false\":true},\"substituters\":{\"https://a.invalid\":false}}" file
+              `andThen` assertEqual "again" (Right [prompt, sandbox], [], [savedNotice (T.pack kept) sandbox, savedNotice (T.pack kept) substituters, "warning: " <> ignoredWarning substituters]) again,
+        runTestM "an answer that is not to be kept holds for one command" . fresh $ do
+          asked <- taking dataDir [True, False] AcceptTrusted [sandbox]
+          file <- doesFileExist kept
+          pure (assertEqual "asked" (Right [sandbox], [allowQuestion sandbox, keepAs True], []) asked `andThen` assertEqual "file" False file),
+        runTestM "whether to keep one is not asked of a value the file cannot hold" . fresh $ do
+          let bytes = AskedSetting "sandbox" "\xff"
+          assertEqual "asked" (Right [bytes], [allowQuestion bytes], []) <$> taking dataDir [True, True] AcceptTrusted [bytes],
+        runTestM "with no one to ask a setting is not used" . fresh $
+          assertEqual "unasked" (Right [], [], ["warning: " <> ignoredWarning sandbox]) <$> taking dataDir [] AcceptTrusted [sandbox],
+        runTestM "a setting no flake sets is not asked about, whatever the user accepts" . fresh $ do
+          let store = AskedSetting "store" "local"
+              said = ["warning: " <> neverUsedWarning store]
+          asked <- taking dataDir [True, True] AcceptTrusted [store]
+          accepted <- taking dataDir [True, True] AcceptEvery [sandbox, store]
+          pure (assertEqual "asked" (Right [], [], said) asked `andThen` assertEqual "accepted" (Right [sandbox], [], said) accepted),
+        runTest "the settings that are taken stand over the command line's, and a daemon is told of them" $
+          let flagged = [ConfigAssignment "sandbox" "true", ConfigAssignment "extra-substituters" "https://flag.invalid"]
+              told = do
+                config <- resolveConfig flagged
+                (settled, added) <- snd (settledConfig config (Map.fromList [("sandbox", ConfigBool False), ("substituters", ConfigString "https://a.invalid")]))
+                pure (storeSettingOverrides (assignedSettings flagged <> added) settled, storeSettingOverrides added settled)
+              allowed = Map.fromList [("sandbox", "false"), ("substituters", "https://a.invalid")]
+           in assertEqual "told" (Right (allowed, allowed)) told,
+        runTest "no control character of a setting is in what is said of it" $
+          assertEqual "refused" (Left "setting 'max-call-depth' has invalid value 'a\\u000ab'") (void (snd (settledConfig defaultNixConfig (Map.fromList [("max-call-depth", ConfigString "a\nb")]))))
+            `andThen` assertEqual "warned" ["unknown experimental feature '\\u001b[2J'"] (fst (settledConfig defaultNixConfig (Map.fromList [("experimental-features", ConfigString "\ESC[2J")]))),
+        runTestM "the answers are looked for only where one is needed, in a folder that has to be absolute" . fresh $ do
+          unneeded <- taking "" [True] AcceptTrusted [prompt]
+          (needed, questions, _) <- taking "" [True] AcceptTrusted [sandbox]
+          pure $
+            assertEqual "not needed" (Right [prompt], [], []) unneeded
+              -- On Windows the answers are not below the home.
+              `andThen` if SI.os == "mingw32" then Pass else assertEqual "needed" (Left "the home directory 'h' is not an absolute path", []) (needed, questions)
+      ]
 
 -- | An answer about one of a few settings, so that some are about one twice,
 -- none of which is used without asking.

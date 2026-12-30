@@ -152,7 +152,7 @@ thisPlaces say =
       let quiet = plainLogger (\_ _ -> pure ()) (\_ -> pure ())
           folder = fmap dropTrailingPathSeparator . OP.decodeFS
       cache <- readCacheHome (readHome quiet)
-      profile <- readProfileEnvironment quiet
+      profile <- readProfileEnvironment (readHome quiet)
       case (,) <$> cache <*> profile of
         Left why -> pure (Left why)
         Right (cacheHome, environment) -> do

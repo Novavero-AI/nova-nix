@@ -16,8 +16,9 @@ old generations, and works on a profile other than the default.
 
 ## Add a package
 
-`profile add` takes the target forms `build` takes, and a store path as well,
-but has no default target: it asks for one where `build` reads `.`. A path in
+`profile add` takes the target forms `build` takes, and a store path as well.
+With no target it adds the default package of the working directory's flake,
+where `build` reads the `default.nix` there. A path in
 the store, or a link that leads into it such as the `./result` a build makes,
 adds that store path:
 
@@ -33,6 +34,14 @@ selects an attribute of a set:
 ```sh
 nova-nix profile add .
 nova-nix profile add . -A hello
+```
+
+A package of a flake is named by the flake's reference and an attribute, with
+the experimental feature `flakes` turned on in `nix.conf`
+(`extra-experimental-features = flakes`):
+
+```sh
+nova-nix profile add '.#hello'
 ```
 
 The package is named after the names of its store paths without their

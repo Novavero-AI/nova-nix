@@ -27,11 +27,11 @@ held to it in five places:
   upstream Nix's worker protocol, and a nova-nix command can go through a
   daemon of upstream's.
 - **What you see.** `eval` prints a value as `nix-instantiate --eval` does, and
-  `derivation show` prints the JSON that `nix derivation show` prints. A
-  profile keeps its generations as `nix profile` does. A failed build exits
-  with status 100, 101, 102 or 104 as upstream's worker gives. Settings come
-  from `nix.conf` and `NIX_CONFIG`. nova-nix uses upstream's wording for the
-  errors and warnings it shares.
+  an output of a flake as `nix eval` does. `derivation show` prints the JSON
+  that `nix derivation show` prints. A profile keeps its generations as
+  `nix profile` does. A failed build exits with status 100, 101, 102 or 104 as
+  upstream's worker gives. Settings come from `nix.conf` and `NIX_CONFIG`.
+  nova-nix uses upstream's wording for the errors and warnings it shares.
 
 Upstream's releases do not always agree. Where they differ, nova-nix follows
 the newest of the releases the parity jobs pin, in behaviour and in messages. A
@@ -376,6 +376,16 @@ that may not be read and leaves it again with `..`, such as
 Upstream reads the file. An `import` of the link itself takes the target by
 name, and reads the file here too.
 
+### Reading a flake reference
+
+A path that leads through a loop of symlinks is refused with the path in the
+message. Upstream writes there what was left of it to follow, often nothing.
+
+An attribute is looked for in several places, such as `packages` and
+`legacyPackages`. An evaluation that fails on the way to one of them fails the
+command, also where another has the attribute. Upstream passes over a type
+error there, as if that place did not have it.
+
 ### Fetching a Git work tree
 
 `builtins.fetchGit` of a local repository named with neither a ref nor a
@@ -626,10 +636,49 @@ Under `restrict-eval`, `builtins.getFlake` fetches the flake it is given, and an
 input it has to lock, whether or not `allowed-uris` has them. An input that
 `flake.lock` locks has to be allowed. Upstream does the same.
 
+### A flake as a target
+
+A target names a flake where it holds a `#` or starts as only a flake reference
+does, such as `github:`. Any other target is a file or a directory, as it is to
+`nix-build`, where the `nix` commands read it as a flake reference: `build .` is
+the directory's `default.nix`, and `build '.#'` its flake. With no target `eval`,
+`instantiate`, `build`, `bundle` and `trust` read the `default.nix`, and
+`develop`, `print-dev-env`, `derivation show` and `profile add` the flake.
+
+A flake is evaluated as the `nix` commands evaluate one, and these differ:
+
+- `build` prints the path of each output it built, as it does for a file, where
+  `nix build` prints them only with `--print-out-paths`
+- a flake whose `flake.lock` does not lock every input is refused, with what
+  would have to change, since nova-nix does not write a lock file
+- `develop` starts the `bash` on `PATH` and not one from the flake's nixpkgs
+
+The settings a flake asks for in its `nixConfig` can give it the user's rights,
+so these are stricter than upstream's:
+
+- a control character, or one that shows as nothing or as a blank, is written as
+  an escape such as `\x{1b}` in the question whether a setting is allowed.
+  Upstream prints it as it is, so a flake can hide what it asks for
+- a question is asked only where both standard input and standard error are a
+  terminal, so an answer cannot be piped in
+- `flake-registry` is asked about like any other setting, since it says which
+  flake a name leads to. Upstream uses it without asking
+- each setting is asked about by itself. Upstream asks about none that follows
+  `accept-flake-config = true` once the user has allowed that
+- `store` and `pure-eval` are not asked about, since no flake changes the store
+  that a command uses or turns pure evaluation off, and a warning says so
+- a setting that is allowed stands over `nix.conf` and the command line's flags,
+  as upstream's does, but for `--pure-eval`, `--restrict-eval` and
+  `--no-allow-import-from-derivation`, which hold whatever the flake asks for
+- an answer about a setting that is a path is kept for that path in the flake's
+  source, so it is asked again when the source changes. Upstream keeps it for the
+  copy of the file, whose path changes only with the file
+- the folder of `trusted-settings.json`, which keeps the answers, has to be
+  absolute: a relative `NIX_DATA_HOME` or `XDG_DATA_HOME` counts as unset
+
 ### What nova-nix does not implement
 
-- The flake commands and naming a flake as a target, `nix-shell` and `nix-env`,
-  and `nix profile upgrade`. A flake is evaluated with `builtins.getFlake`.
+- The flake commands, `nix-shell` and `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).
@@ -643,8 +692,9 @@ input it has to lock, whether or not `allowed-uris` has them. An input that
   account.
 - The system call filter on Linux for processors other than x86, ARM and
   64-bit RISC-V. A build there is refused unless `filter-syscalls` is off.
-- A URL as a target. A target is a file, a directory, a `<NAME>` the search
-  path finds, `-` for standard input, or an expression given with `--expr`.
+- A plain URL as a target. A target is an output of a flake, a file, a
+  directory, a `<NAME>` the search path finds, `-` for standard input, or an
+  expression given with `--expr`.
 - Outputs after a `^` in the attribute path beside `--file` or `--expr`, as in
   `nix build --file default.nix hello^dev`. The `^` is a part of the name here.
 - More than one attribute path beside `--file` or `--expr`, each of which
