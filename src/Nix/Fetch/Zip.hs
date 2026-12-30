@@ -57,6 +57,12 @@
 -- directory, and a name with only backslashes in it, from a writer that
 -- marks itself MS-DOS, is read with slashes.
 --
+-- Every header holds when its entry was last modified as MS-DOS keeps a
+-- time: a date and a time of day in a zone it does not name, which
+-- libarchive takes for the zone of the machine that reads the archive.  The
+-- extra fields hold seconds that count from one moment everywhere, and
+-- stand in place of it ('Modified').
+--
 -- A file's contents are stored, deflated, or compressed by bzip2, xz or
 -- zstd, the methods libarchive reads with the libraries upstream builds
 -- it with, and each entry's CRC-32 and sizes are checked against its
@@ -104,6 +110,10 @@ module Nix.Fetch.Zip
     -- * Decoding
     zipDecoders,
 
+    -- * Times
+    DosTime (..),
+    dosMoment,
+
     -- * Checksums
     crc32,
     crc32In,
@@ -121,13 +131,13 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Foldable (foldlM)
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word16, Word32, Word64, Word8)
-import Foreign.C.Types (CUInt (..), CULong (..))
+import Foreign.C.Types (CInt (..), CUInt (..), CULong (..))
 import Foreign.Ptr (Ptr, castPtr)
 import Nix.Compression.Decoder (Call (..), Decoder (..), Status (..), bzip2Decoder, zstdDecoder, zstdOutputBytes)
 import qualified Nix.Compression.Stream as Stream
@@ -142,16 +152,17 @@ import System.IO.Unsafe (unsafeDupablePerformIO)
 -- Steps
 -- ---------------------------------------------------------------------------
 
--- | What a reader decodes an entry's compressed bytes with: for each
--- method it reads besides storing, what starts the decoding of one
--- entry's stream.  A deflate stream is raw, as a zip entry carries no zlib
--- or gzip frame.  A decoder that cannot be started gives its library's
--- reason, and so does one that fails.
+-- | What a reader decodes an entry with: for each method it reads besides
+-- storing, what starts the decoding of one entry's stream, and what gives
+-- the moment a MS-DOS time names.  A deflate stream is raw, as a zip entry
+-- carries no zlib or gzip frame.  A decoder that cannot be started gives its
+-- library's reason, and so does one that fails.
 data Decoders m = Decoders
   { decodeDeflate :: m (Zlib.DecompressStream m),
     decodeBzip2 :: m (Either Int (Decoder m Int)),
     decodeXz :: m (Lzma.DecompressStream m),
-    decodeZstd :: m (Either Text (Decoder m Text))
+    decodeZstd :: m (Either Text (Decoder m Text)),
+    decodeDosTime :: DosTime -> m Int64
   }
 
 -- | Why a zip stopped reading.  A header and a file's contents fail in
@@ -221,6 +232,7 @@ streamingEnv decoders pull = env
 -- libarchive's zip reader starts them: an xz entry holds one xz stream,
 -- not a run of them.  Its decoder's memory is held to the bound an xz
 -- download's is ("Nix.Compression.Stream"), where libarchive's has none.
+-- A MS-DOS time is read in this machine's zone ('dosMoment').
 zipDecoders :: Decoders IO
 zipDecoders =
   Decoders
@@ -232,7 +244,8 @@ zipDecoders =
             { Lzma.decompressConcatenated = False,
               Lzma.decompressMemLimit = xzDecoderMemoryBytes
             },
-      decodeZstd = zstdDecoder
+      decodeZstd = zstdDecoder,
+      decodeDosTime = dosMoment
     }
 
 -- ---------------------------------------------------------------------------
@@ -335,14 +348,22 @@ zip64Marker = 0xffffffff
 
 -- | The extra fields that change what an entry is: Zip64 sizes, the path
 -- Info-ZIP's Unicode field gives, and libarchive's own attributes field;
--- and those libarchive refuses when they are too short to hold what they
--- must: the extended timestamp field and WinZip's AES field.
-extraZip64, extraUnicodePath, extraAttributes, extraTimestamps, extraAes :: Word16
+-- and WinZip's AES field, which libarchive refuses when it is too short to
+-- hold what it must.
+extraZip64, extraUnicodePath, extraAttributes, extraAes :: Word16
 extraZip64 = 0x0001
 extraUnicodePath = 0x7075
 extraAttributes = 0x6c78
-extraTimestamps = 0x5455
 extraAes = 0x9901
+
+-- | The extra fields that say when an entry was last modified: NTFS's,
+-- PKWARE's for Unix, Info-ZIP's for Unix, and the extended timestamp field,
+-- which libarchive refuses when it is empty.
+extraNtfs, extraPkwareUnix, extraInfoZipUnix, extraTimestamps :: Word16
+extraNtfs = 0x000a
+extraPkwareUnix = 0x000d
+extraInfoZipUnix = 0x5855
+extraTimestamps = 0x5455
 
 -- | The bytes of WinZip's AES field: a vendor version, the vendor's two
 -- letters, a key strength and the method the data is compressed with.
@@ -433,6 +454,8 @@ data Local = Local
     -- | The file type and permission bits, none until a field gives them.
     localMode :: !Word16,
     localPath :: !ByteString,
+    -- | When the entry was last modified, by the best of what says so.
+    localModified :: !Modified,
     -- | Whether a Zip64 extra field was read, which makes the sizes of a
     -- data descriptor eight bytes each to libarchive's skip.
     localWide :: !Bool
@@ -440,7 +463,7 @@ data Local = Local
 
 -- | A header that says nothing yet, which the headers read fill in.
 blankLocal :: Local
-blankLocal = Local 0 0 0 0 0 0 0 0 BS.empty False
+blankLocal = Local 0 0 0 0 0 0 0 0 BS.empty (ByHeader (DosTime 0)) False
 
 hasFlag :: Word16 -> Local -> Bool
 hasFlag flag local = localFlags local .&. flag /= 0
@@ -464,10 +487,11 @@ sizeIsSet local = sizesInHeader local || (localUncompressed local > 0 && localUn
 -- | A local header's fixed fields laid over what the entry already has,
 -- and the lengths of the name and extra field after them.  The input is at
 -- least 'localHeaderBytes' long.  The header's own system byte and flags,
--- method, checksum and sizes replace the earlier ones, and the mode and
--- offset stay.  Read as @unzip@ reads, a header whose flags say the
--- checksum and sizes follow the data does not replace them: the ones the
--- entry has, the central directory's, stand.
+-- method, checksum and sizes replace the earlier ones, its time replaces
+-- one that a header gave ('refinedBy'), and the mode and offset stay.  Read
+-- as @unzip@ reads, a header whose flags say the checksum and sizes follow
+-- the data does not replace them: the ones the entry has, the central
+-- directory's, stand.
 parseLocal :: Reading -> Local -> ByteString -> (Local, Int, Int)
 parseLocal reading base bytes =
   ( base
@@ -476,7 +500,8 @@ parseLocal reading base bytes =
         localMethod = fromIntegral (field 8 2 bytes),
         localCrc = trusted (localCrc base) (fromIntegral (field 14 4 bytes)),
         localCompressed = trusted (localCompressed base) (field 18 4 bytes),
-        localUncompressed = trusted (localUncompressed base) (field 22 4 bytes)
+        localUncompressed = trusted (localUncompressed base) (field 22 4 bytes),
+        localModified = localModified base `refinedBy` ByHeader (DosTime (fromIntegral (field 10 4 bytes)))
       },
     fromIntegral (field 26 2 bytes),
     fromIntegral (field 28 2 bytes)
@@ -517,6 +542,7 @@ applyRecord reading ident body local
   | ident == extraUnicodePath = Right (unicodePath body local)
   | ReadLikeLibarchive <- reading, ident == extraAttributes = Right (attributes body local)
   | ReadLikeLibarchive <- reading, ident == extraTimestamps, BS.null body = Left "Incomplete extended time field"
+  | Just given <- modifiedField ident body = Right local {localModified = localModified local `refinedBy` given}
   | ReadLikeLibarchive <- reading, ident == extraAes, BS.length body < aesFieldBytes = Left "Incomplete AES field"
   | otherwise = Right local
 
@@ -536,6 +562,52 @@ zip64Fields body local = do
       | otherwise = Right (wide, BS.drop 8 bytes)
       where
         wide = field 0 8 bytes
+
+-- | When an extra field says its entry was last modified, if it does.
+-- PKWARE's and Info-ZIP's fields for Unix hold the time after that of the
+-- last access, and PKWARE's is read only when it holds the owner too, and
+-- the extended timestamp field holds it first, when a flag says so.
+modifiedField :: Word16 -> ByteString -> Maybe Modified
+modifiedField ident body
+  | ident == extraNtfs = ByNtfs <$> ntfsModified (BS.drop 4 body)
+  | ident == extraPkwareUnix, BS.length body >= 12 = Just (unixTime 4)
+  | ident == extraInfoZipUnix, BS.length body >= 8 = Just (unixTime 4)
+  | ident == extraTimestamps, BS.length body >= 5, field 0 1 body .&. 1 /= 0 = Just (unixTime 1)
+  | otherwise = Nothing
+  where
+    unixTime offset = ByUnix (unixSeconds (fromIntegral (field offset 4 body)))
+
+-- | The seconds a 32-bit Unix time counts.  One with its high bit set is a
+-- time before the epoch where that is in 1960 or later, and otherwise one
+-- after 2038, as libarchive takes it.
+unixSeconds :: Word32 -> Int64
+unixSeconds raw
+  | signed32 >= from1960 = signed32
+  | otherwise = fromIntegral raw
+  where
+    signed32 = fromIntegral (fromIntegral raw :: Int32)
+    from1960 = negate ((10 * 365 + 3) * 24 * 60 * 60)
+
+-- | The time in the attributes of an NTFS field, each a tag, a size and as
+-- many bytes: the first of the three times that an attribute of tag 1
+-- holds, from the last such attribute that has one.  It counts ticks of 100
+-- nanoseconds from 1601, and a count of none is a time the writer did not
+-- know.
+ntfsModified :: ByteString -> Maybe Int64
+ntfsModified = go Nothing
+  where
+    go !known rest
+      | BS.length rest < 4 || BS.length value < size = known
+      | otherwise = go (if tag == 1 && size == threeTimes && ticks /= 0 then Just seconds else known) after
+      where
+        tag = field 0 2 rest
+        size = fromIntegral (field 2 2 rest)
+        (value, after) = BS.splitAt size (BS.drop 4 rest)
+        ticks = field 0 8 value
+        seconds = fromInteger (toInteger ticks `div` ticksPerSecond - secondsTo1970)
+    threeTimes = 24
+    ticksPerSecond = 10000000
+    secondsTo1970 = 11644473600
 
 -- | The path Info-ZIP's Unicode field gives, when the CRC-32 it carries is
 -- of the path the header named, as a field written for an older name is
@@ -637,6 +709,62 @@ settle reading local = (kind, mode, path)
         | otherwise -> KindFile
     slash = 0x2f
     backslash = 0x5c
+
+-- ---------------------------------------------------------------------------
+-- Times
+-- ---------------------------------------------------------------------------
+
+-- | A time as MS-DOS packs one, the date in the high half: a year from 1980
+-- on, a month, a day, an hour, a minute and half of a second.
+newtype DosTime = DosTime Word32
+  deriving (Eq, Show)
+
+-- | When an entry was last modified, by what says so.
+data Modified
+  = -- | The entry's header.
+    ByHeader !DosTime
+  | -- | An extra field that counts seconds, as Unix does.
+    ByUnix !Int64
+  | -- | An NTFS extra field.
+    ByNtfs !Int64
+
+-- | The time an entry has once it is given another: the one given, unless
+-- the one it has is by something better.  A header's time gives way to an
+-- extra field's, and any other's to an NTFS field's, whichever of the
+-- central directory and the local header has each.
+refinedBy :: Modified -> Modified -> Modified
+refinedBy held given = case (held, given) of
+  (_, ByNtfs _) -> given
+  (ByNtfs _, _) -> held
+  (ByUnix _, ByHeader _) -> held
+  _ -> given
+
+-- | The moment an entry was last modified, in seconds since the epoch.
+modifiedAt :: (Applicative m) => Decoders m -> Modified -> m Int64
+modifiedAt decoders modified = case modified of
+  ByHeader time -> decodeDosTime decoders time
+  ByUnix seconds -> pure seconds
+  ByNtfs seconds -> pure seconds
+
+-- | The moment a MS-DOS time names in this machine's time zone, in seconds
+-- since the epoch, as libarchive reads one: a month or a day that the
+-- calendar does not have counts on from the ones it has, and a moment the C
+-- library cannot give is the last that 32 bits hold.
+dosMoment :: DosTime -> IO Int64
+dosMoment (DosTime packed) =
+  orLast <$> c_local_moment (bits 25 7 + 1980) (bits 21 4) (bits 16 5) (bits 11 5) (bits 5 6) (2 * bits 0 5)
+  where
+    bits :: Int -> Int -> CInt
+    bits offset width = fromIntegral ((packed `shiftR` offset) .&. (1 `shiftL` width - 1))
+    orLast moment
+      | moment < 0 = fromIntegral (maxBound :: Int32)
+      | otherwise = moment
+
+-- | C's @mktime@ of a year, a month, a day, an hour, a minute and a second,
+-- or -1 (cbits\/nn_localtime.c).  It reads no more than the local time zone
+-- file.
+foreign import ccall unsafe "nn_localtime.h nn_local_moment"
+  c_local_moment :: CInt -> CInt -> CInt -> CInt -> CInt -> CInt -> IO Int64
 
 -- ---------------------------------------------------------------------------
 -- Reading entries
@@ -751,14 +879,17 @@ headerEntry reading base held
 
 -- | An entry once its header is read.
 entryOf :: (Monad m) => Env m -> Opened -> m (ZipStep m)
-entryOf env opened = case kind of
-  KindFile -> pure (ZipFile entry (bodyOf env local rest))
-  KindDirectory -> pure (ZipOther entry TarDirectory skipped)
-  KindSpecial fileType -> pure (ZipOther entry (TarSpecial (fromIntegral fileType)) skipped)
-  KindSymlink ->
-    linkTarget env local path rest >>= \case
-      Left failure -> pure (ZipFail failure)
-      Right (target, after) -> pure (ZipOther entry (TarSymlink target) (afterLink after))
+entryOf env opened = do
+  modified <- modifiedAt (envDecoders env) (localModified local)
+  let entry = TarEntry {tarPath = path, tarExecutable = mode .&. ownerExecute /= 0, tarModified = modified, tarWarning = warning}
+  case kind of
+    KindFile -> pure (ZipFile entry (bodyOf env local rest))
+    KindDirectory -> pure (ZipOther entry TarDirectory skipped)
+    KindSpecial fileType -> pure (ZipOther entry (TarSpecial (fromIntegral fileType)) skipped)
+    KindSymlink ->
+      linkTarget env local path rest >>= \case
+        Left failure -> pure (ZipFail failure)
+        Right (target, after) -> pure (ZipOther entry (TarSymlink target) (afterLink after))
   where
     local = openedLocal opened
     warning = openedWarning opened
@@ -766,7 +897,6 @@ entryOf env opened = case kind of
     (kind, mode, settled) = settle (envReading env) local
     -- The path is copied, so no entry holds the chunk its header came in.
     path = BS.copy settled
-    entry = TarEntry {tarPath = path, tarExecutable = mode .&. ownerExecute /= 0, tarWarning = warning}
     skipped = envSkip env local rest
     -- libarchive takes a link's compressed size as nothing once it has
     -- read the target, so a stored link is passed over as an entry of no
@@ -1691,6 +1821,7 @@ centralLocal reading correction header =
       localCompressed = field 20 4 header,
       localUncompressed = field 24 4 header,
       localOffset = fromIntegral (field 42 4 header) + correction,
+      localModified = ByHeader (DosTime (fromIntegral (field 12 4 header))),
       localMode = modeFromAttributes reading system (field 38 4 header)
     }
   where

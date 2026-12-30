@@ -45,7 +45,7 @@ import Nix.CacheDirectory (writeCacheFile)
 import Nix.Eval.CanonPath (canonPathValueOn)
 import Nix.Eval.DirEntry (classifyNode)
 import Nix.Eval.IO (newScratchDirectory)
-import Nix.Fetch.Archive (FetchFailure (..), unpackArchive)
+import Nix.Fetch.Archive (DatedTree (..), FetchFailure (..), unpackArchive)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, withUrlBody)
 import Nix.Fetch.Tree (treeNarHash)
 import Nix.Host (Host (..))
@@ -129,8 +129,8 @@ pinPackageSet logger policy repository given = case given of
         case fetched of
           Left message -> pure (Left (unreachable message))
           Right (_, Left (FetchFailure _ message)) -> pure (Left (unpinned message))
-          Right (_, Right tree) -> do
-            Hash.NixHash digest <- treeNarHash scratch tree
+          Right (_, Right unpacked) -> do
+            Hash.NixHash digest <- treeNarHash scratch (datedTree unpacked)
             pure (Right (Pin url ("sha256-" <> B64.encode digest)))
     unreachable message = "cannot fetch the package set to pin it: " <> message
 

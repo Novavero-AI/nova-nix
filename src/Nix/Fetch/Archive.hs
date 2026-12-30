@@ -30,6 +30,11 @@
 -- counts the file's size again, since an extraction writes the file at
 -- each of its paths.
 --
+-- A tree that is fetched is dated, as a t'DatedTree', by the newest of its
+-- archive's entries, as upstream dates one: every entry counts, one that a
+-- later entry replaces among them, and so does the top-level directory that
+-- is taken as the root.
+--
 -- It reads the compressions gzip, bzip2, xz and zstd, and tar, and zip.
 -- Upstream's libarchive also reads lzip, lzma, lz4, lzop, compress,
 -- uuencode, RPM, lrzip and grzip streams, which this reads as an archive
@@ -48,6 +53,8 @@ module Nix.Fetch.Archive
     sinkEntry,
     sinkRemainingBytes,
     finishSink,
+    DatedTree (..),
+    finishDated,
 
     -- * Unpacking
     Finish,
@@ -150,11 +157,12 @@ asciiCaseOffset = 0x20
 -- The tar sink
 -- ---------------------------------------------------------------------------
 
--- | An entry as the sink takes it: its path as the archive names it and
--- what it is.
+-- | An entry as the sink takes it: its path as the archive names it, what
+-- it is, and when it was last modified, in seconds since the epoch.
 data ArchiveEntry blob = ArchiveEntry
   { entryPath :: !ByteString,
-    entryNode :: !(ArchiveNode blob)
+    entryNode :: !(ArchiveNode blob),
+    entryModified :: !Int64
   }
   deriving (Eq, Show)
 
@@ -182,7 +190,9 @@ data ArchiveSink blob = ArchiveSink
     -- | The bytes that may still be written to files, and how many bytes
     -- a file's blob holds.
     sinkBytes :: !Int64,
-    sinkWeigh :: !(blob -> Int64)
+    sinkWeigh :: !(blob -> Int64),
+    -- | The newest time of the entries placed, the epoch when none is later.
+    sinkModified :: !Int64
   }
 
 -- | Nothing placed yet: an empty root directory, to which any number of
@@ -194,7 +204,7 @@ emptySink = limitedSink (const 0) maxBound maxBound
 -- files, and of entries, to be.  The first function says how many bytes a
 -- file's blob holds, which a hard link writes again.
 limitedSink :: (blob -> Int64) -> Int64 -> Int -> ArchiveSink blob
-limitedSink weigh bytes entries = ArchiveSink (TreeDirectory Map.empty) Map.empty Map.empty 0 0 entries bytes weigh
+limitedSink weigh bytes entries = ArchiveSink (TreeDirectory Map.empty) Map.empty Map.empty 0 0 entries bytes weigh 0
 
 -- | The bytes the sink still allows to be written to files.
 sinkRemainingBytes :: ArchiveSink blob -> Int64
@@ -208,7 +218,7 @@ sinkEntry :: ArchiveSink blob -> ArchiveEntry blob -> (Either FetchFailure (Arch
 sinkEntry sink entry
   | sinkPlaced sink >= sinkLimit sink =
       (Left (FetchFailure [] (budgetRefusal "entry" label)), [])
-  | otherwise = runWriter (runExceptT (place sink {sinkPlaced = sinkPlaced sink + 1}))
+  | otherwise = runWriter (runExceptT (place sink {sinkPlaced = sinkPlaced sink + 1, sinkModified = max (sinkModified sink) (entryModified entry)}))
   where
     label = bytesToTextLossy (entryPath entry)
     path = archivePath (entryPath entry)
@@ -345,6 +355,18 @@ sinkedTree sink = case sinkRoot sink of
 finishSink :: ArchiveSink blob -> Either FetchFailure (Tree blob)
 finishSink sink = sinkedTree sink >>= \root -> maybe (Right (dereferenceSingleton root)) (Left . FetchFailure []) (treeNameRefusal root)
 
+-- | An archive's tree and when it was last modified, in seconds since the
+-- epoch: the time of its newest entry, or 0 when none is later than that.
+data DatedTree blob = DatedTree
+  { datedTree :: !(Tree blob),
+    datedModified :: !Int64
+  }
+  deriving (Eq, Show)
+
+-- | The tree 'finishSink' gives, dated.
+finishDated :: ArchiveSink blob -> Either FetchFailure (DatedTree blob)
+finishDated sink = (`DatedTree` sinkModified sink) <$> finishSink sink
+
 -- | Why the tree's first name that Git's tree builder refuses is
 -- refused, if it holds one.  Upstream writes the tree's directories
 -- depth first in name order, the names inside a directory before the
@@ -400,10 +422,11 @@ treeErrorClass = 14
 -- Unpacking
 -- ---------------------------------------------------------------------------
 
--- | What an unpacked archive's tree is, made of the sink once every entry
--- is placed: 'finishSink' for what upstream's tarball fetcher gives, and
--- 'sinkedTree' for the tree as the entries made it.
-type Finish blob = ArchiveSink blob -> Either FetchFailure (Tree blob)
+-- | What an unpacked archive gives, made of the sink once every entry is
+-- placed: 'finishDated' for what upstream's tarball fetcher gives,
+-- 'finishSink' for its tree alone, and 'sinkedTree' for the tree as the
+-- entries made it.
+type Finish blob result = ArchiveSink blob -> Either FetchFailure result
 
 -- | How an archive came to be opened, which words the refusal of one no
 -- format reader takes: upstream says it differently of an archive it
@@ -419,16 +442,16 @@ data Allowance = Unbounded | Allowed !Int64 !Int
   deriving (Eq, Show)
 
 -- | What an unpacking makes of an archive.
-data Unpacking blob = Unpacking
+data Unpacking blob result = Unpacking
   { unpackOpening :: !Opening,
-    unpackFinish :: !(Finish blob),
+    unpackFinish :: !(Finish blob result),
     unpackAllowance :: !Allowance,
     -- | How many bytes a file's blob holds.
     unpackWeigh :: !(blob -> Int64)
   }
 
 -- | The sink an unpacking starts with.
-startSink :: Unpacking blob -> ArchiveSink blob
+startSink :: Unpacking blob result -> ArchiveSink blob
 startSink unpacking = case unpackAllowance unpacking of
   Unbounded -> emptySink
   Allowed bytes entries -> limitedSink (unpackWeigh unpacking) bytes entries
@@ -438,9 +461,9 @@ budgetRefusal :: Text -> Text -> Text
 budgetRefusal kind label = "extraction exceeds the " <> kind <> " budget at: " <> label
 
 -- | Unpack the archive a source gives, as upstream's tarball fetcher does
--- for a download it reads as it arrives: the tree 'finishSink' makes.
-unpackArchive :: FilePath -> IO ByteString -> IO ([Text], Either FetchFailure (Tree Blob))
-unpackArchive = unpackStream ReadLikeLibarchive (Unpacking OpenedStream finishSink Unbounded blobBytes)
+-- for a download it reads as it arrives: the tree 'finishDated' makes.
+unpackArchive :: FilePath -> IO ByteString -> IO ([Text], Either FetchFailure (DatedTree Blob))
+unpackArchive = unpackStream ReadLikeLibarchive (Unpacking OpenedStream finishDated Unbounded blobBytes)
 
 -- | The bytes a blob holds.
 blobBytes :: Blob -> Int64
@@ -451,8 +474,8 @@ blobBytes = fromIntegral . blobSize
 -- opens it by name, so a zip is read from its central directory when the
 -- directory is where its end record says, and as a stream when it is not.
 -- Anything else is read as 'unpackArchive' reads it.
-unpackArchiveFile :: FilePath -> FilePath -> IO ([Text], Either FetchFailure (Tree Blob))
-unpackArchiveFile = unpackFile ReadLikeLibarchive (Unpacking OpenedFile finishSink Unbounded blobBytes)
+unpackArchiveFile :: FilePath -> FilePath -> IO ([Text], Either FetchFailure (DatedTree Blob))
+unpackArchiveFile = unpackFile ReadLikeLibarchive (Unpacking OpenedFile finishDated Unbounded blobBytes)
 
 -- | Unpack the archive in a file into the tree its entries make, whole:
 -- the archive's one top-level directory is not made the root, and a name
@@ -486,7 +509,7 @@ leadBytes = max compressionMagicBytes tarHeaderBytes
 -- both bid, is read through the seeking reader, which a compressed stream
 -- gives libarchive no way to seek in; any other archive is read as the
 -- stream its bytes make.
-unpackFile :: Reading -> Unpacking Blob -> FilePath -> FilePath -> IO ([Text], Either FetchFailure (Tree Blob))
+unpackFile :: Reading -> Unpacking Blob result -> FilePath -> FilePath -> IO ([Text], Either FetchFailure result)
 unpackFile reading unpacking scratch archive = withBinaryFile archive ReadMode $ \handle -> do
   size <- hFileSize handle
   lead <- BS.hGet handle tarHeaderBytes
@@ -529,7 +552,7 @@ unpackFile reading unpacking scratch archive = withBinaryFile archive ReadMode $
 -- a tar archive.  Each compression has a decoder of its own, all of them
 -- live at once, so the bound an xz decoder's memory is held to
 -- ("Nix.Compression.Stream") holds for each xz layer, not for them all.
-unpackStream :: Reading -> Unpacking Blob -> FilePath -> IO ByteString -> IO ([Text], Either FetchFailure (Tree Blob))
+unpackStream :: Reading -> Unpacking Blob result -> FilePath -> IO ByteString -> IO ([Text], Either FetchFailure result)
 unpackStream reading unpacking scratch = unwrap layers
   where
     layers = case reading of
@@ -611,10 +634,10 @@ fileSink allowed entry handle = do
 -- what the sink says of it.
 readArchive ::
   (Monad m) =>
-  Unpacking blob ->
+  Unpacking blob result ->
   m (Either Text ByteString) ->
   (Int -> Int64 -> TarEntry -> Word64 -> FileStep -> m (Either FetchFailure (blob, TarStep))) ->
-  m ([Text], Either FetchFailure (Tree blob))
+  m ([Text], Either FetchFailure result)
 readArchive unpacking pull store = drive [] (startSink unpacking) 0 tarReader
   where
     finish = unpackFinish unpacking
@@ -641,10 +664,10 @@ readArchive unpacking pull store = drive [] (startSink unpacking) 0 tarReader
 -- after.
 readZipArchive ::
   (Monad m) =>
-  Unpacking blob ->
+  Unpacking blob result ->
   (Int -> Int64 -> TarEntry -> m (ZipBody m) -> m (Either FetchFailure (blob, m (ZipStep m)))) ->
   m (ZipStep m) ->
-  m ([Text], Either FetchFailure (Tree blob))
+  m ([Text], Either FetchFailure result)
 readZipArchive unpacking store start = start >>= drive [] (startSink unpacking) 0
   where
     finish = unpackFinish unpacking
@@ -666,7 +689,7 @@ readZipArchive unpacking store start = start >>= drive [] (startSink unpacking) 
 placeEntry :: [Text] -> ArchiveSink blob -> TarEntry -> ArchiveNode blob -> ([Text], Either FetchFailure (ArchiveSink blob))
 placeEntry warnings sink entry node = (foldl' held warnings given, placed)
   where
-    (placed, sinkWarnings) = sinkEntry sink (ArchiveEntry (tarPath entry) node)
+    (placed, sinkWarnings) = sinkEntry sink (ArchiveEntry (tarPath entry) node (tarModified entry))
     given = maybe [] (pure . memberWarning) (tarWarning entry) ++ sinkWarnings
     -- Each warning is forced as it is held, so what is held is text and
     -- not a thunk that keeps its entry alive.

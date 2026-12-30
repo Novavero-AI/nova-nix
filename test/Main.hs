@@ -20,7 +20,7 @@ import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import Test.AccessToken (testAccessTokens, testAccessTokensCLI, testCredentialRedirects)
 import Test.Ahead (testAhead)
-import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, testTarSink)
+import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, testTarSink, testTarTimes)
 import Test.BuildAccounts
   ( buildAccountsLogon,
     buildAccountsLogonFlag,
@@ -543,7 +543,7 @@ import Test.WindowsSandbox
     windowsSandboxService,
     windowsSandboxServiceFlag,
   )
-import Test.Zip (testZipReader)
+import Test.Zip (testZipReader, testZipTimes)
 
 main :: IO ()
 main = do
@@ -933,9 +933,11 @@ runSuite = do
           testSuggestions,
           testTarReader,
           testTarSink,
+          testTarTimes,
           testArchiveProperties,
           testFetchTarballIO,
           testZipReader,
+          testZipTimes,
           testDaemonProtocol,
           testDaemonFixtures,
           testDaemonServer,

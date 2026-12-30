@@ -17,10 +17,11 @@
 -- longer valid is no result.
 --
 -- An entry is what a download made of the body: the time it was stored,
--- the validator, and the SHA-256 of the file or of the tree's NAR, which
--- with the name gives the store path the body was added at.  The body
--- itself is the store object, so the cache holds only what is needed to
--- find it and to ask whether it is still current.
+-- the validator, the SHA-256 of the file or of the tree's NAR, which with
+-- the name gives the store path the body was added at, and when an
+-- archive's tree was last modified, which the store object does not say.
+-- The body itself is the store object, so the cache holds only what is
+-- needed to find it, to describe it and to ask whether it is still current.
 --
 -- This cache differs from upstream's in these ways:
 --
@@ -68,6 +69,7 @@ module Nix.Fetch.Cache
 
     -- * Entries
     Entry (..),
+    Downloaded (..),
     entryExpired,
     notModifiedETag,
     Decision (..),
@@ -164,9 +166,18 @@ data Entry = Entry
     -- | What the server called the body, to ask it whether that is still
     -- the body.
     entryETag :: !(Maybe ETag),
-    -- | The SHA-256 of the file, or of the NAR of the tree: with the name
+    entryDownloaded :: !Downloaded
+  }
+  deriving (Eq, Show)
+
+-- | What was downloaded.
+data Downloaded = Downloaded
+  { -- | The SHA-256 of the file, or of the NAR of the tree: with the name
     -- and the store directory, the store path the body was added at.
-    entryDigest :: !BS.ByteString
+    downloadedDigest :: !BS.ByteString,
+    -- | When it was last modified, in seconds since the epoch: 0 where its
+    -- archive says nothing later, and for a file, of which nothing says so.
+    downloadedModified :: !Int64
   }
   deriving (Eq, Show)
 
@@ -206,22 +217,27 @@ notModifiedETag key entry answered = case key of
   FileKey _ _ -> answered
   TarballKey _ -> entryETag entry
 
--- | The first line of an entry's file, which names the format.
+-- | The first line of an entry's file, which names the format.  An entry of
+-- another format is none, so one that says less than an entry has to is
+-- downloaded again.
 entryMagic :: BS.ByteString
-entryMagic = "nova-nix-download-cache 1"
+entryMagic = "nova-nix-download-cache 2"
 
--- | An entry as its file holds it: the format, the time in decimal, the
--- digest and the validator in base-16 (a validator is the server's bytes),
--- a line each.  A line for a validator that is missing is empty.
+-- | An entry as its file holds it: the format, the time it was stored in
+-- decimal, the digest and the validator in base-16 (a validator is the
+-- server's bytes), and the time of the last modification in decimal, a line
+-- each.  A line for a validator that is missing is empty.
 encodeEntry :: Entry -> BS.ByteString
 encodeEntry entry =
   BS8.unlines
     [ entryMagic,
       BS8.pack (show (entryTime entry)),
-      hex (entryDigest entry),
-      maybe BS.empty (hex . etagBytes) (entryETag entry)
+      hex (downloadedDigest downloaded),
+      maybe BS.empty (hex . etagBytes) (entryETag entry),
+      BS8.pack (show (downloadedModified downloaded))
     ]
   where
+    downloaded = entryDownloaded entry
     hex = TE.encodeUtf8 . bytesToHexText
 
 -- | The entry a file holds, or nothing for anything that 'encodeEntry'
@@ -231,20 +247,22 @@ encodeEntry entry =
 -- line.
 decodeEntry :: BS.ByteString -> Maybe Entry
 decodeEntry bytes = case BS8.split '\n' bytes of
-  [magic, time, digest, validator, trailing]
+  [magic, time, digest, validator, modified, trailing]
     | magic == entryMagic,
       BS.null trailing,
-      Just (seconds, unread) <- BS8.readInteger time,
-      BS.null unread,
-      Just stored <- toInt64 seconds,
+      Just stored <- seconds time,
+      Just newest <- seconds modified,
       Just sum256 <- unhex digest,
       BS.length sum256 == digestBytes,
       Just held <- unhex validator,
       Just etag <- if BS.null held then Just Nothing else Just <$> etagFromBytes held ->
-        Just (Entry stored etag sum256)
+        Just (Entry stored etag (Downloaded sum256 newest))
   _ -> Nothing
   where
     unhex = hexToBytes . TE.decodeUtf8Lenient
+    seconds line = case BS8.readInteger line of
+      Just (count, unread) | BS.null unread -> toInt64 count
+      _ -> Nothing
     toInt64 n
       | n < toInteger (minBound :: Int64) || n > toInteger (maxBound :: Int64) = Nothing
       | otherwise = Just (fromInteger n)

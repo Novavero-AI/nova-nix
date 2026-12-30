@@ -496,6 +496,7 @@ library
     cbits/nn_winfs.c
     cbits/nn_darwinfs.c
     cbits/nn_cpus.c
+    cbits/nn_localtime.c
     cbits/nn_buildusers.c
     cbits/nn_hangup.c
     cbits/nn_openat2.c

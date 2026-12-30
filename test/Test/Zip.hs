@@ -27,6 +27,7 @@ module Test.Zip
 
     -- * Tests
     testZipReader,
+    testZipTimes,
   )
 where
 
@@ -44,11 +45,14 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.LocalTime (LocalTime (..), TimeOfDay (..), getTimeZone, localTimeToUTC, utc)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.C.Types (CChar, CInt (..), CUInt (..))
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
@@ -58,19 +62,20 @@ import Foreign.Storable (peek, poke)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
 import Nix.Compression.Decoder (zstdOutputBytes)
 import Nix.Compression.Stream (Compression (Gzip), withDecompressed)
-import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
+import Nix.Fetch.Archive (Allowance (..), DatedTree (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, finishDated, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
 import Nix.Fetch.Cover (coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Input (tarballParsedUrl, tarballUrl)
 import Nix.Fetch.Tar (TarEntry (..))
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
 import Nix.Fetch.Url (isZipUrl, runChecked)
-import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, retainEntry, seekableZip, startsZip, zipDecoders, zipReader)
+import Nix.Fetch.Zip (DosTime (..), Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, dosMoment, retainEntry, seekableZip, startsZip, zipDecoders, zipReader)
+import Nix.Host (Host (..), currentHost)
 import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.IO.Unsafe (unsafeDupablePerformIO)
 import System.Mem (performMajorGC)
-import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, withEnvVar)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -115,7 +120,11 @@ data Member = Member
     -- | How the central directory entry gives the offset of the local header.
     memberOffset :: !OffsetField,
     -- | Extra field records written in the central directory entry only.
-    memberCentralExtra :: !ByteString
+    memberCentralExtra :: !ByteString,
+    -- | The MS-DOS time the local header gives, and the central directory
+    -- entry's.
+    memberDosTime :: !Word32,
+    memberCentralDosTime :: !Word32
   }
 
 -- | How a central directory entry gives where its local header is.
@@ -128,7 +137,7 @@ data OffsetField
     OffsetWideAt !Int
 
 member :: Word16 -> ByteString -> ByteString -> Member
-member method name body = Member name body method InHeader 0 BS.empty Nothing True False Nothing Nothing unixSystem OffsetNarrow BS.empty
+member method name body = Member name body method InHeader 0 BS.empty Nothing True False Nothing Nothing unixSystem OffsetNarrow BS.empty dosEpoch dosEpoch
 
 -- | The system byte of Unix, which the members are written as made by.
 unixSystem :: Word8
@@ -298,8 +307,7 @@ localEntry m =
       littleEndian16 20,
       littleEndian16 flags,
       littleEndian16 (memberMethod m),
-      littleEndian16 0,
-      littleEndian16 dosDate,
+      littleEndian32 (memberDosTime m),
       littleEndian32 (if inHeader then crc else 0),
       sizeField (if inHeader then BS.length payload else 0),
       sizeField (if inHeader then BS.length (memberBody m) else 0),
@@ -332,9 +340,10 @@ localEntry m =
 descriptorSignature :: ByteString
 descriptorSignature = "PK\x07\x08"
 
--- | A date, the first of January 1980, that every member is stamped with.
-dosDate :: Word16
-dosDate = 0x21
+-- | The first of January 1980 at midnight, the time a member is stamped
+-- with unless a case gives another.
+dosEpoch :: Word32
+dosEpoch = 0x00210000
 
 -- | The central directory header of a member written at an offset.
 centralEntry :: Int -> Member -> ByteString
@@ -345,8 +354,7 @@ centralEntry offset m =
       littleEndian16 20,
       littleEndian16 (memberFlags m .|. (if memberTrailer m == InHeader then 0 else 8)),
       littleEndian16 (memberMethod m),
-      littleEndian16 0,
-      littleEndian16 dosDate,
+      littleEndian32 (memberCentralDosTime m),
       littleEndian32 (fromMaybe (crc32 (memberBody m)) (memberCrc m)),
       littleEndian32 (fromIntegral (BS.length (payloadOf m))),
       littleEndian32 (fromIntegral (BS.length (memberBody m))),
@@ -476,7 +484,7 @@ holdContents _ _ _ start = do
 
 -- | Read an archive fed in the chunks given, as a stream, each file's
 -- contents kept as its blob, and make the tree as the finish says.
-readChunks :: Finish ByteString -> [ByteString] -> IO ([Text], Either FetchFailure (Tree ByteString))
+readChunks :: Finish ByteString result -> [ByteString] -> IO ([Text], Either FetchFailure result)
 readChunks finish chunks = do
   pull <- chunkSource chunks
   readZipArchive (Unpacking OpenedStream finish Unbounded (const 0)) holdContents (zipReader zipDecoders pull)
@@ -484,12 +492,12 @@ readChunks finish chunks = do
 -- | Read an archive through the seeking reader, as an archive in a file is
 -- read, with the bytes served in pieces of the size given.  Nothing is the
 -- reader not taking the archive, which is then read as a stream.
-readSeeking :: Int -> Finish ByteString -> ByteString -> IO (Maybe ([Text], Either FetchFailure (Tree ByteString)))
+readSeeking :: Int -> Finish ByteString result -> ByteString -> IO (Maybe ([Text], Either FetchFailure result))
 readSeeking = readSeekingAs ReadLikeLibarchive Nothing Unbounded
 
 -- | 'readSeeking' as the reading given reads, with the limit of entries the
 -- reader holds of the directory, and the consumer held to an allowance.
-readSeekingAs :: Reading -> Maybe Int -> Allowance -> Int -> Finish ByteString -> ByteString -> IO (Maybe ([Text], Either FetchFailure (Tree ByteString)))
+readSeekingAs :: Reading -> Maybe Int -> Allowance -> Int -> Finish ByteString result -> ByteString -> IO (Maybe ([Text], Either FetchFailure result))
 readSeekingAs reading limit allowance piece finish bytes = do
   started <- seekableZip reading limit zipDecoders (Random (fromIntegral (BS.length bytes)) open)
   traverse (readZipArchive (Unpacking OpenedFile finish allowance (const 0)) holdContents) started
@@ -861,6 +869,87 @@ namesAndTargets tree = case tree of
   TreeDirectory entries -> concat [name : namesAndTargets sub | (name, sub) <- Map.toList entries]
   TreeSymlink target -> [target]
   TreeFile _ _ -> []
+
+-- ---------------------------------------------------------------------------
+-- Times
+-- ---------------------------------------------------------------------------
+
+-- | A date and a time of day as MS-DOS packs them.
+dosTime :: Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32
+dosTime year month day hour minute second =
+  (year - 1980) `shiftL` 25 .|. month `shiftL` 21 .|. day `shiftL` 16 .|. hour `shiftL` 11 .|. minute `shiftL` 5 .|. second `div` 2
+
+-- | When the tree of an archive of one member was last modified, as the
+-- streaming reader reads it and as the seeking one does.
+modifiedOf :: Member -> IO (Either Text Int64, Maybe (Either Text Int64))
+modifiedOf m = (,) . dated <$> readChunks finishDated [archive] <*> (fmap dated <$> readSeeking seekingPiece finishDated archive)
+  where
+    archive = zipOf [m]
+    dated = either (Left . fetchMessage) (Right . datedModified) . snd
+
+-- | A zip entry's time: its header's in the machine's zone, unless an extra
+-- field counts it from the epoch.
+testZipTimes :: IO [Bool]
+testZipTimes = do
+  putStrLn "fetch/zip-times"
+  let headerTime = dosTime 2020 6 15 12 0 0
+      later = dosTime 2021 6 15 12 0 0
+      timed = (stored "f" "x") {memberDosTime = headerTime, memberCentralDosTime = headerTime}
+      extended flags time = record 0x5455 (BS.pack [flags] <> littleEndian32 time)
+      ticks seconds = littleEndian64 ((seconds + 11644473600) * 10000000 + 9999999)
+      ntfs attributes = record 0x000a (littleEndian32 0 <> BS.concat attributes)
+      ntfsTimes time = littleEndian16 1 <> littleEndian16 24 <> time <> littleEndian64 1 <> littleEndian64 1
+      unixFields = littleEndian32 1 <> littleEndian32 1000000000
+      both time = (Right time, Just (Right time))
+      inHeaders = traverse (\extra -> modifiedOf timed {memberExtra = extra})
+  ofHeader <- dosMoment (DosTime headerTime)
+  ofLater <- dosMoment (DosTime later)
+  sequence
+    [ runTestM "a MS-DOS time is one of the zone of the machine" $
+        quickCheckPasses $
+          QC.forAll ((,,) <$> QC.choose (1980, 2100) <*> QC.choose (1, 12) <*> QC.choose (1, 28)) $ \(year, month, day) ->
+            -- At noon, when no zone puts its clock on or back.
+            QC.forAll ((,) <$> QC.choose (0, 59) <*> QC.choose (0, 29)) $ \(minute, half) -> QC.ioProperty $ do
+              let local = LocalTime (fromGregorian (fromIntegral year) (fromIntegral month) (fromIntegral day)) (TimeOfDay 12 (fromIntegral minute) (fromIntegral (2 * half)))
+              zone <- getTimeZone (localTimeToUTC utc local)
+              moment <- dosMoment (DosTime (dosTime year month day 12 minute (2 * half)))
+              pure (moment QC.=== floor (utcTimeToPOSIXSeconds (localTimeToUTC zone local))),
+      runTestM "the zone of the machine is the one TZ names" $
+        case currentHost of
+          WindowsHost -> Pass <$ putStrLn "  SKIP  the zone TZ names: Windows reads the variable as a program starts"
+          PosixHost -> withEnvVar "TZ" "XYZ-5:30" (assertEqual "half past six in the morning, UTC" 1592202600 <$> dosMoment (DosTime headerTime)),
+      runTestM "a day the calendar does not have counts on" $
+        assertEqual "the 31st of November and a month and a day of none" <$> traverse (dosMoment . DosTime . uncurry3 dosDay) [(2020, 12, 1), (2019, 11, 30)] <*> traverse (dosMoment . DosTime . uncurry3 dosDay) [(2020, 11, 31), (2020, 0, 0)],
+      runTestM "an entry's time is its header's" $
+        assertEqual "times" (both ofHeader) <$> modifiedOf timed,
+      runTestM "a stream reads the local header alone, and the seeking reader takes that one's time over the directory's" $
+        assertEqual "times" (both ofLater) <$> modifiedOf timed {memberDosTime = later},
+      runTestM "each extra field that holds a time stands in place of the header's" $
+        assertEqual "times" (replicate 4 (both 1000000000))
+          <$> inHeaders [extended 1 1000000000, record 0x5855 unixFields, record 0x000d (unixFields <> littleEndian32 0), ntfs [ntfsTimes (ticks 1000000000)]],
+      runTestM "an extra field too short to hold a time, or that says it holds none, gives none" $
+        assertEqual "times" (replicate 5 (both ofHeader))
+          <$> inHeaders [extended 2 1000000000, record 0x5455 (BS.pack [1, 0, 0]), record 0x5855 (littleEndian32 1), record 0x000d unixFields, ntfs [littleEndian16 1 <> littleEndian16 24 <> littleEndian64 1]],
+      runTestM "an NTFS field's time stands before and after any other's, passes over attributes of other tags, and is none when it is zero" $
+        assertEqual "times" [both 2000000000, both 2000000000, both 2000000000, both 1000000000]
+          <$> inHeaders
+            [ ntfs [ntfsTimes (ticks 2000000000)] <> extended 1 1000000000,
+              extended 1 1000000000 <> ntfs [ntfsTimes (ticks 2000000000)],
+              ntfs [littleEndian16 2 <> littleEndian16 3 <> "abc", ntfsTimes (ticks 2000000000)],
+              ntfs [ntfsTimes (littleEndian64 0)] <> extended 1 1000000000
+            ],
+      runTestM "a 32-bit time is before the epoch from 1960 on, and otherwise after 2038" $
+        assertEqual "times" [both 0, both (fromIntegral (maxBound :: Int32)), both 2147483648, both 3979348095]
+          <$> inHeaders (map (extended 1) [0xffffffff, 0x7fffffff, 0x80000000, 3979348095]),
+      runTestM "a time in the directory's extra field stands before the local header's" $
+        assertEqual "times" (Right ofHeader, Just (Right 1000000000)) <$> modifiedOf timed {memberCentralExtra = extended 1 1000000000},
+      runTestM "a local extra field's time stands in place of the directory's, but for an NTFS one" $
+        assertEqual "times" [both 1500000000, (Right 1500000000, Just (Right 1000000000))]
+          <$> traverse (\central -> modifiedOf timed {memberExtra = extended 1 1500000000, memberCentralExtra = central}) [extended 1 1000000000, ntfs [ntfsTimes (ticks 1000000000)]]
+    ]
+  where
+    dosDay year month day = dosTime year month day 12 0 0
+    uncurry3 f (a, b, c) = f a b c
 
 -- ---------------------------------------------------------------------------
 -- The reader
@@ -1318,7 +1407,7 @@ testZipReader = do
             ),
       runTestM "a zip in a file keeps the modes its central directory gives, and the same zip streamed does not" $
         withScratch "nova-nix-test-zip-file" $ \scratch -> do
-          filed <- unpackFromFile unpackArchiveFile scratch gitArchive >>= traverse (readBlobs scratch)
+          filed <- unpackFromFile unpackFiled scratch gitArchive >>= traverse (readBlobs scratch)
           streamed <- unpackStream scratch gitArchive >>= traverse (readBlobs scratch)
           pure
             ( assertEqual "file" (Right (dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", TreeSymlink "a.txt"), ("run", TreeFile True "#!/bin/sh\n")])) filed
@@ -1327,7 +1416,7 @@ testZipReader = do
       runTestM "a zip with no usable central directory is read as a stream when libarchive reads it, and refused when only its directory is read" $
         withScratch "nova-nix-test-zip-damaged" $ \scratch -> do
           let damaged = BS.take (BS.length sample - 10) sample
-          lenient <- unpackFromFile unpackArchiveFile scratch damaged >>= traverse (readBlobs scratch)
+          lenient <- unpackFromFile unpackFiled scratch damaged >>= traverse (readBlobs scratch)
           strict <- unpackFromFile (unpackDirectory Unbounded) scratch damaged
           pure
             ( assertEqual "libarchive" (Right sampleTree) lenient
@@ -1343,7 +1432,7 @@ testZipReader = do
                 ]
               unwrapped (label, wrap) = do
                 streamed <- unpackStream scratch (wrap gitArchive) >>= traverse (readBlobs scratch)
-                filed <- unpackFromFile unpackArchiveFile scratch (wrap gitArchive) >>= traverse (readBlobs scratch)
+                filed <- unpackFromFile unpackFiled scratch (wrap gitArchive) >>= traverse (readBlobs scratch)
                 pure (assertEqual (label <> " stream") (Right gitStreamedRoot) streamed `andThen` assertEqual (label <> " file") (Right gitStreamedRoot) filed)
           foldr andThen Pass <$> traverse unwrapped wrappers,
       runTestM "a zip inside 24 compressions is read, and one inside 25 is refused as libarchive refuses it" $
@@ -1351,7 +1440,7 @@ testZipReader = do
           let wrapped count = iterate (BL.toStrict . GZip.compress . BL.fromStrict) gitArchive !! count
           deepest <- unpackStream scratch (wrapped 24) >>= traverse (readBlobs scratch)
           tooDeep <- unpackStream scratch (wrapped 25)
-          tooDeepFile <- unpackFromFile unpackArchiveFile scratch (wrapped 25)
+          tooDeepFile <- unpackFromFile unpackFiled scratch (wrapped 25)
           pure
             ( assertEqual "24" (Right gitStreamedRoot) deepest
                 `andThen` assertEqual "25" (Left "Failed to open archive (Input requires too many filters for decoding)") (void tooDeep)
@@ -1372,7 +1461,7 @@ testZipReader = do
             other -> Fail ("expected the decoder's refusal, got " <> T.pack (show (void other))),
       runTestM "a zip that lists no entry is an empty tree for libarchive and is refused when it is unpacked as a directory" $
         withScratch "nova-nix-test-zip-empty" $ \scratch -> do
-          lenient <- unpackFromFile unpackArchiveFile scratch (zipOf []) >>= traverse (readBlobs scratch)
+          lenient <- unpackFromFile unpackFiled scratch (zipOf []) >>= traverse (readBlobs scratch)
           strict <- unpackFromFile (unpackDirectory Unbounded) scratch (zipOf [])
           pure (assertEqual "libarchive" (Right (dir [])) lenient `andThen` assertEqual "unzip" (Left "zipfile is empty") (void strict)),
       runTestM "an unpacking that writes past its byte allowance, or places past its entry allowance, is refused at the entry" $
@@ -1781,7 +1870,8 @@ testZipReader = do
       pure outcome
     unpackStream scratch archive = do
       pull <- chunkSource [archive]
-      either (Left . fetchMessage) Right . snd <$> unpackArchive scratch pull
+      either (Left . fetchMessage) (Right . datedTree) . snd <$> unpackArchive scratch pull
+    unpackFiled scratch path = fmap (fmap datedTree) <$> unpackArchiveFile scratch path
     -- The archive is written to a file under the scratch directory, whose
     -- other files are the numbered blobs.
     unpackFromFile unpack scratch archive = do

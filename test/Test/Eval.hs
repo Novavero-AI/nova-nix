@@ -500,7 +500,7 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
 import Nix.Expr.Types
-import Nix.Fetch.Cache (DownloadCache (..), Entry (..), Key (..), recordEntry)
+import Nix.Fetch.Cache (DownloadCache (..), Downloaded (..), Entry (..), Key (..), recordEntry)
 import Nix.Fetch.FileUrl
   ( FileRead (..),
     FileUrlRefusal (..),
@@ -13248,9 +13248,9 @@ testForgeFlakeIO = do
       page contents = do
         path <- pathOf FlatIngestion (sha256Digest contents)
         BS.writeFile (storePathToFilePath storeDir path) contents
-        pure (path, \url -> (FileKey url "source", Entry now Nothing (sha256Digest contents)))
+        pure (path, \url -> (FileKey url "source", Entry now Nothing (Downloaded (sha256Digest contents) 0)))
       -- Stored so long ago that no @tarball-ttl@ keeps it.
-      archive = (TarballKey (api <> "tarball/" <> commit), Entry 0 Nothing treeDigest)
+      archive = (TarballKey (api <> "tarball/" <> commit), Entry 0 Nothing (Downloaded treeDigest 1600000000))
       isTree = Right (mkStr (storePathToText defaultStoreDir tree))
       refusedWith expected = either (\message -> if expected `T.isInfixOf` message then Pass else Fail message) (Fail . T.pack . show)
   sequence
@@ -13265,7 +13265,7 @@ testForgeFlakeIO = do
       runTestM "a page that names a commit is asked for again once tarball-ttl is up, and the one held is used with a warning where the forge does not answer" $ do
         warnings <- newIORef []
         let contents = TE.encodeUtf8 ("{\"sha\":\"" <> commit <> "\"}")
-            stale = (FileKey (api <> "commits/HEAD") "source", Entry 0 Nothing (sha256Digest contents))
+            stale = (FileKey (api <> "commits/HEAD") "source", Entry 0 Nothing (Downloaded (sha256Digest contents) 0))
             recording = textLogger (\_ message -> modifyIORef' warnings (message :)) (const (pure ()))
         (pagePath, _) <- page contents
         (_, answer) <- answered recording unrestrictedPolicy ("toString " <>) "stale" [tree, pagePath] [stale, archive] (flake "?")
@@ -19798,7 +19798,7 @@ testDownloadCacheIO = do
           withRefusingPort $ \http -> do
             let url = "https" <> T.drop (T.length "http") http <> "/refused"
                 cache = DownloadCache (root </> "refused") 0
-            recorded <- recordEntry cache (FileKey url "refused") (Entry 0 Nothing (sha256Digest oldBody))
+            recorded <- recordEntry cache (FileKey url "refused") (Entry 0 Nothing (Downloaded (sha256Digest oldBody) 0))
             (answer, warnings) <- fetchAttempting 2 (Just cache) (held refusedPath) (fetchurlOf url)
             pure $ case (recorded, pathOf answer, reverse warnings) of
               (Right (), Just _, final : _) | ("warning: unable to download '" <> url <> "': ") `T.isPrefixOf` final, "; using cached version" `T.isSuffixOf` final -> assertEqual "copy" (Just refusedPath) (pathOf answer)

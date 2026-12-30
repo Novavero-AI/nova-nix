@@ -121,7 +121,7 @@ import Control.Exception (IOException, SomeException, allowInterrupt, bracket, c
 import Control.Monad (filterM, mfilter, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.Trans (lift)
-import Data.Bifunctor (first)
+import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
@@ -147,7 +147,7 @@ import Nix.Daemon.Pipe (defaultPipePath)
 import Nix.Daemon.Protocol (DaemonError (errMessage), HandshakeInfo (hiDaemonVersion))
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall (ServiceState (..), disableService, installedStore, quoteArgument, registeredCommand, serviceEnvironmentVariable, serviceState, splitCommandLine, startService, stopService)
-import Nix.Fetch.Archive (FetchFailure (..), unpackArchiveFile)
+import Nix.Fetch.Archive (DatedTree (..), FetchFailure (..), unpackArchiveFile)
 import Nix.Fetch.Tree (Blob, Tree (..), blobFile)
 import Nix.Host (Host (..), currentHost)
 import Nix.Process (runOnConsole)
@@ -906,7 +906,7 @@ unpackRelease say readArchive next release = do
   lift (createDirectoryIfMissing True unpacked)
   bytes <- ExceptT readArchive
   lift (BS.writeFile archive bytes)
-  tree <- ExceptT (first fetchMessage . snd <$> unpackArchiveFile unpacked archive)
+  tree <- ExceptT (bimap fetchMessage datedTree . snd <$> unpackArchiveFile unpacked archive)
   placeTree say unpacked release tree
 
 -- | Bring a release into an install's folder, which has a @bin@, and exchange
