@@ -144,6 +144,7 @@ import Nix.Daemon.Wire (Decoder, getBool, getBytes, getList, getWord32, getWord6
 import Nix.Host (Host (..))
 import Nix.Logger (ActivityStart (..), Level (..), activityText, checkingVerb, indentedUnder)
 import Nix.Store.Path (StoreDir, StorePath, parseStorePath, storePathToText)
+import Nix.Tokens (tokens)
 #if defined(mingw32_HOST_OS)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import qualified System.OsPath as OP
@@ -940,7 +941,7 @@ trustedOnly :: [Text] -> ByteString -> ([Text], [ByteString])
 trustedOnly trusted value = (mapMaybe snd matched, [token | (token, Nothing) <- matched])
   where
     known = Map.fromList [(TE.encodeUtf8 name, name) | name <- trusted]
-    matched = [(token, trustedSpelling token) | token <- BS8.splitWith (`BS8.elem` " \t\n\r") value, not (BS.null token)]
+    matched = [(token, trustedSpelling token) | token <- tokens value]
     trustedSpelling token = case Map.lookup token known of
       Just name -> Just name
       Nothing

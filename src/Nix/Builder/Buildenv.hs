@@ -37,7 +37,6 @@ import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isDigit)
 import Data.Foldable (traverse_)
@@ -52,6 +51,7 @@ import Nix.Profile.Tree (Built (..), Package (..), Reach (..), buildEnvFailureTe
 import Nix.Store (createTreeDirectory)
 import Nix.Store.Inputs (InputClosure, inputStoreDir)
 import Nix.Store.Symlink (createSymlinkProbing)
+import Nix.Tokens (tokens)
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 import Text.Read (readMaybe)
@@ -131,19 +131,15 @@ data DerivationsError
     BadOutputCount !ByteString
   deriving (Eq, Show)
 
--- | Read the @derivations@ attribute: whitespace-separated tokens with the
--- empty ones dropped, as upstream's @tokenizeString@ gives them, in groups
--- of an activity, a priority, an output count and that many paths
+-- | Read the @derivations@ attribute: its 'tokens', in groups of an
+-- activity, a priority, an output count and that many paths
 -- (@builtinBuildenv@ in buildenv.cc).
 parseDerivations :: ByteString -> Either DerivationsError [Element]
-parseDerivations = elementsOf . filter (not . BS.null) . BS8.splitWith (`elem` tokenSeparators)
-  where
-    -- tokenizeString's default separators (its declaration in strings.hh).
-    tokenSeparators = " \t\n\r" :: String
+parseDerivations = elementsOf . tokens
 
 -- | The elements a token list holds, in order.
 elementsOf :: [ByteString] -> Either DerivationsError [Element]
-elementsOf tokens = case tokens of
+elementsOf held = case held of
   [] -> Right []
   activity : rest -> do
     (priorityToken, afterPriority) <- nextToken rest
@@ -162,13 +158,13 @@ elementsOf tokens = case tokens of
 
 -- | The first @count@ tokens and the rest, when there are that many.
 takeExactly :: Integer -> [ByteString] -> Either DerivationsError ([ByteString], [ByteString])
-takeExactly count tokens
+takeExactly count held
   | count > toInteger (maxBound :: Int) = Left EndsInsideElement
   | length taken == wanted = Right (taken, after)
   | otherwise = Left EndsInsideElement
   where
     wanted = fromInteger count
-    (taken, after) = splitAt wanted tokens
+    (taken, after) = splitAt wanted held
 
 -- | The int @stoi@ reads from a token: 'leadingInteger', within an int's
 -- range.  Whatever follows the digits is ignored, so a float priority,

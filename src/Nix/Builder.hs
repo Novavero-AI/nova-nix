@@ -229,6 +229,7 @@ import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Tree (clearTree, openKeptTree, removeTree, writeNewFile)
 import Nix.Substituter (CacheConfig (ccUrl), CacheMemo (memoPlanned), OpeningScope (..), PathLocking (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryEach, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
+import Nix.Tokens (tokens)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -430,12 +431,6 @@ envPassAsFile = "passAsFile"
 passedFileVarSuffix, passedFilePrefix :: Text
 passedFileVarSuffix = "Path"
 passedFilePrefix = ".attr-"
-
--- | The bytes upstream's @tokenizeString@ splits a list attribute at by
--- default (@src\/libutil\/util.hh@ at 2.24.9).  Not 'isSpace': a form feed,
--- a vertical tab or a non-ASCII space does not separate there.
-tokenSeparators :: BS.ByteString
-tokenSeparators = " \t\n\r"
 
 -- | The fixed build timestamp a Windows builder is given: 1980-01-01 UTC.
 -- Determinism-aware tools (binutils @ld@ writes it into the PE header
@@ -2734,13 +2729,8 @@ attrsDelivery config drv buildDir outputDirs = case Map.lookup structuredAttrsKe
 splitPassAsFile :: Map Text BS.ByteString -> (Map Text BS.ByteString, Map Text BS.ByteString)
 splitPassAsFile env = (variables, passed)
   where
-    named = Set.fromList (attrTokens (Map.findWithDefault "" envPassAsFile env))
+    named = Set.fromList (tokens (Map.findWithDefault "" envPassAsFile env))
     (passed, variables) = Map.partitionWithKey (\name _ -> Set.member (TE.encodeUtf8 name) named) env
-
--- | Upstream's @tokenizeString@ with its default separators: the
--- non-empty runs between 'tokenSeparators'.
-attrTokens :: BS.ByteString -> [BS.ByteString]
-attrTokens = filter (not . BS.null) . BS.splitWith (`BS.elem` tokenSeparators)
 
 -- | The file an attribute passed as a file is written to: upstream's
 -- @.attr-@ and the SHA-256 of the attribute's name in Nix base-32, so

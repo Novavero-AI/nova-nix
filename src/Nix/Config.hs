@@ -184,8 +184,6 @@ module Nix.Config
     IncludeMode (..),
     ConfigAssignment (..),
     parseConfigLines,
-    configTokens,
-    trimConfigSpace,
     collapsedAbsolutePath,
     parseUnsignedSetting,
     parseSecondsSetting,
@@ -232,6 +230,7 @@ import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts, defaultMaxRetryDelayMs, defaultRateLimitedDelayMs, defaultRetryDelayMs)
 import Nix.Http.Timeout (defaultConnectTimeout, defaultStalledDownloadTimeout)
+import Nix.Tokens (tokens)
 import qualified System.Info
 import System.OsPath (OsChar, OsPath, OsString, (</>))
 import qualified System.OsPath as OP
@@ -1042,7 +1041,7 @@ parseConfigLines host name text = catMaybes <$> zipWithM parseLine [1 ..] (map (
     mayHoldTokens = any (accessTokensKey `BS.isInfixOf`) [TE.encodeUtf8 (hostPathText name), BS.filter (/= 0) text]
     setsTokens word = BS8.takeWhile (/= '=') word `elem` [accessTokensKey, extraPrefix <> accessTokensKey]
     parseLine :: Int -> ByteString -> Either Text (Maybe ConfigLine)
-    parseLine number line = case configTokens line of
+    parseLine number line = case tokens line of
       [] -> Right Nothing
       [directive, target]
         | directive == includeDirective -> Right (Just (LineInclude IncludeRequired target))
@@ -1055,18 +1054,6 @@ parseConfigLines host name text = catMaybes <$> zipWithM parseLine [1 ..] (map (
     syntaxError number line
       | mayHoldTokens = Left (configErrorPrefix <> "syntax error in configuration line " <> T.pack (show number) <> " of '" <> hostPathText name <> "', which is not shown since a line there may hold an access token")
       | otherwise = Left (configErrorPrefix <> "syntax error in configuration line '" <> shownBytes line <> "' in '" <> hostPathText name <> "'")
-
--- | Upstream's @tokenizeString@ under its default separators (util.hh at
--- 2.24.9): the maximal runs of bytes other than space, tab, CR and LF.
-configTokens :: ByteString -> [ByteString]
-configTokens = filter (not . BS.null) . BS8.splitWith (`BS8.elem` tokenSeparators)
-
--- | A value without the separators 'configTokens' cuts at around it; one
--- inside it stays.
-trimConfigSpace :: ByteString -> ByteString
-trimConfigSpace = BS8.dropWhileEnd isSeparator . BS8.dropWhile isSeparator
-  where
-    isSeparator = (`BS8.elem` tokenSeparators)
 
 -- | Parse an unsigned integer setting the way upstream parses one of an
 -- @unsigned int@, an @unsigned long@ or a @size_t@: decimal digits with
@@ -1190,7 +1177,7 @@ applyAssignment config (ConfigAssignment name value) =
     Just (ListSetting field, mode) ->
       (\items -> setList field (combine mode (getList field config) items) config) <$> listItems field value
     Just (WordsSetting field, mode) ->
-      Right (setWords field (combine mode (getWords field config) (configTokens value)) config)
+      Right (setWords field (combine mode (getWords field config) (tokens value)) config)
     -- Upstream's Boolean and integer errors name the setting by its own
     -- name, not the alias it was set through (@BaseSetting\<T\>::parse@
     -- throws with @name@, the setting's, which @Config::set@ reaches
@@ -1209,9 +1196,9 @@ applyAssignment config (ConfigAssignment name value) =
       (\mode -> config {ncSandbox = Just mode}) <$> parseSandboxMode value
     Just (BytesSetting field, _) -> Right (setBytes field value config)
     Just (StringSetSetting field, mode) ->
-      Right (setStringSet field (combineStrings mode (getStringSet field config) (Set.fromList (configTokens value))) config)
+      Right (setStringSet field (combineStrings mode (getStringSet field config) (Set.fromList (tokens value))) config)
     Just (AccessTokensSetting, mode) ->
-      Right (config {ncAccessTokens = combineTokens mode (ncAccessTokens config) (parseAccessTokens (configTokens value))})
+      Right (config {ncAccessTokens = combineTokens mode (ncAccessTokens config) (parseAccessTokens (tokens value))})
     Just (FeaturesSetting, mode) ->
       Right (config {ncExperimentalFeatures = combineFeatures mode (ncExperimentalFeatures config) (parseFeatures value)})
   where
@@ -1238,7 +1225,7 @@ applyAssignment config (ConfigAssignment name value) =
 -- value errors do, by its own name rather than an alias or an @extra-@
 -- spelling.
 listItems :: ListField -> ByteString -> Either Text [Text]
-listItems field value = maybe (Left refusal) Right (traverse decoded (configTokens value))
+listItems field value = maybe (Left refusal) Right (traverse decoded (tokens value))
   where
     decoded = either (const Nothing) Just . TE.decodeUtf8'
     refusal = "setting '" <> shownBytes (listFieldKey field) <> "' has invalid value '" <> shownBytes value <> "': not valid UTF-8"
@@ -2182,9 +2169,6 @@ commentChar = '#'
 -- | The byte order mark of a text in UTF-8.
 utf8Mark :: ByteString
 utf8Mark = "\xEF\xBB\xBF"
-
-tokenSeparators :: ByteString
-tokenSeparators = " \t\n\r"
 
 -- | What a value's tokens are joined with, as upstream's
 -- @concatStringsSep(" ", ...)@ joins them.
