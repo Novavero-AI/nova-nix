@@ -56,6 +56,9 @@ module Nix.Fetch.Archive
     DatedTree (..),
     finishDated,
 
+    -- * Names
+    refusedTreeName,
+
     -- * Unpacking
     Finish,
     Opening (..),
