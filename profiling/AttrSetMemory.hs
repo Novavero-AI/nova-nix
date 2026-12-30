@@ -112,7 +112,7 @@ main = do
 inSession :: IO a -> IO a
 inSession action = withEvalSession settings (const action)
   where
-    settings = SessionSettings unrestrictedPolicy (pure []) Nothing [] defaultStoreDir "/" RegionsOff (ReadOnlySession queries ops) (handleLogger DropEscapes stderr)
+    settings = SessionSettings unrestrictedPolicy (pure []) Nothing mempty defaultStoreDir "/" RegionsOff (ReadOnlySession queries ops) (handleLogger DropEscapes stderr)
     queries = StoreQueries {sqValidPaths = const (pure mempty), sqReferences = const (pure (Right mempty)), sqValidDerivers = const (pure (Right (Derivers mempty)))}
     ops =
       StoreOps

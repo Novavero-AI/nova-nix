@@ -1626,7 +1626,7 @@ inTestSession = inTestSessionUnder unrestrictedPolicy
 inTestSessionUnder :: EvalPolicy -> IO a -> IO a
 inTestSessionUnder policy action = do
   storeDir <- evalNixIOStoreDir
-  withEvalSession (SessionSettings policy (pure []) Nothing [] storeDir testBaseDir RegionsCollect (ReadOnlySession (localQueries storeDir) unexpectedOps) testLogger) (const action)
+  withEvalSession (SessionSettings policy (pure []) Nothing Map.empty storeDir testBaseDir RegionsCollect (ReadOnlySession (localQueries storeDir) unexpectedOps) testLogger) (const action)
 
 -- ---------------------------------------------------------------------------
 -- Tests: store-path name validation at write sinks

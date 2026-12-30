@@ -20,7 +20,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word8)
 import Nix.Config (ConfigAssignment (..), NixConfig (..), resolveConfig)
-import Nix.Eval.IO (newEvalStateWith)
+import Nix.Eval.CRegion (Regions (RegionsCollect))
+import Nix.Eval.IO (SessionSettings (..), newEvalStateWith, withEvalSession)
 import Nix.Eval.Policy (EvalPolicy (..), PathRules (..), unrestrictedPolicy)
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
@@ -28,7 +29,7 @@ import Nix.Fetch.Attrs (AttrValue (..), Attrs)
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString, isLegalRefName)
 import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), decodeQuery, fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentDecode, percentEncode, renderUrl, runChecked, urlPathToPath)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
-import Nix.Flake.Registry (RegistryEntry (..), RegistrySource (..), globalRegistrySource, lookupInRegistries, readRegistry, showInput)
+import Nix.Flake.Registry (Registries, RegistryEntry (..), RegistryKind (..), RegistrySource (..), RegistryUse (..), globalRegistrySource, lookupInRegistries, readRegistry, registryEntry, showInput)
 import Nix.HostPath (hostPathFromBytes)
 import Test.Harness (andThen, assertEqual, assertEval, assertEvalError, evalNixIOIn, evalNixIOStoreDir, quickCheckPasses, runTest, runTestM, testBaseDir, testLogger, testSessionStore)
 import qualified Test.QuickCheck as QC
@@ -557,12 +558,26 @@ entriesOf = fst . readRegistry flakesOn "r"
 readingOf :: ByteString -> ([Text], Int)
 readingOf bytes = let (entries, warnings) = readRegistry flakesOn "r" bytes in (warnings, length entries)
 
--- | The input a flake reference names once the registries are consulted,
--- as upstream shows it.
+-- | The flake a reference names once the registries the lookup may use are
+-- consulted, as upstream shows it.
+lookedUpIn :: RegistryUse -> Registries -> ByteString -> Either Text Text
+lookedUpIn use registries ref = do
+  flakeRef <- referenceTo ref
+  resolved <- lookupInRegistries flakesOn use registries flakeRef
+  T.pack . BC.unpack <$> fst (runChecked (flakeRefToString flakesOn resolved))
+
+-- | 'lookedUpIn' every registry, the user's and the ones after it holding
+-- the entries given.
 lookedUp :: [[RegistryEntry]] -> ByteString -> Either Text Text
-lookedUp registries ref = do
-  flakeRef <- fst (runChecked (parseFlakeRef flakesOn AllowFile ref))
-  lookupInRegistries flakesOn registries (flakeInput flakeRef) >>= showInput flakesOn
+lookedUp = lookedUpIn AllRegistries . Map.fromList . zip [UserRegistry ..]
+
+-- | The flake a string refers to.
+referenceTo :: ByteString -> Either Text FlakeRef
+referenceTo = fst . runChecked . parseFlakeRef flakesOn AllowFile
+
+-- | The entry that maps one string's flake to another's.
+mapping :: ByteString -> ByteString -> Either Text RegistryEntry
+mapping from to = registryEntry <$> referenceTo from <*> referenceTo to
 
 -- | A Git revision for the tests: forty hex digits.
 someRev :: ByteString
@@ -573,6 +588,14 @@ someRev = "0123456789abcdef0123456789abcdef01234567"
 testFlakeRegistry :: IO [Bool]
 testFlakeRegistry = do
   putStrLn "fetch/flake-registry"
+  mapsToTarget <- quickCheckPasses . QC.forAll ((,) <$> genForgeAttrs <*> QC.elements ["", "?dir=sub"]) $ \(from, dir) ->
+    let looked = do
+          source <- fst (runChecked (flakeRefFromAttrs flakesOn from))
+          target <- referenceTo ("path:/target" <> dir)
+          resolved <- lookupInRegistries flakesOn AllRegistries (Map.singleton FlagRegistry [registryEntry source target]) source
+          pure (resolved, if BS.null (flakeSubdir target) then target {flakeSubdir = flakeSubdir source} else target)
+     in fmap (uncurry (==)) looked == Right True
+  searchPathRefusal <- traverse searchPathFlake (sequenceA [mapping "probe" "hg+https://flags.invalid/r", mapping "probe" "hg+https://user.invalid/r"])
   let pathTo dir = "{\"type\":\"path\",\"path\":\"" <> dir <> "\"}"
       toA = registryJson [mapsId "foo" (pathTo "/a")]
       cannotParse reason = "cannot parse flake registry 'r': " <> reason
@@ -610,6 +633,41 @@ testFlakeRegistry = do
       runTest "a direct input is looked up too, and one no entry maps is itself" $
         let direct = entriesOf (registryJson ["{\"from\":" <> pathTo "/a" <> ",\"to\":" <> pathTo "/b" <> "}"])
          in assertEqual "looked up" [Right "path:/b", Right "path:/q"] (map (lookedUp [direct]) ["path:/a", "path:/q"]),
+      runTest "every registry is consulted in order, or the flags' and the global one alone, or none, which refuses an indirect reference alone" $
+        assertEqual
+          "looked up"
+          ( Right
+              [ [Right "path:/flags", Right "path:/user", Right "path:/system", Right "path:/global"],
+                [Right "path:/flags", Right "path:/global", cannotFind "system", Right "path:/global"],
+                [Right "path:/direct", refusedLookup "all", refusedLookup "user", refusedLookup "system"]
+              ]
+          )
+          ( do
+              flags <- sequenceA [mapping "all" "path:/flags"]
+              user <- sequenceA [mapping "all" "path:/wrong", mapping "user" "path:/user"]
+              system <- sequenceA [mapping "user" "path:/wrong", mapping "system" "path:/system"]
+              global <- sequenceA [mapping "user" "path:/global", mapping "global" "path:/global"]
+              let registries = Map.fromList [(GlobalRegistry, global), (SystemRegistry, system), (UserRegistry, user), (FlagRegistry, flags)]
+              pure
+                [ map (lookedUpIn AllRegistries registries) ["all", "user", "system", "global"],
+                  map (lookedUpIn FlagsAndGlobal registries) ["all", "user", "system", "global"],
+                  map (lookedUpIn NoRegistries registries) ["path:/direct", "all", "user", "system"]
+                ]
+          ),
+      runTest "a reference's directory is the last replacing entry's, and its own where that names none" $
+        assertEqual
+          "looked up"
+          (Right [Right "github:o/r/main?dir=lib", Right "path:/b?dir=own", Right "path:/c", Right "path:/q?dir=own"])
+          ( do
+              entries <- sequenceA [mapping "foo" "github:o/r?dir=lib", mapping "path:/a" "path:/b", mapping "through" "flake:indirect?dir=lost", mapping "indirect" "path:/c"]
+              pure (map (lookedUp [entries]) ["foo/main", "path:/a?dir=own", "through", "path:/q?dir=own"])
+          ),
+      runTest "the entry of two references maps the first to the second, which keeps the first's directory where it names none" mapsToTarget,
+      runTest "a search path entry's flake is looked up among the flags' entries before the user's" $
+        assertEqual
+          "refusal"
+          (Right (Left "search path entry 'flake:probe' names the flake 'hg+https://flags.invalid/r', which nova-nix does not fetch"))
+          searchPathRefusal,
       runTest "a document's version is read as nlohmann reads json.value(\"version\", 0) into a C int, and must be 2" $
         assertEqual
           "read"
@@ -688,7 +746,7 @@ testFlakeRegistry = do
         let withDir dir = entriesOf (registryJson [mapsId "foo" ("{\"type\":\"path\",\"path\":\"/a\",\"dir\":" <> dir <> "}")])
          in assertEqual
               "dir"
-              ([Map.fromList [("dir", AttrString "sub")]], Right "path:/a", Left "input attribute 'dir' is not a string {\"dir\":5}")
+              ([Map.fromList [("dir", AttrString "sub")]], Right "path:/a?dir=sub", Left "input attribute 'dir' is not a string {\"dir\":5}")
               (map reExtraAttrs (withDir "\"sub\""), lookedUp [withDir "\"sub\""] "flake:foo", lookedUp [withDir "5"] "flake:foo"),
       runTest "a ref and a rev are set on the replacement as its scheme sets them" $
         assertEqual
@@ -735,5 +793,15 @@ testFlakeRegistry = do
           (traverse (\tree -> fst (runChecked (parseFlakeRef flakesOn tree "file:///x.txt"))) [AllowFile, RequireTree] >>= traverse (maybe (Left "no type") Right . Map.lookup "type" . inputAttrs . flakeInput))
     ]
   where
+    cannotFind flakeId = Left ("cannot find flake 'flake:" <> flakeId <> "' in the flake registries")
+    refusedLookup flakeId = Left ("'flake:" <> flakeId <> "' is an indirect flake reference, but registry lookups are not allowed")
+    -- What a search path entry that names the flake probe is found as, or
+    -- refused, the flags holding the first entry and the user's registry the
+    -- rest.
+    searchPathFlake entries = do
+      storeDir <- evalNixIOStoreDir
+      let sources = Map.fromList (zip [FlagRegistry, UserRegistry] (map (RegistryEntries . pure) entries))
+      withEvalSession (SessionSettings flakesPolicy (pure []) Nothing sources storeDir testBaseDir RegionsCollect (testSessionStore storeDir) testLogger) $ \st ->
+        evalNixIOIn st testBaseDir "builtins.findFile [ { path = \"flake:probe\"; } ] \"foo\""
     exact = entriesOf (registryJson ["{\"from\":{\"type\":\"indirect\",\"id\":\"foo\"},\"to\":{\"type\":\"path\",\"path\":\"/a\"},\"exact\":true}"])
     revText = T.pack (BC.unpack someRev)
