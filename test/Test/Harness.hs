@@ -81,6 +81,7 @@ module Test.Harness
     genJson,
     pureDepGraph,
     chunkReader,
+    collectChunks,
     removeIfExists,
     giveSlotsBack,
     quotedAsCxx,
@@ -927,6 +928,17 @@ chunkReader chunks = do
     atomicModifyIORef' ref $ \case
       [] -> ([], BS.empty)
       (c : cs) -> (cs, c)
+
+-- | Drain a chunk source into the bytes it yields: the consumer of a
+-- test that compares a stream's whole content.
+collectChunks :: IO BS.ByteString -> IO (Either failure BS.ByteString)
+collectChunks pull = go []
+  where
+    go acc = do
+      chunk <- pull
+      if BS.null chunk
+        then pure (Right (BS.concat (reverse acc)))
+        else go (chunk : acc)
 
 -- ---------------------------------------------------------------------------
 -- Tests: Store.DB (Phase 2, Batch 1)

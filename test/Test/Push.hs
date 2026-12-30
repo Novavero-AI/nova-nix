@@ -62,7 +62,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, chunkReader, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, chunkReader, collectChunks, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -100,8 +100,7 @@ testPushPure = do
         assertEqual "NarSize" 1234 (NarInfo.niNarSize ni),
       -- The zstd artifact: file fields describe the compressed object,
       -- named by its own file hash, while the NAR fields stay the
-      -- archive's - and the substituter's strict decoder round-trips
-      -- the bytes under the declared NarSize bound.
+      -- archive's.
       runTest "zstd artifact declares the compressed object" $
         assertEqual
           "zstd fields"
@@ -137,9 +136,6 @@ testPushPure = do
           "NAR fields"
           (narHash, toInteger (BS.length narBytes))
           (NarInfo.niNarHash niZstd, NarInfo.niNarSize niZstd),
-      runTestM "zstd artifact round-trips through the substituter decoder" $ do
-        out <- Subst.decompressNar 1234 "zstd" (paBytes artifactZstd)
-        pure (assertEqual "push-substitute roundtrip" (Right narBytes) out),
       -- The CLI vocabulary is the wire vocabulary, parsed in one place.
       runTest "parsePushCompression accepts the register and rejects by name" $
         case (parsePushCompression "none", parsePushCompression "zstd", parsePushCompression "brotli") of
@@ -907,7 +903,11 @@ testPushDirectory = withTestShell $ \shell -> do
               zstdPushed <- pushTo cache PushZstd store [top]
               narInfo <- maybe (Left "no narinfo") (either (Left . show) Right . TE.decodeUtf8' >=> NarInfo.parseNarInfo) <$> readMaybeFile (narInfoFile cache top)
               stored <- either (const (pure Nothing)) (\found -> readMaybeFile (cache </> T.unpack (NarInfo.niUrl found))) narInfo
-              decompressed <- maybe (pure (Left "no NAR")) (Subst.decompressNar (toInteger (BS.length nar)) "zstd") stored
+              decompressed <- case stored of
+                Nothing -> pure (Left "no NAR")
+                Just compressed -> do
+                  source <- chunkReader [compressed]
+                  first Subst.attemptFailureMessage <$> Subst.withDecompressedSource (toInteger (BS.length nar)) "zstd" source collectChunks
               zstdSubstituted <- substituteFrom shell overHttp root "zstd" cache publicKey
               zstdDirect <- substituteFrom shell directly root "zstd-direct" cache publicKey
               pure $

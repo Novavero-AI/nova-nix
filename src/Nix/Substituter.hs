@@ -218,12 +218,6 @@ module Nix.Substituter
     compressedBodyCeiling,
     downloadCapFor,
 
-    -- * Verified NAR bytes
-    VerifiedNar,
-    verifyNar,
-    verifiedNarBytes,
-    verifiedNarDigest,
-
     -- * Pure helpers (exported for testing)
     readHttpCacheInfo,
     maxNarInfoBody,
@@ -233,19 +227,14 @@ module Nix.Substituter
     judgeNarInfo,
     verifySigs,
     unsignedWarning,
-    verifyNarHash,
-    verifyNarSize,
     checkStatedAddress,
     checkContentAddress,
     narInfoMatchesPath,
-    decompressorFor,
-    decompressNar,
     streamingDecompressionSupported,
     withDecompressedSource,
     cappedBodySource,
     materializeNarFromSource,
     consumeNarStream,
-    unpackAndVerify,
     clearStaleDestination,
     parseReferences,
     parseDeriver,
@@ -253,7 +242,7 @@ module Nix.Substituter
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, onException, throwIO, toException, try)
+import Control.Exception (Exception, IOException, bracket, catch, catches, onException, throwIO, toException, try)
 import Control.Monad (mfilter, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, get, gets, modify')
@@ -290,7 +279,7 @@ import Nix.Key (refusedKeyReport, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logError, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
 import Nix.Realise.Ahead (sideBySide)
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathLock, SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseRefusal, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathLock, SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narParseRefusal, newNarUnpackSink, notContentAddressed, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, storePathFromBaseName, storePathFromText, storePathHashLen, storePathToFilePath, storePathToText)
@@ -867,9 +856,7 @@ attemptOn (Retrying policy effects) cache attempt = case openedTransport cache o
 -- ('streamWithRetry').  Unsupported compression rejects before the
 -- download: the value is known from the narinfo, and a multi-hundred-MB
 -- download that can only fail in decompression is pure waste.  It is
--- still a failed substitute, as upstream's decompressor fails one.  The
--- strict 'decompressorFor' encodes the same support set; the suite pins
--- their agreement.
+-- still a failed substitute, as upstream's decompressor fails one.
 streamFromCache :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> IO (SubstResult PathRegistration)
 streamFromCache retry store cache sp narInfo =
   case streamingDecompressionSupported (NarInfo.niCompression narInfo) of
@@ -1045,139 +1032,6 @@ narInfoExtension = ".narinfo"
 narInfoCorrupt :: Text -> Text -> Text
 narInfoCorrupt file reason = "NAR info file '" <> file <> "' is corrupt: " <> reason
 
--- | NAR bytes that passed 'verifyNar': they hash to the narinfo's
--- NarHash and count its NarSize, with the content address the narinfo
--- states, which the unpacked tree is held to ('checkRegistrableAddress').
--- The constructor is not exported, so 'verifyNar' is the only way to
--- obtain one and 'unpackVerifiedNar', the strict pipeline's unpack sink,
--- cannot be reached with bytes that skipped the check:
--- verify-then-unpack is a type, not a statement order.  The decoded
--- digest rides along because registration records its canonical spelling
--- and the on-disk recheck compares against it, so neither re-parses the
--- narinfo's NarHash.
--- Only the strict pipeline can carry this: the streaming pipeline
--- writes to disk before the hash can be known (upstream's ordering)
--- and relies on its cleanup contract instead
--- ('materializeNarFromSource').
-data VerifiedNar = VerifiedNar !BS.ByteString !Hash.NixHash !(Maybe Text)
-  deriving (Eq, Show)
-
--- | The verified bytes.
-verifiedNarBytes :: VerifiedNar -> BS.ByteString
-verifiedNarBytes (VerifiedNar bytes _ _) = bytes
-
--- | The digest the verified bytes hash to, decoded from the narinfo's
--- NarHash.
-verifiedNarDigest :: VerifiedNar -> Hash.NixHash
-verifiedNarDigest (VerifiedNar _ digest _) = digest
-
--- | The content address the narinfo states, if it states one.
-verifiedNarAddress :: VerifiedNar -> Maybe Text
-verifiedNarAddress (VerifiedNar _ _ address) = address
-
--- | The only constructor of a t'VerifiedNar': the hash check, then the
--- size check, with the decoded declared digest carried out.  The NAR
--- hash is the content-addressed integrity contract; a signature only
--- attests to the narinfo, not the body, and a narinfo taken unsigned
--- attests to nothing, so network corruption or a compromised cache is
--- caught here, before the bytes are trusted.
-verifyNar :: NarInfo.NarInfo -> BS.ByteString -> Either Text VerifiedNar
-verifyNar narInfo rawNar = do
-  declared <- verifyNarHash narInfo rawNar
-  verifyNarSize narInfo rawNar
-  pure (VerifiedNar rawNar declared (NarInfo.niCA narInfo))
-
--- | Verify the NAR hash and size, deserialize, unpack to the store, and
--- set permissions: 'verifyNar', then 'unpackVerifiedNar'.  The path's
--- registration is handed to the action given, under the path's lock, to
--- record; no database write happens here (see 'SubstArrived').  The
--- strict counterpart of the streaming pipeline, kept as its differential
--- oracle: the suite materializes the same NAR through both and requires
--- identical trees.
-unpackAndVerify :: Store -> StorePath -> NarInfo.NarInfo -> BS.ByteString -> (PathRegistration -> IO a) -> IO (SubstResult a)
-unpackAndVerify store sp narInfo rawNar arrived =
-  -- Narinfo metadata is parsed before any disk write: a malformed
-  -- narinfo must not leave an unpacked-but-unregistered path behind.
-  case verifiedInputs of
-    Left err -> pure (SubstError err)
-    Right (verified, refs, deriver, signatures) -> unpackVerifiedNar store sp verified refs deriver signatures arrived
-  where
-    verifiedInputs = do
-      verified <- verifyNar narInfo rawNar
-      refs <- parseReferences (NarInfo.niReferences narInfo)
-      deriver <- parseDeriver (stDir store) (NarInfo.niDeriver narInfo)
-      signatures <- narInfoSignatures narInfo
-      pure (verified, refs, deriver, signatures)
-
--- | The strict pipeline's unpack sink: deserialize a t'VerifiedNar',
--- materialize it at the store path, seal it read-only, and recheck the
--- tree on disk against the carried digest before building its
--- registration from the references, deriver and signatures.  Follows
--- the same per-path lock protocol as the live pipeline
--- ('underPathLock'): the lock is taken before the stale destination is
--- cleared, validity re-checks under it, and the action given is handed
--- the registration before it is released.  A store upstream Nix's
--- database may also manage is refused before the lock, as the live
--- pipeline refuses it.
-unpackVerifiedNar :: Store -> StorePath -> VerifiedNar -> [StorePath] -> Maybe Text -> Set Signature -> (PathRegistration -> IO a) -> IO (SubstResult a)
-unpackVerifiedNar store sp verified refs deriver sigs arrived =
-  case NAR.deserialise (verifiedNarBytes verified) of
-    Left err -> pure (SubstError (narParseRefusal "NAR deserialisation failed: " err))
-    Right narEntry -> underPathLock WaitsForLock store sp (unpackLocked narEntry) arrived
-  where
-    digest = verifiedNarDigest verified
-    destPath = storePathToFilePath (stDir store) sp
-    unpackLocked narEntry = do
-      unpackResult <-
-        fmap
-          Right
-          ( do
-              clearStaleDestination (stLogger store) destPath
-              unpackNarEntry (stCaseSensitivity store) destPath narEntry
-          )
-          `catchSync` (pure . Left)
-      case (unpackResult :: Either SomeException (Either Text ())) of
-        Left err -> pure (SubstError ("unpack failed: " <> exceptionMessage err))
-        Right (Left err) -> pure (SubstError ("unpack failed: " <> err))
-        Right (Right ()) -> do
-          canonicalizeMetadata destPath
-          -- A path registered valid must match its recorded hash ON
-          -- DISK, not merely in the verified bytes: any divergence
-          -- the filesystem introduced between the NAR and the
-          -- materialized tree (name folding, link replication) must
-          -- surface here, before the row exists.  A mismatching tree
-          -- is removed: left in place it would be adopted by
-          -- existence checks at this path.
-          onDisk <- ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) destPath
-          addressed <-
-            if Hash.hashBytes (NAR.serialise onDisk) /= digest
-              then pure (Left ("unpacked tree does not reproduce the declared NAR hash at " <> T.pack destPath))
-              else checkRegistrableAddress store sp refs destPath (verifiedNarAddress verified)
-          case addressed of
-            Left err -> do
-              removeTree destPath
-              pure (SubstError err)
-            Right address ->
-              pure $
-                SubstArrived
-                  PathRegistration
-                    { prPath = sp,
-                      -- The canonical spelling of the verified digest,
-                      -- so the DB converges on one hash spelling
-                      -- regardless of the cache's.
-                      prNarHash = Hash.formatNixHash digest,
-                      -- The verified actual byte count (equal to the
-                      -- declared NarSize per 'verifyNarSize'), with no
-                      -- Integer conversion that could wrap.
-                      prNarSize = BS.length (verifiedNarBytes verified),
-                      prDeriver = deriver,
-                      prReferences = refs,
-                      prUltimate = NotUltimate,
-                      prSignatures = sigs,
-                      prContentAddress = address,
-                      prRegistrationTime = RegisteredNow
-                    }
-
 -- | Hold a substituted tree to the content address its narinfo states, as
 -- upstream's store holds a path it adds once the NAR's hash and size are
 -- checked: the tree is hashed as the address's method reads it, its NAR,
@@ -1257,31 +1111,6 @@ treeDigest caseHack method start path = case method of
 -- | How many bytes of a file 'treeDigest' reads at a time.
 fileReadChunkBytes :: Int
 fileReadChunkBytes = 64 * 1024
-
--- | Verify that the downloaded NAR bytes hash to the narinfo's declared
--- NarHash, returning the decoded digest on success so registration can
--- record its canonical spelling.  Compares decoded hash bytes; the
--- declared NarHash parses only as @sha256:@ and nix-base32
--- (@parseNixHash@).
-verifyNarHash :: NarInfo.NarInfo -> BS.ByteString -> Either Text Hash.NixHash
-verifyNarHash narInfo rawNar =
-  case Hash.parseNixHash (NarInfo.niNarHash narInfo) of
-    Left err -> Left ("invalid narinfo NarHash: " <> T.pack err)
-    Right declared
-      | declared == actual -> Right declared
-      | otherwise -> Left (narHashMismatch (NarInfo.niStorePath narInfo) declared actual)
-  where
-    actual = Hash.hashBytes rawNar
-
--- | Verify that the downloaded NAR's byte count equals the narinfo's
--- declared NarSize.  The hash check pins the content, but the size is a
--- separate claim that flows into the store DB (and from there into
--- re-pushed narinfos), so a wrong declaration must be rejected rather
--- than recorded.
-verifyNarSize :: NarInfo.NarInfo -> BS.ByteString -> Either Text ()
-verifyNarSize narInfo rawNar
-  | toInteger (BS.length rawNar) == NarInfo.niNarSize narInfo = Right ()
-  | otherwise = Left (narSizeMismatch (NarInfo.niStorePath narInfo) (NarInfo.niNarSize narInfo) (toInteger (BS.length rawNar)))
 
 -- | Whether a served narinfo describes the requested path: the hash and
 -- name components of its declared StorePath must equal the requested
@@ -1543,6 +1372,10 @@ compressionOverheadDivisor = 64
 -- references, deriver and signatures read from the narinfo before the
 -- download.  The post-download half of 'streamNarIntoStore', taking a
 -- plain chunk source so the failure contract is testable without HTTP.
+-- The caller holds the path's lock, has found the path not valid and has
+-- cleared its destination ('underPathLock', 'clearStaleDestination'), since
+-- a failure removes whatever is there, and passes the narinfo's own NarHash
+-- as the declared digest.
 --
 -- The cleanup contract: every failing exit - the pipeline's 'Left',
 -- a verification mismatch, or an exception (asynchronous included) -
@@ -1661,9 +1494,9 @@ cappedBodySource cap reader = do
 
 -- | Whether the streaming pipeline can decompress a narinfo
 -- @Compression@ value, decided from the value alone so unsupported
--- compression rejects before any download.  Both this and the strict
--- 'decompressorFor' dispatch through 'parseNarCompression', so the
--- support set exists exactly once.
+-- compression rejects before any download.  It dispatches through
+-- 'parseNarCompression', as 'withDecompressedSource' does, so the support
+-- set exists exactly once.
 streamingDecompressionSupported :: Text -> Either Text ()
 streamingDecompressionSupported = void . parseNarCompression
 
@@ -1745,42 +1578,6 @@ narInfoSignatures = fmap Set.fromList . traverse (parseSignature . TE.encodeUtf8
 -- name names.
 verifySigs :: [Signing.PublicKey] -> NarInfo.NarInfo -> Bool
 verifySigs keys narInfo = any (\key -> any (Signing.verify key narInfo) (NarInfo.niSigs narInfo)) keys
-
--- | The whole-buffer decompressor for a narinfo @Compression@ value,
--- decided from the narinfo's declared values alone so unsupported
--- compression rejects before any download.  'CompressionNone' is
--- identity; 'CompressionXz' (cache.nixos.org's format),
--- 'CompressionZstd' (the modern caches'), and 'CompressionBzip2' (the
--- historical caches', and what an absent field means) decompress
--- bounded by the declared NarSize, a claim the caller validates before
--- resolving the decompressor.  The resolved function runs in IO
--- because the zstd and bzip2 decoders are IO-native (see
--- 'NovaCache.Zstd' and 'NovaCache.Bzip2'); the strict shape follows its
--- codecs.  Dispatches through 'parseNarCompression' like the streaming
--- path, so the support set exists exactly once.
-decompressorFor :: Integer -> Text -> Either Text (BS.ByteString -> IO (Either Text BS.ByteString))
-decompressorFor declaredNarSize compression = do
-  kind <- parseNarCompression compression
-  case kind of
-    CompressionNone -> Right (pure . Right)
-    CompressionXz -> do
-      limits <- xzLimitsFor declaredNarSize
-      Right (pure . either (Left . renderXzError) Right . Xz.decompress limits)
-    CompressionZstd -> do
-      limits <- zstdLimitsFor declaredNarSize
-      Right (fmap (either (Left . renderZstdError) Right) . Zstd.decompress limits)
-    CompressionBzip2 -> do
-      limits <- bzip2LimitsFor declaredNarSize
-      Right (fmap (either (Left . renderBzip2Error) Right) . Bzip2.decompress limits)
-
--- | Decompress NAR data based on the compression type from narinfo,
--- bounded by the declared NarSize.  Support is decided by
--- 'decompressorFor'; this applies the result.
-decompressNar :: Integer -> Text -> BS.ByteString -> IO (Either Text BS.ByteString)
-decompressNar declaredNarSize compression narData =
-  case decompressorFor declaredNarSize compression of
-    Left err -> pure (Left err)
-    Right decompress -> decompress narData
 
 -- | The bounds for one xz decode: output capped at the narinfo's
 -- declared NarSize, decoder memory at nova-cache's default, so a
@@ -1885,8 +1682,7 @@ parseDeriver storeDir (Just txt)
 -- tree some node of which a build account made and the service cannot
 -- delete, so the fresh unpack always starts from a clean slate.
 -- Substitution callers reach this only holding the path's exclusive
--- lock ('underPathLock', 'unpackVerifiedNar'): unlocked, this deletion is
--- exactly the race that lets one process remove a tree another just
--- registered.
+-- lock ('underPathLock'): unlocked, this deletion is exactly the race
+-- that lets one process remove a tree another just registered.
 clearStaleDestination :: Logger -> FilePath -> IO ()
 clearStaleDestination = clearTree
