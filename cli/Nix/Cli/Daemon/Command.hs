@@ -19,6 +19,7 @@ import Control.Exception (try)
 import Data.Bifunctor (first)
 import qualified Data.Text as T
 import qualified Nix.Cli.Daemon.Posix as Posix
+import Nix.Cli.Daemon.Posix.Host (Host (..), Places (..))
 import Nix.Cli.Daemon.Posix.InstallPlan
 import Nix.Cli.Daemon.Posix.Plan
 import Nix.Cli.Self.Plan (carryOnText, posixScriptUninstall, refusedWith, stoppedWith)
@@ -73,18 +74,17 @@ install named changes readSettings output
       program <- getExecutablePath >>= Dir.canonicalizePath
       asTheService
       settings <- readSettings
-      found <- Posix.lookToInstall Posix.thisMachine owner program settings
+      found <- Posix.lookToInstall machine owner program settings
       case first (refusedWith refusalText) (installPlan found) of
         Left why -> pure (Left why)
-        Right [] -> Right <$> say ["nova-nix is installed for every user already; nothing was changed.", starts]
+        Right [] -> Right <$> say ["nova-nix is installed for every user already; nothing was changed.", hostStartText host]
         Right steps
-          | changes == DryRun -> Right <$> outputDryRun output (map describeStep steps)
-          | otherwise -> carryOut output steps ["nova-nix's daemon is installed.", starts]
+          | changes == DryRun -> Right <$> outputDryRun output (map (describe machine) steps)
+          | otherwise -> carryOut machine output steps ["nova-nix's daemon is installed.", hostStartText host]
   where
+    machine = Posix.thisMachine
+    host = placeHost machine
     say = mapM_ (outputSay output)
-    -- A restart starts a daemon that is stopped, and has one that runs take
-    -- up the program that is there now.
-    starts = "Start the daemon with: systemctl restart nova-nix-daemon"
 
 -- | Read the configuration as the daemon's service does from here on: with
 -- none of the variables of the caller's that move the files or add to them,
@@ -97,17 +97,18 @@ uninstall :: Maybe Word32 -> Changes -> Output -> IO (Either Text ())
 uninstall named changes output
   | os /= "linux" = pure (Left ("this system is not served yet; run " <> posixScriptUninstall <> " --daemon"))
   | otherwise = asked "uninstall" named changes $ \owner -> do
-      found <- Posix.lookAt Posix.thisMachine owner
+      found <- Posix.lookAt machine owner
       case first (refusedWith refusalText) (uninstallPlan found) of
         Left why -> pure (Left why)
         Right plan
           | not (planInstalled plan) ->
               Right <$> say ["nova-nix is not installed for every user on this machine; nothing was changed."]
           | changes == DryRun -> do
-              outputDryRun output (map describeStep (planSteps plan))
+              outputDryRun output (map (describe machine) (planSteps plan))
               Right <$> say (planNotes plan)
-          | otherwise -> carryOut output (planSteps plan) (done plan : planNotes plan)
+          | otherwise -> carryOut machine output (planSteps plan) (done plan : planNotes plan)
   where
+    machine = Posix.thisMachine
     say = mapM_ (outputSay output)
     done plan
       | null (planSteps plan) = "Nothing was changed."
@@ -123,15 +124,19 @@ asked verb named changes go = do
   either (pure . Left) go (ownerAsked verb (Caller (fromIntegral user) sudoUser program) changes named)
 
 -- | Do the steps, saying each, and then what is given.
-carryOut :: Output -> [Step] -> [Text] -> IO (Either Text ())
-carryOut output steps said = do
-  ended <- runSteps step steps
+carryOut :: Places -> Output -> [Step] -> [Text] -> IO (Either Text ())
+carryOut machine output steps said = do
+  ended <- runSteps perform steps
   case ended of
     Finished -> Right <$> mapM_ (outputSay output) said
-    Stopped {} -> pure (Left (T.intercalate "\n" (stoppedWith describeStep ended <> [carryOnText])))
+    Stopped {} -> pure (Left (T.intercalate "\n" (stoppedWith (describe machine) ended <> [carryOnText])))
   where
-    step one = do
-      outputSay output (describeStep one <> ".")
-      first (T.pack . removalFailureMessage) <$> try (Posix.perform Posix.thisMachine one)
+    perform one = do
+      outputSay output (describe machine one <> ".")
+      first (T.pack . removalFailureMessage) <$> try (Posix.perform machine one)
+
+-- | A step of the daemon's, as the system of the machine says it.
+describe :: Places -> Step -> Text
+describe = describeStep . hostConvention . placeHost
 
 #endif

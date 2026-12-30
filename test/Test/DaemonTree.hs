@@ -15,6 +15,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Cli.Daemon.Posix (Accounts (..), Places (..))
+import Nix.Cli.Daemon.Posix.Linux (linuxHost)
 import Nix.Cli.Daemon.Posix.Plan
 import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
@@ -53,7 +54,7 @@ placesIn base = do
         Accounts
           { accountNamed = \name -> do
               gone <- was "userdel" [T.unpack name]
-              pure (if name == "nixbld1" && not gone then Just (Account (buildUserId 1) buildGroupId (buildUserNote 1)) else Nothing),
+              pure (if name == "nixbld1" && not gone then Just (Account (buildUserId linuxConvention 1) (conventionGroupId linuxConvention) (buildUserNote 1)) else Nothing),
             nameOfId = \_ -> pure Nothing,
             ownerOfId = \asked -> pure (if asked == user then Just (Owner user given) else Nothing),
             groupNamed = \_ -> do
@@ -73,7 +74,8 @@ placesIn base = do
           placeAccounts = accounts,
           placeRoot = base,
           placePrograms = [base </> "programs"],
-          placeMounts = pure "",
+          placeMounts = pure [],
+          placeHost = linuxHost,
           placeUserOf = fromIntegral . Posix.fileOwner,
           placeRun = \program arguments -> do
             modifyIORef' ran (<> [(program, arguments)])

@@ -51,6 +51,12 @@ program = "/nix/var/nova-nix/bin/nova-nix"
 unitPath :: FilePath
 unitPath = "/etc/systemd/system/nova-nix-daemon.service"
 
+unitFile :: ServiceFile
+unitFile = ServiceFile unitPath 0o644 (unitText "/nix" program)
+
+holding :: Text -> InstallFound -> InstallFound
+holding text found = found {installService = [(unitFile, Just text)]}
+
 -- | A machine with no @\/nix@.
 fresh :: InstallFound
 fresh =
@@ -67,9 +73,8 @@ fresh =
       installProgram = program,
       installProgramOpen = [],
       installNoHelper = Nothing,
-      installUnitPath = unitPath,
-      installUnit = Nothing,
-      installSystemdHasUnit = False,
+      installService = [(unitFile, Nothing)],
+      installServiceEnabled = False,
       installRootGroup = 0
     }
 
@@ -99,7 +104,7 @@ fromAccounts :: [Step]
 fromAccounts =
   [MakeGroup, MakeUsers allUsers, ShareStore "/nix/store"]
     <> map MakeDaemonDir daemonFolders
-    <> [WriteUnit unitPath (unitText "/nix" program), EnableUnit, MarkInstalled "/nix/.nova-nix-daemon"]
+    <> [WriteUnit unitFile, EnableUnit, MarkInstalled "/nix/.nova-nix-daemon"]
 
 -- | An install that is made.
 made :: InstallFound
@@ -133,14 +138,14 @@ applied found = \case
   JoinGroup numbers -> seeing (\seen -> seen {foundGroup = fmap (listing (NE.toList numbers)) (foundGroup seen)}) found
   ShareStore store -> folderNow store (NixDir 0 30000 0o1775) found
   MakeDaemonDir folder -> folderNow folder rootFolder found
-  WriteUnit _ text -> found {installUnit = Just text, installSystemdHasUnit = False}
-  EnableUnit -> found {installSystemdHasUnit = True}
+  WriteUnit file -> (holding (serviceFileText file) found) {installServiceEnabled = False}
+  EnableUnit -> found {installServiceEnabled = True}
   MarkInstalled _ -> seeing (\seen -> seen {foundRecord = RecordedInstalled}) found
   _ -> found
   where
     rootFolder = NixDir 0 0 0o755
     listing numbers group =
-      let names = map buildUserName numbers
+      let names = map (buildUserName linuxConvention) numbers
        in group {groupMembers = groupMembers group <> names, groupListed = groupListed group <> names}
 
 plans :: [(Text, InstallFound, Either [Refusal] [Step])]
@@ -164,8 +169,8 @@ plans =
       Right (MarkConverting "/nix/.nova-nix-daemon" : TakeNix "/nix" (Owner 0 0) : fromAccounts)
     ),
     ( "an install the script made has its unit written alone",
-      made {installUnit = Just "another"},
-      Right [WriteUnit unitPath (unitText "/nix" program), EnableUnit]
+      holding "another" made,
+      Right [WriteUnit unitFile, EnableUnit]
     ),
     ( "a daemon folder that not every user reaches is made so",
       folderNow "/nix/var" (NixDir 0 0 0o700) made,
@@ -175,7 +180,7 @@ plans =
       fresh {installSeen = bare {foundOwnerId = 1000, foundOwner = Just (Owner 1000 1000)}, installNixNames = [".nova-nix-daemon.new", "lost+found"]},
       stepsOf fresh {installSeen = bare {foundOwnerId = 1000, foundOwner = Just (Owner 1000 1000)}}
     ),
-    ("a unit systemd has not read, or does not start at boot", made {installSystemdHasUnit = False}, Right [EnableUnit]),
+    ("a unit systemd has not read, or does not start at boot", made {installServiceEnabled = False}, Right [EnableUnit]),
     ( "a store that is to be taken again is recorded as such first",
       seeing (\seen -> seen {foundSurvey = cleanSurvey {surveyToGive = True}}) made,
       Right [MarkConverting "/nix/.nova-nix-daemon", TakeNix "/nix" (Owner 0 0), MarkInstalled "/nix/.nova-nix-daemon"]
@@ -214,7 +219,7 @@ refusals =
       seen' (\seen -> seen {foundUsers = [(1, Account 30001 30000 "Nix build user 1")]}),
       [ForeignUser "nixbld1"]
     ),
-    ("a build user's id taken", oneUser {installUserIdHolders = [(3, "ada")]}, [UserIdTaken 3 "ada"]),
+    ("a build user's id taken", oneUser {installUserIdHolders = [(3, "ada")]}, [UserIdTaken 30003 "nixbld3" "ada"]),
     ("the group's id taken", oneUser {installGroupIdHolder = Just "docker"}, [ForeignGroup "its id 30000 belongs to docker"]),
     ("a group of another id", seen' (\seen -> seen {foundGroup = Just (Group 999 [] [])}), [ForeignGroup "its id is 999, not 30000"]),
     ("a group with a stranger", seen' (\seen -> seen {foundGroup = Just (Group 30000 ["ada"] ["ada"])}), [ForeignGroup "it holds ada"]),
@@ -233,7 +238,7 @@ refusals =
 -- | Cut a run off after any step and run it again.
 prop_runAgainDoesTheRest :: QC.Property
 prop_runAgainDoesTheRest =
-  QC.forAll (QC.elements [fresh, oneUser, made {installUnit = Nothing}]) $ \found ->
+  QC.forAll (QC.elements [fresh, oneUser, made {installService = [(unitFile, Nothing)]}]) $ \found ->
     case stepsOf found of
       Left why -> QC.counterexample (show why) False
       Right steps ->
@@ -357,7 +362,7 @@ testDaemonInstallPosixIO = do
         leftNode <- Posix.fileID <$> Posix.getSymbolicLinkStatus left
         -- Part of the tree is root's already.
         Posix.setOwnerAndGroup (nix </> "store/a-x/data") (-1) (fromIntegral given)
-        let built = places {placeUserOf = \status -> if Posix.fileID status == leftNode then buildUserId 1 else user}
+        let built = places {placeUserOf = \status -> if Posix.fileID status == leftNode then buildUserId linuxConvention 1 else user}
         before <- nodeAt left
         perform built (TakeNix nix (Owner user own))
         after <- nodeAt left
@@ -484,7 +489,7 @@ testDaemonInstallPosixIO = do
         (places, user, _) <- installPlaces base
         writeNode (placeUnit places) 0o644
         let answering reload = places {placeRun = \_ arguments -> pure (Right (if "show" `elem` arguments then reload else ""))}
-            look reload = installSystemdHasUnit <$> lookToInstall (answering reload) user (base </> "nix/bin/nova-nix") (Right (Nothing, []))
+            look reload = installServiceEnabled <$> lookToInstall (answering reload) user (base </> "nix/bin/nova-nix") (Right (Nothing, []))
         answers <- traverse look ["no\n", "yes\n"]
         pure (assertEqual "has it" [True, False] answers),
       runTestM "a path is judged through its links, and as far as it is there" $ onFolder $ \base -> do
@@ -575,7 +580,7 @@ testDaemonInstallPosixIO = do
         (places, user, _) <- installPlaces base
         own <- fromIntegral <$> User.getEffectiveGroupID
         leftNode <- Posix.fileID <$> Posix.getSymbolicLinkStatus left
-        let built = places {placeUserOf = \status -> if Posix.fileID status == leftNode then buildUserId 1 else user}
+        let built = places {placeUserOf = \status -> if Posix.fileID status == leftNode then buildUserId linuxConvention 1 else user}
             toGive = surveyToGive . foundSurvey . installSeen <$> lookToInstall built user (nix </> "bin/nova-nix") (Right (Nothing, []))
         mark
         perform built (TakeNix nix (Owner user own))
