@@ -18,8 +18,9 @@
 --
 -- An entry is what a download made of the body: the time it was stored,
 -- the validator, the SHA-256 of the file or of the tree's NAR, which with
--- the name gives the store path the body was added at, and when an
--- archive's tree was last modified, which the store object does not say.
+-- the name gives the store path the body was added at, and what the store
+-- object does not say: when an archive's tree was last modified, and the URL
+-- the server says the body stays at.
 -- The body itself is the store object, so the cache holds only what is
 -- needed to find it, to describe it and to ask whether it is still current.
 --
@@ -177,7 +178,10 @@ data Downloaded = Downloaded
     downloadedDigest :: !BS.ByteString,
     -- | When it was last modified, in seconds since the epoch: 0 where its
     -- archive says nothing later, and for a file, of which nothing says so.
-    downloadedModified :: !Int64
+    downloadedModified :: !Int64,
+    -- | The URL the server says it stays at, whatever the one it was
+    -- downloaded from goes on to serve, if the server names one.
+    downloadedImmutable :: !(Maybe Text)
   }
   deriving (Eq, Show)
 
@@ -225,8 +229,9 @@ entryMagic = "nova-nix-download-cache 2"
 
 -- | An entry as its file holds it: the format, the time it was stored in
 -- decimal, the digest and the validator in base-16 (a validator is the
--- server's bytes), and the time of the last modification in decimal, a line
--- each.  A line for a validator that is missing is empty.
+-- server's bytes), the time of the last modification in decimal, and the URL
+-- it stays at in base-16 after an equals sign, a line each.  A line for a
+-- validator or a URL that is missing is empty.
 encodeEntry :: Entry -> BS.ByteString
 encodeEntry entry =
   BS8.unlines
@@ -234,7 +239,8 @@ encodeEntry entry =
       BS8.pack (show (entryTime entry)),
       hex (downloadedDigest downloaded),
       maybe BS.empty (hex . etagBytes) (entryETag entry),
-      BS8.pack (show (downloadedModified downloaded))
+      BS8.pack (show (downloadedModified downloaded)),
+      maybe BS.empty (("=" <>) . hex . TE.encodeUtf8) (downloadedImmutable downloaded)
     ]
   where
     downloaded = entryDownloaded entry
@@ -247,7 +253,7 @@ encodeEntry entry =
 -- line.
 decodeEntry :: BS.ByteString -> Maybe Entry
 decodeEntry bytes = case BS8.split '\n' bytes of
-  [magic, time, digest, validator, modified, trailing]
+  [magic, time, digest, validator, modified, immutable, trailing]
     | magic == entryMagic,
       BS.null trailing,
       Just stored <- seconds time,
@@ -255,11 +261,13 @@ decodeEntry bytes = case BS8.split '\n' bytes of
       Just sum256 <- unhex digest,
       BS.length sum256 == digestBytes,
       Just held <- unhex validator,
-      Just etag <- if BS.null held then Just Nothing else Just <$> etagFromBytes held ->
-        Just (Entry stored etag (Downloaded sum256 newest))
+      Just etag <- if BS.null held then Just Nothing else Just <$> etagFromBytes held,
+      Just stays <- if BS.null immutable then Just Nothing else Just <$> url immutable ->
+        Just (Entry stored etag (Downloaded sum256 newest stays))
   _ -> Nothing
   where
     unhex = hexToBytes . TE.decodeUtf8Lenient
+    url line = BS8.stripPrefix "=" line >>= unhex >>= either (const Nothing) Just . TE.decodeUtf8'
     seconds line = case BS8.readInteger line of
       Just (count, unread) | BS.null unread -> toInt64 count
       _ -> Nothing

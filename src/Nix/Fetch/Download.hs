@@ -98,7 +98,7 @@ withUrlBodyConditional logger policy held url source consume =
   first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) attempt
   where
     attempt = case source of
-      LocalFile file -> fmap (Delivered (Provenance (url :| []) Nothing)) <$> localBody url file consume
+      LocalFile file -> fmap (Delivered (Provenance (url :| []) Nothing Nothing)) <$> localBody url file consume
       RemoteUrl remote -> requested Nothing remote
       CredentialedUrl credential remote -> requested (Just credential) remote
     requested credential remote = downloadUrlConditional (tpTimeouts policy) credential held remote (fmap Right . consume . HTTP.brRead)

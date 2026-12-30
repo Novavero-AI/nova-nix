@@ -119,6 +119,7 @@ module Test.Eval
     testForgeFlakeIO,
     testLockedInputsIO,
     testFetchTreeIO,
+    testImmutableTarballIO,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -531,7 +532,7 @@ import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sh
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
-import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
+import Nix.Http (TransferPolicy (..), defaultTransferPolicy, immutableLink)
 import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Generation as Gen
@@ -13582,6 +13583,157 @@ testFetchTreeIO = do
   forceRemoveIfExists root
   pure results
 
+-- | A tarball whose server names the URL it stays at, which is what its
+-- input is from then on.
+testImmutableTarballIO :: IO [Bool]
+testImmutableTarballIO = do
+  putStrLn "eval/immutable-tarballs"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-immutable-tarball"
+      storeDir = StoreDir (root </> "store")
+      revision = T.replicate 40 "a"
+      context = Input.InputContext (parseFeatures "flakes") hostPathRules
+      pinned = "/pinned.tar.gz?rev=" <> TE.encodeUtf8 revision <> "&revCount=7&lastModified=5"
+      link target = [("Link", "<" <> target <> ">; rel=\"immutable\"")]
+      repository = "git+https://example.invalid/r"
+      route tarBytes asked request = do
+        earlier <- readIORef asked
+        modifyIORef' asked (+ (1 :: Int))
+        let here = "http://" <> fromMaybe "" (lookup "host" (frHeaders request))
+        pure . Send $ case frTarget request of
+          "/latest.tar.gz" -> httpResponseWith "200 OK" (link (here <> pinned)) tarBytes
+          "/moved.tar.gz" -> httpResponseWith "302 Found" (("Location", "/plain.tar.gz") : link (here <> pinned)) ""
+          "/plain.tar.gz" -> httpResponse "200 OK" tarBytes
+          "/other.tar.gz" -> httpResponseWith "200 OK" (link repository) tarBytes
+          "/relinked.tar.gz" -> httpResponseWith "302 Found" (("Location", "/latest.tar.gz") : link repository) ""
+          "/mended.tar.gz" -> httpResponseWith "200 OK" (link (if earlier == 0 then repository else here <> pinned)) tarBytes
+          "/dubious.tar.gz" -> httpResponseWith "200 OK" (link (here <> "/pinned.tar.gz?dubious")) tarBytes
+          "/own.tar.gz" -> httpResponseWith "200 OK" (link (here <> "/own.tar.gz")) tarBytes
+          "/misrevised.tar.gz" -> httpResponseWith "200 OK" (link (here <> "/pinned.tar.gz?rev=none")) tarBytes
+          _ -> httpResponse "500 Internal Server Error" "unexpected"
+      session = sessionTelling testLogger 3600
+      sessionTelling logger ttl cache = do
+        st <- newEvalStateWith logger unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] (testSessionStore storeDir) storeDir root
+        pure st {esDownloadCache = pure (Just (DownloadCache (root </> cache) ttl))}
+      run cache source = session cache >>= \st -> evalNixIOIn st root source
+      known argument = "builtins.toJSON (builtins.removeAttrs (builtins.fetchTree " <> argument <> ") [ \"outPath\" \"narHash\" ])"
+      pinnedSet = Right (mkStr ("{\"lastModified\":5,\"lastModifiedDate\":\"19700101000005\",\"rev\":\"" <> revision <> "\",\"revCount\":7,\"shortRev\":\"aaaaaaa\"}"))
+      serving action = do
+        asked <- newIORef 0
+        tarBytes <-
+          either (ioError . userError) (pure . BL.toStrict . GZip.compress . Tar.write) $
+            sequence [TarEntry.directoryEntry <$> TarEntry.toTarPath True "top", (`TarEntry.fileEntry` "x") <$> TarEntry.toTarPath False "top/f"]
+        withRequestServer (route tarBytes asked) (\base -> action base (readIORef asked))
+      showedText = \case
+        VStr text _ -> text
+        other -> BS8.pack (show other)
+      failing expected answer = case answer of
+        Left message | expected `T.isInfixOf` message -> Pass
+        other -> Fail (T.pack (show other))
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+    sequence
+      [ runTest "the last header that names a URL counts, however its letters are cased, and one that names none is passed over" $
+          let named url = "<" <> url <> ">; rel=\"immutable\""
+           in assertEqual
+                "URLs"
+                [Just "https://a/2", Just "https://a/2", Just "https://a/1", Just "https://a/1", Nothing]
+                ( map
+                    immutableLink
+                    [ [("Link", named "https://a/1"), ("ETag", "\"x\""), ("Link", named "https://a/2")],
+                      [("Link", named "https://a/1"), ("X-Amz-Meta-Link", named "https://a/2")],
+                      [("link", "  <https://a/1>; REL=\"Immutable\" ")],
+                      ("Link", named "https://a/1") : [("Link", malformed) | malformed <- ["<https://a/2>; rel=\"next\"", "https://a/2; rel=\"immutable\"", "<https://a/2; rel=\"immutable\"", "<https://a/2>;rel=\"immutable\"", "<https://a/2\xff>; rel=\"immutable\"", ""]],
+                      [("Location", named "https://a/1")]
+                    ]
+                ),
+        runTestM "its tree is stored under the name of the locked input, which a later run finds it by" $
+          serving $ \base asked -> do
+            st <- session "named"
+            input <- either (ioError . userError . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs context (Map.fromList [("type", AttrString "tarball"), ("url", AttrString (TE.encodeUtf8 base <> "/latest.tar.gz")), ("name", AttrString "named")]))))
+            found <- runEvalIOTraced st (fetchInput input)
+            again <- traverse (runEvalIOTraced st . fetchInput . Input.finalInput . Input.lockedInput) found
+            requests <- asked
+            pure $
+              assertEqual "name" (Right True) (T.isSuffixOf "-source" . Input.fetchedPath <$> found)
+                `andThen` assertEqual "found again" (Right (Input.fetchedPath <$> found)) (fmap (fmap Input.fetchedPath) again)
+                `andThen` assertEqual "requests" 1 requests,
+        runTestM "a final input's tree keeps the name it gives, which a later fetch finds it by" $
+          serving $ \base asked -> do
+            st <- session "own"
+            let own = Map.fromList [("type", AttrString "tarball"), ("url", AttrString (TE.encodeUtf8 base <> "/own.tar.gz"))]
+                -- Each with a download cache of its own, so that only the store
+                -- can answer without a request.
+                fetchedAs cache attrs = do
+                  input <- either (ioError . userError . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs context attrs)))
+                  runEvalIOTraced st {esDownloadCache = pure (Just (DownloadCache (root </> cache) 3600))} (fetchInput (Input.finalInput input))
+                    >>= either (ioError . userError . show) pure
+            plain <- fetchedAs "own-plain" own
+            let named = Map.insert "name" (AttrString "named") (Map.insert "narHash" (AttrString (Input.narHashText (Input.fetchedNarHash plain))) own)
+            made <- fetchedAs "own-named" named
+            -- Another input, so that the evaluation has not fetched it yet.
+            again <- fetchedAs "own-again" (Map.insert "revCount" (AttrInt 1) named)
+            requests <- asked
+            pure (assertEqual "names" [True, True] (map (T.isSuffixOf "-named" . Input.fetchedPath) [made, again]) `andThen` assertEqual "requests" 2 requests),
+        runTestM "the input is the tarball at the URL the server names, and so it is from the cache" $
+          serving $ \base asked -> do
+            st <- session "latest"
+            downloaded <- evalNixIOIn st root (known ("\"" <> base <> "/latest.tar.gz\""))
+            -- Another input of the URL, so that its download is what answers.
+            held <- evalNixIOIn st root (known ("{ type = \"tarball\"; url = \"" <> base <> "/latest.tar.gz\"; revCount = 1; }"))
+            requests <- asked
+            pure (assertEqual "sets and requests" (pinnedSet, pinnedSet, 1) (downloaded, held, requests)),
+        runTestM "a redirect's response names it too" $
+          serving $
+            \base _ -> assertEqual "set" pinnedSet <$> run "moved" (known ("\"" <> base <> "/moved.tar.gz\"")),
+        runTestM "of a redirect's response and its target's the last counts" $
+          serving $
+            \base _ -> assertEqual "set" pinnedSet <$> run "relinked" (known ("\"" <> base <> "/relinked.tar.gz\"")),
+        runTestM "a download kept with a URL of no tarball is made again, whether it has expired or not" $
+          allFailures
+            <$> traverse
+              ( \(cache, ttl) -> serving $ \base asked -> do
+                  st <- sessionTelling testLogger ttl cache
+                  kept <- evalNixIOIn st root ("(builtins.fetchTarball \"" <> base <> "/mended.tar.gz\") != \"\"")
+                  mended <- evalNixIOIn st root (known ("\"" <> base <> "/mended.tar.gz\""))
+                  requests <- asked
+                  pure (assertEqual (T.pack cache) (Right (VBool True), pinnedSet, 2) (kept, mended, requests))
+              )
+              [("expired", 0), ("fresh", 3600)],
+        runTestM "what the server's URL is warned of is told once, made or held" $
+          serving $ \base _ -> do
+            warnings <- newIORef []
+            st <- sessionTelling (textLogger (\_ message -> modifyIORef' warnings (message :)) (const (pure ()))) 3600 "dubious"
+            _ <- evalNixIOIn st root (known ("\"" <> base <> "/dubious.tar.gz\""))
+            made <- readIORef warnings
+            _ <- evalNixIOIn st root (known ("{ type = \"tarball\"; url = \"" <> base <> "/dubious.tar.gz\"; revCount = 1; }"))
+            held <- readIORef warnings
+            pure (assertEqual "told" (1, 2) (length made, length held)),
+        runTestM "fetchTarball does not read it, and keeps the name it is given" $
+          serving $ \base _ -> do
+            names <- traverse (\page -> run "unread" ("builtins.substring 44 5 (builtins.fetchTarball { name = \"named\"; url = \"" <> base <> page <> "\"; })")) ["/latest.tar.gz", "/other.tar.gz"]
+            pure (assertEqual "names" (replicate 2 (Right "named")) (map (fmap showedText) names)),
+        runTestM "a server that names none leaves the input as it is" $
+          serving $
+            \base _ -> assertEqual "set" (Right (mkStr "{}")) <$> run "plain" (known ("\"" <> base <> "/plain.tar.gz\"")),
+        runTestM "a URL of no tarball is refused" $
+          serving $
+            \base _ -> failing "tarball 'Link' headers that redirect to non-tarball URLs are not supported" <$> run "other" (known ("\"" <> base <> "/other.tar.gz\"")),
+        runTestM "a revision the URL gives is read only where the input gives one" $
+          serving $ \base _ -> do
+            let asking given = do
+                  st <- session "misrevised"
+                  input <- either (ioError . userError . T.unpack) pure (fst (Url.runChecked (Input.inputFromAttrs context (Map.fromList ([("type", AttrString "tarball"), ("url", AttrString (TE.encodeUtf8 base <> "/misrevised.tar.gz"))] ++ given)))))
+                  runEvalIOTraced st (fetchInput input)
+            outcomes <- traverse asking [[], [("rev", AttrString (TE.encodeUtf8 revision))]]
+            pure (assertEqual "fetched" [True, False] (map isRight outcomes)),
+        runTestM "a revision the input gives is held to the one the URL gives" $
+          serving $ \base _ -> do
+            let asking rev = run "held" (known ("{ type = \"tarball\"; url = \"" <> base <> "/latest.tar.gz\"; rev = \"" <> rev <> "\"; }"))
+            same <- asking revision
+            other <- asking (T.replicate 40 "b")
+            pure (assertEqual "same" pinnedSet same `andThen` failing ("'rev' attribute mismatch in input '" <> base <> "/pinned.tar.gz?") other `andThen` failing ("', expected " <> T.replicate 40 "b") other)
+      ]
+
 -- | A forge's flake, fetched with no network from what the download cache
 -- and the store hold: the page that names its default branch's commit, and
 -- the tree of that commit's archive.  The host is one no resolver answers
@@ -13617,9 +13769,9 @@ testForgeFlakeIO = do
       page contents = do
         path <- pathOf FlatIngestion (sha256Digest contents)
         BS.writeFile (storePathToFilePath storeDir path) contents
-        pure (path, \url -> (FileKey url "source", Entry now Nothing (Downloaded (sha256Digest contents) 0)))
+        pure (path, \url -> (FileKey url "source", Entry now Nothing (Downloaded (sha256Digest contents) 0 Nothing)))
       -- Stored so long ago that no @tarball-ttl@ keeps it.
-      archive = (TarballKey (api <> "tarball/" <> commit), Entry 0 Nothing (Downloaded treeDigest 1600000000))
+      archive = (TarballKey (api <> "tarball/" <> commit), Entry 0 Nothing (Downloaded treeDigest 1600000000 Nothing))
       isTree = Right (mkStr (storePathToText defaultStoreDir tree))
       refusedWith expected = either (\message -> if expected `T.isInfixOf` message then Pass else Fail message) (Fail . T.pack . show)
   sequence
@@ -13651,7 +13803,7 @@ testForgeFlakeIO = do
       runTestM "a page that names a commit is asked for again once tarball-ttl is up, and the one held is used with a warning where the forge does not answer" $ do
         warnings <- newIORef []
         let contents = TE.encodeUtf8 ("{\"sha\":\"" <> commit <> "\"}")
-            stale = (FileKey (api <> "commits/HEAD") "source", Entry 0 Nothing (Downloaded (sha256Digest contents) 0))
+            stale = (FileKey (api <> "commits/HEAD") "source", Entry 0 Nothing (Downloaded (sha256Digest contents) 0 Nothing))
             recording = textLogger (\_ message -> modifyIORef' warnings (message :)) (const (pure ()))
         (pagePath, _) <- page contents
         (_, answer) <- answered recording unrestrictedPolicy ("toString " <>) "stale" [tree, pagePath] [stale, archive] (flake "?")
@@ -20250,7 +20402,7 @@ testDownloadCacheIO = do
           withRefusingPort $ \http -> do
             let url = "https" <> T.drop (T.length "http") http <> "/refused"
                 cache = DownloadCache (root </> "refused") 0
-            recorded <- recordEntry cache (FileKey url "refused") (Entry 0 Nothing (Downloaded (sha256Digest oldBody) 0))
+            recorded <- recordEntry cache (FileKey url "refused") (Entry 0 Nothing (Downloaded (sha256Digest oldBody) 0 Nothing))
             (answer, warnings) <- fetchAttempting 2 (Just cache) (held refusedPath) (fetchurlOf url)
             pure $ case (recorded, pathOf answer, reverse warnings) of
               (Right (), Just _, final : _) | ("warning: unable to download '" <> url <> "': ") `T.isPrefixOf` final, "; using cached version" `T.isSuffixOf` final -> assertEqual "copy" (Just refusedPath) (pathOf answer)
