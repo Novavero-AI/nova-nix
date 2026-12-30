@@ -2181,7 +2181,8 @@ commandsCases() {
       }
       local two='{ a = builds "check-first" "exit 3"; b = builds "check-second" "exit 4"; }'
       # A name of the run's own, since the store keeps what is built.
-      local checkGood="builds \"check-good-$(basename "$fixture")\" \"echo good > \$out\""
+      local checkGood
+      checkGood="builds \"check-good-$(basename "$fixture")\" \"echo good > \$out\""
       local good="{ a = $checkGood; }"
       local shared='(let d = builds "check-shared" "exit 3"; in { a = d; b = d; })'
       built sameMessage "a check that does not build" failing '{ fails = builds "fails" "exit 3"; }'
