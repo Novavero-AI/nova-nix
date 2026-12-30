@@ -264,6 +264,14 @@ testFlakeCheck = do
         failsApp "an app's description is a string" "{ type = \"app\"; program = \"p\"; meta.description = 1; }" "expected a string but found an integer: 1",
         fails "a name is quoted where Nix would have to quote it" "{ packages.x86_64-linux.\"a.b\\n\" = 1; }" [inOutput "packages", "while checking the derivation 'packages.x86_64-linux.\"a.b\\n\"'"] "flake attribute 'packages.x86_64-linux.\"a.b\\n\"' is not a derivation",
         failsJobs "but a job's is not" "{ \"a.b\".c = 1; }" [jobset "hydraJobs", jobset "hydraJobs.a.b"] "expected a set but found an integer: 1",
+        runTestM "a control character in a name is escaped, so that it is no line of its own" $ do
+          job <- run "{ hydraJobs.\"a\\nb\".c = 1; }"
+          output <- run "{ \"a\\nb\" = { }; }"
+          omitted <- run "{ packages.\"a-\\nb\" = { }; }"
+          pure $
+            assertEqual "job" (Left ([inOutput "hydraJobs", jobset "hydraJobs", jobset "hydraJobs.a\\u000ab"], "expected a set but found an integer: 1")) (failedWith job)
+              `andThen` assertEqual "output" [(LevelInfo, "checking flake output 'a\\u000ab'..."), (LevelWarn, "warning: unknown flake output 'a\\u000ab'")] (logged output)
+              `andThen` assertEqual "system" ["The check omitted these incompatible systems: a-\\u000ab\nUse '--all-systems' to check all."] (warnings omitted),
         runTestM "nor a check's under which a failed build is reported" $ do
           checked <- run "{ checks.x86_64-linux.\"a.b\" = x; }"
           pure $
@@ -272,6 +280,7 @@ testFlakeCheck = do
         failsApp "an app has no other attribute" "{ type = \"app\"; program = \"p\"; y = 1; }" "app 'apps.x86_64-linux.x' has unsupported attribute 'y'",
         -- Templates.
         failsTemplate "a template's path is there" "{ path = ./no; description = \"d\"; }" ("template 'templates.t' refers to a non-existent path '" <> canonPathValue (T.pack (dir </> "no")) <> "'"),
+        failsTemplate "a control character in a template's path is escaped" "{ path = \"/nova-nix-absent\DEL\"; description = \"d\"; }" "template 'templates.t' refers to a non-existent path '/nova-nix-absent\\u007f'",
         failsTemplate "a template has a path" "{ description = \"d\"; }" "template 'templates.t' lacks attribute 'path'",
         failsTemplate "a template has a description" "{ path = ./.; }" "template 'templates.t' lacks attribute 'description'",
         failsTemplate "a template has no other attribute" "{ path = ./.; description = \"d\"; welcomeText = 1; other = 1; }" "template 'templates.t' has unsupported attribute 'other'",
@@ -609,7 +618,7 @@ testFlakeShow = do
         listed <- linesOf plainly source
         told <- jsonOf plainly source
         pure $
-          assertEqual "lines" (drawn ["`---templates", "    `---\"a\\nb\": template: cd\ne"], Right ()) listed
+          assertEqual "lines" (drawn ["`---templates", "    `---\"a\\u001b[31m\\nb\": template: c\\u001b[31md\\u000ae"], Right ()) listed
             `andThen` assertEqual "json" (Right "{\"templates\":{\"a\\u001b[31m\\nb\":{\"description\":\"c\\u001b[31md\\ne\",\"type\":\"template\"}}}", []) told,
       -- What fails.
       failsJson "an app that is none is refused" "{ apps.x86_64-linux.default = { program = \"/bin/x\"; }; }" "not an app definition",
@@ -751,9 +760,9 @@ testFlakeShow = do
           `andThen` styledAs "a template" Ends (Just (TemplateLeaf "d")) ": template: \ESC[1md\ESC[0m"
           `andThen` styledAs "unknown" Ends (Just (NamedLeaf UnknownThing)) ": \ESC[35;1munknown\ESC[0m"
           `andThen` styledAs "omitted" Ends (Just (OmittedLeaf LegacyPackage)) " \ESC[35;1momitted\ESC[0m (use '--legacy' to show)",
-      runTest "a name is quoted where it must be, and what else a line shows is written as it is" $
-        assertEqual "name" ("\ESC[32;1m" <> joining Ends <> "\ESC[0m\ESC[1m\"a\\nb\ESC[2J\"\ESC[0m: package 'c\nd\ESC[2J'") (TE.decodeUtf8Lenient (renderLine (ShownLine [Ends] "a\nb\ESC[2J" (Just (DerivationLeaf Package "c\nd\ESC[2J")))))
-          `andThen` styledAs "a description" Ends (Just (AppLeaf (Just "e\nf\ESC[2J"))) ": app: \ESC[1me\nf\ESC[2J\ESC[0m",
+      runTest "a name is quoted where it must be, and a control character in it or in what is shown of it is escaped" $
+        assertEqual "name" ("\ESC[32;1m" <> joining Ends <> "\ESC[0m\ESC[1m\"a\\nb\\u001b[2J\"\ESC[0m: package 'c\\u000ad\\u001b[2J'") (TE.decodeUtf8Lenient (renderLine (ShownLine [Ends] "a\nb\ESC[2J" (Just (DerivationLeaf Package "c\nd\ESC[2J")))))
+          `andThen` styledAs "a description" Ends (Just (AppLeaf (Just "e\nf\ESC[2J"))) ": app: \ESC[1me\\u000af\\u001b[2J\ESC[0m",
       runTestM "a line's rails are read back from it" . quickly $
         QC.forAll (QC.listOf1 (QC.elements [Continues, Ends])) $
           \rails -> railsOf (renderLine (ShownLine rails "name" Nothing)) QC.=== rails

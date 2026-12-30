@@ -7,10 +7,11 @@
 -- caller to build.
 --
 -- What is being checked, what was found and what is warned of goes to the
--- evaluator's log as the check reaches it.  Outputs are checked in the
--- order their set holds them, which is the order the evaluator first met
--- their names in and not the order of the names, and so are the attributes
--- below them.  It decides which failure comes first.
+-- evaluator's log as the check reaches it.  A name in it is a flake's, so
+-- its control characters are escaped ('escapedControls').  Outputs are
+-- checked in the order their set holds them, which is the order the
+-- evaluator first met their names in and not the order of the names, and so
+-- are the attributes below them.  It decides which failure comes first.
 module Nix.Flake.Check
   ( -- * Checking
     checkOutputs,
@@ -41,6 +42,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Void (Void, absurd)
+import Nix.ErrorText (escapedControls)
 import Nix.Eval (AttrSet, MonadEval (..), NixValue (..), PathExistence (..), Thunk, attrSetKeys, attrSetLookup, coerceToPath, force, forceStringNoCtx, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (autoCallFunction)
@@ -95,7 +97,7 @@ omittedSystemsWarning checked
   | otherwise =
       Just $
         "The check omitted these incompatible systems: "
-          <> T.intercalate ", " (Set.toAscList omitted)
+          <> T.intercalate ", " (map escapedControls (Set.toAscList omitted))
           <> "\nUse '--all-systems' to check all."
   where
     omitted = checkedOmitted checked
@@ -165,13 +167,14 @@ isHydras = (== Derivation Job) . kindContent
 
 checkOutput :: (MonadEval m) => Text -> AttrEntry -> Checking m ()
 checkOutput name entry = do
-  starting ("checking flake output '" <> name <> "'")
+  starting ("checking flake output '" <> shown <> "'")
   effects <- asks envEffects
-  void . (if isHydras kind then within (withoutImports effects) else id) . reportedUnder ("while checking flake output '" <> name <> "'") $ do
+  void . (if isHydras kind then within (withoutImports effects) else id) . reportedUnder ("while checking flake output '" <> shown <> "'") $ do
     evaluating (void (force output))
     traverse_ (evaluating . warnMessage . deprecated) (kindReplacement kind)
-    checkShape (kindShape kind) (kindContent kind) name output
+    checkShape (kindShape kind) (kindContent kind) shown output
   where
+    shown = escapedControls name
     kind = outputKind name
     output = entryThunk entry
     deprecated new = "flake output attribute '" <> name <> "' is deprecated; use '" <> new <> "' instead"
@@ -202,14 +205,15 @@ eachSystem path thunk check = do
   systems <- asks envSystems
   for_ entries $ \(system, entry) -> do
     unless ("-" `T.isInfixOf` system) $
-      report (printPos (entryPos entry) >>= \pos -> throwEvalError ("'" <> system <> "' is not a valid system type, at " <> pos))
+      report (printPos (entryPos entry) >>= \pos -> throwEvalError ("'" <> escapedControls system <> "' is not a valid system type, at " <> pos))
     if covers systems system
       then check system (path `at` printSymbol system) (entryThunk entry)
       else modify' (\found -> found {checkedOmitted = Set.insert system (checkedOmitted found)})
 
--- | The path of an attribute of the set at a path, its name as given.
+-- | The path of an attribute of the set at a path, its name as given but
+-- for a control character in it.
 at :: Text -> Text -> Text
-at path name = path <> "." <> name
+at path name = path <> "." <> escapedControls name
 
 -- ---------------------------------------------------------------------------
 -- Things
@@ -326,7 +330,7 @@ checkTemplate path thunk = do
   template <- forceSet thunk
   source <- required subject "path" template >>= force >>= coerceToPath
   present <- doesPathExist ExistsInPlace source
-  unless present (throwEvalError (subject <> " refers to a non-existent path '" <> source <> "'"))
+  unless present (throwEvalError (subject <> " refers to a non-existent path '" <> escapedControls source <> "'"))
   _ <- required subject "description" template >>= forceStringNoCtx
   onlyAttributes subject ["path", "description", "welcomeText"] template
   where
@@ -359,4 +363,4 @@ lacksAttribute subject name = subject <> " lacks attribute '" <> name <> "'"
 onlyAttributes :: (MonadEval m) => Text -> [Text] -> AttrSet -> m ()
 onlyAttributes subject known attrs = attrSetKeys attrs >>= traverse_ unsupported . find (`notElem` known)
   where
-    unsupported name = throwEvalError (subject <> " has unsupported attribute '" <> name <> "'")
+    unsupported name = throwEvalError (subject <> " has unsupported attribute '" <> escapedControls name <> "'")
