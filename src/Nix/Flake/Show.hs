@@ -19,7 +19,6 @@ module Nix.Flake.Show
 
     -- * Lines
     ShownLine (..),
-    Rail (..),
     renderLine,
     renderHeading,
 
@@ -44,6 +43,7 @@ import Nix.Eval (MonadEval (..), NixValue (..), Thunk, attrSetLookup, attrSetToA
 import Nix.Eval.Types (FailureOrigin (..), bytesToTextLossy, throwOutside, warnMessage)
 import Nix.Expr.Print (printSymbol)
 import Nix.Flake.Output (Content (..), DerivationUse (..), OutputKind (..), Shape (..), Systems, covers, outputKind)
+import Nix.Flake.Rails (Rail, renderRails, withRails)
 import Nix.Json (Json (..))
 import Nix.Logger (ansiBold, ansiGreen, ansiMagenta, ansiNormal)
 
@@ -327,10 +327,6 @@ derivationOr other (View _ readDerivation) use place = do
 data ShownLine = ShownLine ![Rail] !Text !(Maybe (Leaf ByteString))
   deriving (Eq, Show)
 
--- | Whether more names follow a name in its set.
-data Rail = Continues | Ends
-  deriving (Eq, Show)
-
 -- | Give out a line for each output and what is below it, a derivation's
 -- holding its name.  Each is given out as it is reached, so those before a
 -- failure have been.  The line of the flake itself ('renderHeading') is the
@@ -350,10 +346,6 @@ showOutputs options put = shownOutputs (View options nameAt) >=> linesBelow []
 nameAt :: (MonadEval m) => Place -> m ByteString
 nameAt = requiredAt "name" >=> stringAt
 
--- | Each item with its rail: the last ends its set.
-withRails :: [a] -> [(Rail, a)]
-withRails items = zip (map (const Continues) (drop 1 items) <> [Ends]) items
-
 -- | A flake's own line, by its reference, as 'renderLine' writes a line.
 renderHeading :: Text -> ByteString
 renderHeading = styled ansiBold . TE.encodeUtf8
@@ -366,16 +358,6 @@ renderHeading = styled ansiBold . TE.encodeUtf8
 renderLine :: ShownLine -> ByteString
 renderLine (ShownLine rails name leaf) =
   styled ansiGreen (TE.encodeUtf8 (renderRails rails)) <> styled ansiBold (untrusted (TE.encodeUtf8 (printSymbol name))) <> foldMap renderLeaf leaf
-
-renderRails :: [Rail] -> Text
-renderRails = \case
-  [] -> ""
-  rail : outer -> foldMap passing (reverse outer) <> joining rail
-  where
-    passing Continues = "\x2502   "
-    passing Ends = "    "
-    joining Continues = "\x251C\x2500\x2500\x2500"
-    joining Ends = "\x2514\x2500\x2500\x2500"
 
 renderLeaf :: Leaf ByteString -> ByteString
 renderLeaf = \case

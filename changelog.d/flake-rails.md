@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Rails` draws the branches of a tree of names, as `flake show` and `flake metadata` print it.
