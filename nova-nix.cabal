@@ -235,6 +235,7 @@ library
     Nix.Flake.Lock.Write
     Nix.Flake.Look
     Nix.Flake.Open
+    Nix.Flake.Check.Build
     Nix.Flake.Output
     Nix.Flake.Ref
     Nix.Flake.Registry
@@ -582,6 +583,7 @@ library cli
     Nix.Cli.Daemon.Posix.Plan
     Nix.Cli.Exchange
     Nix.Cli.Flake
+    Nix.Cli.FlakeOutputs
     Nix.Cli.FlakeSettings
     Nix.Cli.JsonLayout
     Nix.Cli.Locking
@@ -675,6 +677,7 @@ executable nova-nix
   autogen-modules:  Paths_nova_nix
   other-modules:
     Command.Flake
+    Command.FlakeCheck
     Command.Locking
     Command.NamedFlake
     Command.Registries
@@ -813,6 +816,7 @@ test-suite nova-nix-test
     Test.FlakeOutputs
     Test.FlakeSettings
     Test.FlakeTarget
+    Test.FlakeBuild
     Test.GetDrvs
     Test.Harness
     Test.Init

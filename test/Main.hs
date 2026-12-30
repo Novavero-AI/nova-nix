@@ -427,9 +427,11 @@ import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.FileRead (testFileRead)
 import Test.FileWrite (testFileWrite)
 import Test.Flake (testCallFlake, testFlakeFiles, testFlakeTree, testGetFlake)
+import Test.FlakeBuild (testFlakeBuild)
 import Test.FlakeCli
   ( testFlakeArguments,
     testFlakeBuildCLI,
+    testFlakeCheckCLI,
     testFlakeEvalCLI,
     testFlakeInputsCLI,
     testFlakeLockCLI,
@@ -871,6 +873,7 @@ runSuite = do
           testDerivationGoldens,
           testDerivationFormat,
           testDerivationRefusals,
+          testFlakeBuild,
           testFlakeCheck,
           testFlakeShow,
           testGetDrvs,
@@ -990,6 +993,7 @@ runSuite = do
           testFlakeSettingsCLI,
           testFlakeProfileCLI,
           testFlakeLockCLI,
+          testFlakeCheckCLI,
           testTarReader,
           testTarSink,
           testTarTimes,

@@ -28,6 +28,7 @@ module Nix.Cli.Args
     OutLink (..),
     outLinkFor,
     numberedLink,
+    unsuffixedOutput,
     outputSelector,
     DevelopArgs (..),
     DevEnvFormat (..),
@@ -63,7 +64,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Cli.Flake (FlakeCommand, flakeArgument, flakeCommands, flakeLocker)
+import Nix.Cli.Flake (FlakeCommand, evaluatesOutputs, flakeArgument, flakeCommands, flakeLocker)
 import Nix.Cli.JsonLayout (JsonLayout (..), layoutFlag)
 import Nix.Cli.Locking (LockFlag, Locker (UsesFlake), lockFlag)
 import Nix.Cli.RegistryFlag (RegistryFlag, registryFlag)
@@ -566,6 +567,7 @@ acceptFlakeConfigFlag flag = lookup flag [("--accept-flake-config", True), ("--n
 evaluatesPurelyByDefault :: Command -> Bool
 evaluatesPurelyByDefault asked = case (commandTarget asked, asked) of
   (Just (FromFlake _), _) -> True
+  (_, CmdFlake command) -> evaluatesOutputs command
   (Just (FromSource (TargetExpr _) _), CmdDerivationShow {}) -> True
   _ -> False
 
@@ -1228,11 +1230,11 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goDerivation _ (sub : _) = Left ("unknown derivation subcommand: " ++ sub ++ " (expected: show)")
     -- Sub-parser for the commands under flake: the flags they share with
     -- others, and what each reads itself ('flakeArgument').
-    goFlake _ [] = Left "flake: expected a subcommand (lock or update)"
+    goFlake _ [] = Left "flake: expected a subcommand (lock, update or check)"
     goFlake opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goFlake opts (sub : rest) = case lookup sub flakeCommands of
       Just command -> goFlakeCommand command opts rest
-      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: lock or update)")
+      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: lock, update or check)")
     goFlakeCommand command opts [] = Right opts {optCommand = CmdFlake command}
     goFlakeCommand _ opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goFlakeCommand command opts ("--store" : dir : rest) =
@@ -1242,6 +1244,12 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goFlakeCommand command opts (flag : rest)
       | Just accepts <- acceptFlakeConfigFlag flag = goFlakeCommand command (opts {optAcceptFlakeConfig = Just accepts}) rest
     goFlakeCommand command opts args
+      | evaluatesOutputs command,
+        Just (change, rest) <- evaluationFlag args <|> builderFlag args =
+          change opts >>= \changed -> goFlakeCommand command changed rest
+      | evaluatesOutputs command,
+        Just (apply, rest) <- lookupPathFlag args =
+          goFlakeCommand command (apply opts) rest
       | Just given <- lockFlag (flakeLocker command) args =
           given >>= \(flag, rest) -> goFlakeCommand command (opts {optLockFlags = optLockFlags opts ++ [flag]}) rest
       | Just given <- registryFlag args =

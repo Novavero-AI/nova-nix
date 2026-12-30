@@ -26,7 +26,7 @@ import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Nix.Cli.Args (CliOpts)
 import Nix.Cli.FlakeSettings (settledConfig, takenSettings, terminalQuestion)
-import Nix.Config (NixConfig (..))
+import Nix.Config (AssignedSettings, NixConfig (..), assignedSettings)
 import Nix.Eval (EvalPolicy (..), GitRemote (..), MonadEval (..), decodedText, gitRemote)
 import Nix.Eval.IO (EvalIO, SessionFetches, adoptFetches, noFetches, sessionFetches)
 import Nix.Eval.Policy (ForgeArchives (..), hostPathRules)
@@ -59,7 +59,9 @@ data NamedFlake = NamedFlake
     -- one: the path of a @path:@ flake, or the top of a Git work tree.
     nfDirectory :: !(Maybe Text),
     -- | What has been fetched for it.
-    nfFetches :: !SessionFetches
+    nfFetches :: !SessionFetches,
+    -- | The settings it asks for that the user takes, once they were asked.
+    nfTaken :: !AssignedSettings
   }
 
 -- | Read a flake's reference against the working directory, and give its
@@ -76,7 +78,7 @@ readNamedFlake config search given = do
   (ref, fragment) <- either failError pure result
   shown <- either failError (pure . TE.decodeUtf8Lenient) (fst (runChecked (flakeRefToString ctx ref)))
   either failError pure (requireFeature flakesFeature (ncExperimentalFeatures config))
-  pure (NamedFlake ref shown ref Nothing noFetches, fragment)
+  pure (NamedFlake ref shown ref Nothing noFetches (assignedSettings []), fragment)
   where
     ctx = InputContext (ncExperimentalFeatures config) hostPathRules (if ncTrustTarballsFromGitForges config then TrustForgeArchives else CheckForgeArchives)
 
@@ -102,7 +104,7 @@ settleFlake config opts store openings dataDir named = do
   (warnings, applied) <- settledConfig config <$> ready fetched (Map.restrictKeys asked (Set.fromList (map asName taken)))
   traverse_ (logWarning logger) warnings
   (settled, added) <- either (failWith . ("error: " <>)) pure applied
-  pure (settled, alsoAssigned added store, fetched)
+  pure (settled, alsoAssigned added store, fetched {nfTaken = added})
   where
     ready flake settings = maybe (copied flake settings) pure (traverse written settings)
     written = \case

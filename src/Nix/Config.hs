@@ -178,6 +178,8 @@ module Nix.Config
     -- * Settings a source set
     AssignedSettings (..),
     assignedSettings,
+    isAssigned,
+    allowImportFromDerivationKey,
     storeSettingOverrides,
 
     -- * Parsing and folding
@@ -1760,6 +1762,10 @@ assignedSettings :: [ConfigAssignment] -> AssignedSettings
 assignedSettings assignments =
   AssignedSettings (Set.fromList [settingKey setting | ConfigAssignment name _ <- assignments, Just (setting, _) <- [resolveName name]])
 
+-- | Whether the assignments set a setting, given by the setting's own name.
+isAssigned :: ByteString -> AssignedSettings -> Bool
+isAssigned key (AssignedSettings keys) = key `Set.member` keys
+
 -- | The overrides a client sends a daemon: each setting a source set that
 -- upstream's client sends from its store library or its file transfer,
 -- under its own name and written as @nix.conf@ spells its value, so that
@@ -2107,8 +2113,12 @@ connectTimeoutKey, stalledDownloadTimeoutKey :: ByteString
 connectTimeoutKey = "connect-timeout"
 stalledDownloadTimeoutKey = "stalled-download-timeout"
 
-allowImportFromDerivationKey, allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, nixPathKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
+-- | The name of the setting that says whether evaluation may build what a
+-- path it reads needs, as 'isAssigned' takes it.
+allowImportFromDerivationKey :: ByteString
 allowImportFromDerivationKey = "allow-import-from-derivation"
+
+allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, nixPathKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
 allowedUrisKey = "allowed-uris"
 nixPathKey = "nix-path"
 alwaysAllowSubstitutesKey = "always-allow-substitutes"
