@@ -176,7 +176,14 @@ ownWords failure
 
 -- | Text as a message shows it, each control character as JSON escapes one,
 -- for a name that comes from a file of someone else's: one that moves the
--- cursor or ends a line could pass for a message of its own.
+-- cursor or ends a line could pass for a message of its own.  So are the
+-- characters that end a line without being control characters, and those that
+-- set the direction text is shown in, which can show a name in another order
+-- than it has.
 escapedControls :: Text -> Text
 escapedControls = T.concatMap $ \c ->
-  if isControl c then "\\u" <> T.justifyRight 4 '0' (T.pack (showHex (ord c) "")) else T.singleton c
+  if isControl c || c `elem` lineEnds || isDirection c then "\\u" <> T.justifyRight 4 '0' (T.pack (showHex (ord c) "")) else T.singleton c
+  where
+    lineEnds = "\x2028\x2029" :: String
+    -- Unicode's Bidi_Control characters.
+    isDirection c = c `elem` ("\x061C\x200E\x200F" :: String) || c >= '\x202A' && c <= '\x202E' || c >= '\x2066' && c <= '\x2069'

@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Metadata` gives the lines and the JSON upstream's `flake metadata` prints of a flake, and the flake's fingerprint. `Nix.Flake.Ref` exports `flakeRefJson`, `Nix.Fetch.WorkTree` `WorkTreeChanges`, `Nix.Fetch.Input` `isNullRev`, and `Nix.Fetch.Tree` `narString`.

@@ -23,6 +23,7 @@ module Nix.Flake.Ref
     flakeRefFromAttrs,
     inputFlakeRefFromAttrs,
     flakeRefAttrs,
+    flakeRefJson,
     flakeRefToString,
     canonicalFlakeRef,
 
@@ -57,6 +58,7 @@ import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeStrAttr)
 import Nix.Fetch.FileUrl (isNetworkPath)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputToUrlString)
 import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), bytesToTextLossy, decodeQuery, emptyAuthority, isAbsoluteHostPath, parseUrl, pathToUrlPath, percentDecode, refuse, renderUrl, runChecked)
+import Nix.Json (Json (..), utf8Text)
 
 -- | A flake reference: the input that fetches the flake's tree, and the
 -- directory in it that holds @flake.nix@, empty for its root.
@@ -261,6 +263,17 @@ flakeRefAttrs :: FlakeRef -> Attrs
 flakeRefAttrs (FlakeRef input subdir)
   | BS.null subdir = inputAttrs input
   | otherwise = Map.insertWith (\_ held -> held) dirKey (AttrString subdir) (inputAttrs input)
+
+-- | A flake reference's attributes as JSON, as a lock file and a command
+-- write them.  A string that is not UTF-8 is refused, as JSON has no way to
+-- write it.
+flakeRefJson :: FlakeRef -> Either Text Json
+flakeRefJson = fmap JsonObject . traverse attrJson . flakeRefAttrs
+  where
+    attrJson value = case value of
+      AttrString s -> JsonString <$> utf8Text s
+      AttrInt n -> Right (JsonInt (toInteger n))
+      AttrBool b -> Right (JsonBool b)
 
 -- | A flake reference as its URL, with @dir@ for a subdirectory.
 flakeRefToString :: InputContext -> FlakeRef -> Checked ByteString

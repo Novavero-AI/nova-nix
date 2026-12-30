@@ -39,6 +39,7 @@ module Nix.Fetch.WorkTree
     EntryOutcome (..),
     settledState,
     indexDiffersFromHead,
+    WorkTreeChanges (..),
     executablePaths,
     isGitlink,
     isRegularFile,
@@ -69,6 +70,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Fetch.GitConvert (AttributeValue (..), AutoCrlf (..), LineSettings (..), PathAttributes (..), unspecifiedAttributes)
+import NovaCache.NAR (NarEntry)
 
 -- ---------------------------------------------------------------------------
 -- What git lists
@@ -510,6 +512,15 @@ indexDiffersFromHead headTree entries = any unresolved entries || any differs (S
       (Just (mode, object), Just entry) ->
         (mode, object) /= (ieMode entry, ieObject entry) && not (isGitlink mode && isGitlink (ieMode entry))
       (Nothing, Nothing) -> False
+
+-- | What changed in a dirty work tree since the commit it is of, each file by
+-- the components of its path below the tree's root.
+data WorkTreeChanges = WorkTreeChanges
+  { -- | Each changed or added file, as the work tree has it.
+    wtcChanged :: !(Map [ByteString] NarEntry),
+    wtcDeleted :: !(Set [ByteString])
+  }
+  deriving (Eq, Show)
 
 -- | The paths of the entries git records as executable files, where the
 -- executable bit lives on a platform whose files carry none.

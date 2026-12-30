@@ -14,6 +14,7 @@ module Nix.Fetch.Tree
     -- * NARs
     NarPiece (..),
     narPieces,
+    narString,
     Blob (..),
     blobFile,
     withTreeNarSource,
