@@ -14070,6 +14070,58 @@ testFetchGitWorkTrees = do
                     `andThen` assertEqual "narHash" [("narHash", mkStr expectedHash)] hashed
                     `andThen` assertEqual "another target" (nullRev, dirtyWarning dir) (changedRev, changedWarnings)
               other -> pure (Fail (T.pack (show other))),
+          -- A link git wrote on Windows holds its target with backslashes,
+          -- where git's blob and the stored tree have slashes, and is no
+          -- change.
+          runTestM "fetchGit of a work tree with a link into a directory is clean until the link leads elsewhere" $ do
+            canLink <- symlinksAvailable
+            if not canLink
+              then Pass <$ putStrLn "  SKIP  a link needs symlink privilege"
+              else do
+                dir <- scenario "link-into-directory" [("a.txt", "one\n")]
+                createDirectoryIfMissing True (dir </> "sub")
+                BS.writeFile (dir </> "sub" </> "b.txt") "two\n"
+                Dir.createFileLink ("sub" </> "b.txt") (dir </> "link")
+                commitAll dir "link"
+                target <- fixtureGit dir ["cat-file", "blob", "HEAD:link"]
+                tip <- fixtureGit dir ["rev-parse", "HEAD"]
+                Dir.removeFile (dir </> "link")
+                _ <- fixtureGit dir ["-c", "core.symlinks=true", "checkout", "--quiet", "--", "link"]
+                (answer, warnings) <- fetchTold dir ""
+                facts <- traverse (`fetchGitFields` ["rev", "narHash"]) answer
+                Dir.removeFile (dir </> "link")
+                Dir.createFileLink "a.txt" (dir </> "link")
+                moved <- storedAt dir ""
+                let tree =
+                      NAR.NarDirectory
+                        [ ("a.txt", NAR.NarRegular False "one\n"),
+                          ("link", NAR.NarSymlink "sub/b.txt"),
+                          ("sub", NAR.NarDirectory [("b.txt", NAR.NarRegular False "two\n")])
+                        ]
+                    treeHash = "sha256-" <> B64.encode (sha256Digest (NAR.serialise tree))
+                pure $
+                  assertEqual "the target git stores" "sub/b.txt" target
+                    `andThen` assertEqual "facts" (Right [("rev", mkStr tip), ("narHash", mkStr treeHash)]) facts
+                    `andThen` assertEqual "warnings" [] warnings
+                    `andThen` assertEqual "moved" (Right (nullRev, dirtyWarning dir)) ((\(rev, _, told) -> (rev, told)) <$> moved),
+          -- The link Windows holds for a target committed with a backslash
+          -- reads back with a slash, which is not what was committed.
+          runTestM "fetchGit of a work tree with a link committed with a backslash in its target is dirty on Windows alone" $ do
+            canLink <- symlinksAvailable
+            if not canLink
+              then Pass <$ putStrLn "  SKIP  a link needs symlink privilege"
+              else do
+                dir <- scenario "link-with-backslash" [("a.txt", "one\n")]
+                BS.writeFile (dir </> "target") ".\\a.txt"
+                blob <- fixtureGit dir ["hash-object", "-w", "--", "target"]
+                Dir.removeFile (dir </> "target")
+                _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "120000," <> T.unpack blob <> ",link"]
+                _ <- fixtureGit dir ["commit", "--quiet", "-m", "link"]
+                _ <- fixtureGit dir ["-c", "core.symlinks=true", "checkout", "--quiet", "--", "link"]
+                tip <- fixtureGit dir ["rev-parse", "HEAD"]
+                outcome <- storedAt dir ""
+                let expected = if SI.os == "mingw32" then (nullRev, dirtyWarning dir) else (tip, [])
+                pure (assertEqual "outcome" (Right expected) ((\(rev, _, told) -> (rev, told)) <$> outcome)),
           -- No program the configuration names runs as git reads the
           -- index: a file system monitor, which git starts for every read
           -- of the index, is none.
