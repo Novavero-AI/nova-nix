@@ -12,6 +12,8 @@ module Test.FlakeCli
     testFlakeLockCLI,
     testFlakeCheckCLI,
     testFlakeShowCLI,
+    testFlakeMetadataCLI,
+    testFlakeFetchedCLI,
   )
 where
 
@@ -25,7 +27,7 @@ import Data.Either (isLeft)
 import Data.Foldable (for_)
 import Data.List (isPrefixOf, isSuffixOf, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, mapMaybe)
+import Data.Maybe (catMaybes, isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -35,6 +37,7 @@ import HttpFixture (Reply (..), httpResponse, withCountedDirectoryServer, withHt
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Flake (FlakeCommand (..))
 import Nix.Cli.FlakeOutputs (CheckFlags (..), ChecksBuilt (..), PathsPrinted (..), ShowFlags (..), ShownAs (..))
+import Nix.Cli.FlakeTrees (JsonFlags (..))
 import Nix.Cli.Locking (LockFlag (..))
 import Nix.Eval (currentSystemStr)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -50,7 +53,8 @@ import Nix.Flake.Show (LegacyPackages (..))
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
-import Nix.Store (closeStore, isValid, openStore)
+import Nix.Store (Store (..), closeStore, isValid, openStore)
+import Nix.Store.DB (queryAllValidPaths)
 import Nix.Store.Path (StoreDir (..), parseStorePathBaseName)
 import qualified NovaCache.NAR as NAR
 import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory)
@@ -148,9 +152,20 @@ testFlakeArguments = do
             Left "flake check takes one FLAKE, not two",
             Left "flake show takes one FLAKE, not two"
           ]
-          (map parsed [["flake", "check", "--json"], ["flake", "show", "--keep-going"], ["flake", "check", ".", "."], ["flake", "show", ".", "."]])
+          (map parsed [["flake", "check", "--json"], ["flake", "show", "--keep-going"], ["flake", "check", ".", "."], ["flake", "show", ".", "."]]),
+      runTest "flake metadata takes its own flags and a flake, evaluates nothing and locks the flake" $
+        assertEqual
+          "read"
+          [ Right (Cli.CmdFlake (FlakeMetadata (Just "./x") (JsonFlags ShownAsJson Cli.Compact))),
+            Left "flake metadata takes one FLAKE, not two"
+          ]
+          (map parsed [["flake", "metadata", "--json", "./x", "--no-pretty"], ["flake", "metadata", ".", "."]])
+          `andThen` assertEqual "pure" (Right False) (purely ["flake", "metadata"])
+          `andThen` assertEqual "locking" False (refusesLocking ["metadata"])
     ]
   where
+    -- Whether a command is refused a flag that says how a flake is locked.
+    refusesLocking command = isLeft (parsed (["flake"] ++ command ++ ["--no-write-lock-file"]))
     flake = Cli.FromFlake ".#a^dev"
     parsed args = Cli.optCommand <$> Cli.parseArgs args
     targetOf args = Cli.commandTarget <$> parsed args
@@ -1215,3 +1230,109 @@ testFlakeShowCLI = withTestShell $ \shell -> do
     sortedDrawn drawn =
       Set.fromList . drawn $
         ["|---legacyPackages", "|   `---SYSTEM omitted (use '--legacy' to show)", "|---lib: unknown", "`---packages", "    |---a-b", "    |   `---default omitted (use '--all-systems' to show)", "    `---SYSTEM", "        `---default: package 'listed'"]
+
+-- ---------------------------------------------------------------------------
+-- What is known of a flake
+-- ---------------------------------------------------------------------------
+
+-- | The members of the object that a run printed.
+printedObject :: Ran -> Map.Map Text Json
+printedObject (_, out, _) = case parseJson (T.concat out) of
+  Right (JsonObject members) -> members
+  _ -> Map.empty
+
+-- | @flake metadata@: what is printed of a flake, of its inputs and of a
+-- repository with changes.
+testFlakeMetadataCLI :: IO [Bool]
+testFlakeMetadataCLI =
+  withFlakes "flake-metadata" [("leaf", [("flake.nix", "{ description = \"one\\ntwo\"; outputs = { self }: throw \"evaluated\"; }")])] $ \root run -> do
+    createDirectoryIfMissing True (root </> "mid")
+    BS.writeFile (root </> "mid" </> "flake.nix") (TE.encodeUtf8 ("{ nixConfig.nothing = \"asked\"; inputs.leaf.url = \"path:" <> urlPathOf (root </> "leaf") <> "\"; outputs = inputs: { }; }"))
+    _ <- makeGitFixture (root </> "tracked") [("flake.nix", "{ outputs = { self }: { }; }"), ("other", "1")]
+    let metadata name args = run name "" (["flake", "metadata"] ++ args)
+        labels (code, out, err) = (code, map (T.takeWhile (/= ':')) out, err)
+        ofTree args = printedObject <$> metadata "tracked" ("--json" : args)
+        change name = BS.writeFile (root </> "tracked" </> name)
+        fingerprint = Map.lookup "fingerprint"
+    first <- metadata "mid" []
+    again <- metadata "mid" []
+    leaf <- metadata "leaf" []
+    json <- metadata "mid" ["--json", "--accept-flake-config"]
+    clean <- ofTree []
+    change "other" "2"
+    changed <- ofTree []
+    sameChange <- ofTree []
+    change "other" "3"
+    changedAgain <- ofTree []
+    change ".gitmodules" "[submodule \"s\"]\n\tpath = s\n\turl = ./s\n"
+    withSubmodule <- ofTree []
+    sequence
+      [ runTestM "the inputs are locked, the lock file is written, and what is known is printed" . pure $
+          assertEqual "first" (ExitSuccess, True) ((\(code, _, err) -> (code, any ("warning: creating lock file" `T.isPrefixOf`) err)) first)
+            `andThen` assertEqual "again" (ExitSuccess, ["Resolved URL", "Locked URL", "Path", "Last modified", "Fingerprint", "Inputs", "\x2514\x2500\x2500\x2500leaf"], []) (labels again),
+        runTestM "nothing of the outputs is evaluated, and the description is one line" . pure $
+          assertEqual "leaf" (ExitSuccess, ["Description:   one\\u000atwo"], []) ((\(code, out, err) -> (code, filter ("Description" `T.isPrefixOf`) out, err)) leaf),
+        runTestM "the JSON has the lines' values and the lock file, and nothing the flake asks for is used" . pure $
+          assertEqual "said" [] ((\(_, _, err) -> err) json)
+            `andThen` assertEqual "members" ["fingerprint", "lastModified", "locked", "locks", "original", "originalUrl", "path", "resolved", "resolvedUrl", "url"] (Map.keys (printedObject json))
+            `andThen` assertEqual "fingerprint" [value | (_, out, _) <- [again], line <- out, Just value <- [T.stripPrefix "Fingerprint:   " line]] [value | Just (JsonString value) <- [fingerprint (printedObject json)]],
+        runTestM "a repository with changes has a fingerprint of them, and one with submodules has none" . pure $
+          assertEqual "revisions" [(True, False), (False, True)] (map (\known -> (Map.member "revision" known, Map.member "dirtyRevision" known)) [clean, changed])
+            `andThen` assertEqual "there" [True, True, True, True, False] (map (isJust . fingerprint) [clean, changed, sameChange, changedAgain, withSubmodule])
+            `andThen` assertEqual "different" 3 (Set.size (Set.fromList (map (fmap rendered . fingerprint) [clean, changed, sameChange, changedAgain]))),
+        runTestM "the lock file may be kept from being written" $ do
+          _ <- Dir.removeFile (root </> "mid" </> "flake.lock")
+          (code, _, err) <- metadata "mid" ["--no-write-lock-file"]
+          written <- doesFileExist (root </> "mid" </> "flake.lock")
+          pure (assertEqual "kept" (ExitSuccess, True, False) (code, any ("warning: not writing modified lock file" `T.isPrefixOf`) err, written))
+      ]
+  where
+    rendered value = case value of
+      JsonString text -> text
+      _ -> ""
+
+-- ---------------------------------------------------------------------------
+-- What a command fetched
+-- ---------------------------------------------------------------------------
+
+-- | Each command that fetches a flake or its inputs leaves their trees in the
+-- store as valid ones, so that another run asks no server for them.
+testFlakeFetchedCLI :: IO [Bool]
+testFlakeFetchedCLI =
+  withFlakes "flake-fetched" [("work", [("there", "")])] $ \root run ->
+    withHttpServer (\target _ -> served [("of", target)]) $ \inputsAt inputsAsked _ ->
+      withHttpServer (\target _ -> served (flakeWith inputsAt target)) $ \flakesAt flakesAsked _ -> do
+        let valid = bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore (queryAllValidPaths . stDB)
+            trees = length . filter ("-source" `T.isSuffixOf`)
+            keeps (name, fetched, arguments) = runTestM ("flake " <> name <> " leaves what it fetched in the store, and fetches nothing the next time") $ do
+              let once time = (\(code, _, _) -> code) <$> run "work" "" ("flake" : arguments time (T.unpack (flakesAt <> "/" <> name <> ".tar")))
+                  asked = traverse (fmap (length . filter (== "/" <> TE.encodeUtf8 name <> ".tar"))) [flakesAsked, inputsAsked]
+              before <- trees <$> valid
+              first <- once 1
+              after <- trees <$> valid
+              askedFirst <- asked
+              second <- once 2
+              askedThen <- asked
+              pure $
+                assertEqual "ended" (ExitSuccess, ExitSuccess) (first, second)
+                  `andThen` assertEqual "asked for the flake and its input" fetched askedFirst
+                  `andThen` assertEqual "valid" (sum fetched) (after - before)
+                  `andThen` assertEqual "asked again" fetched askedThen
+        traverse keeps commands
+  where
+    -- A command, how often it is to ask for the flake and for its input, and
+    -- its arguments for the first and the second run.
+    commands :: [(Text, [Int], Int -> String -> [String])]
+    commands =
+      [ ("metadata", [1, 1], \_ flake -> ["metadata", "--no-write-lock-file", flake])
+      ]
+    -- A tarball of a tree with these files.
+    served files =
+      Send . httpResponse "200 OK" . BL.toStrict . Tar.write $
+        tarDir "tree" : [tarFile ("tree/" <> file) (BL.fromStrict text) | (file, text) <- files]
+    -- Each target's tree is another, as it names the target.  Evaluating the
+    -- template needs the input only once it has read all else.
+    flakeWith inputsAt target =
+      [ ("flake.nix", "{ inputs.source = { url = \"" <> TE.encodeUtf8 inputsAt <> target <> "\"; flake = false; }; outputs = { self, source }: { templates.default = { path = ./.; welcomeText = source.narHash; }; }; }"),
+        ("of", target)
+      ]

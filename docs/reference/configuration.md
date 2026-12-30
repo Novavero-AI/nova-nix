@@ -78,9 +78,9 @@ the token. Another user's ask the forge themselves, unless the flake gives a
 ## Settings a flake asks for
 
 A flake can ask for settings in its `nixConfig`, such as a cache that holds its
-packages. `flake show` uses none of them. A setting can do what you can: trust a
-key, or run a program after each build. So a command that uses them asks about
-each one, and shows its value:
+packages. `flake show` and `flake metadata` use none of them. A setting can do
+what you can: trust a key, or run a program after each build. So a command that
+uses them asks about each one, and shows its value:
 
 ```text
 do you want to allow configuration setting 'extra-substituters' to be set to 'https://cache.example.org' (y/N)?

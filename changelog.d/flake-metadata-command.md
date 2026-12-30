@@ -1,0 +1,1 @@
+- **`nova-nix flake metadata` prints what is known of a flake and its inputs.** It prints the references, the revision, the store path, the time of the last change and a fingerprint, then the inputs as a tree, or all of it as JSON with `--json`, with the experimental feature `flakes` turned on.

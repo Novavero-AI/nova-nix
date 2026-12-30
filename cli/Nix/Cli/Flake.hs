@@ -10,6 +10,7 @@ where
 
 import Data.Maybe (isJust)
 import Nix.Cli.FlakeOutputs (CheckFlags, ShowFlags, checkFlag, defaultCheckFlags, defaultShowFlags, showFlag)
+import Nix.Cli.FlakeTrees (JsonFlags, defaultJsonFlags, jsonFlag)
 import Nix.Cli.Locking (Locker (..))
 
 -- | What is asked of a flake, given by its reference as the command line
@@ -25,6 +26,8 @@ data FlakeCommand
     FlakeCheck !(Maybe String) !CheckFlags
   | -- | @flake show@: its outputs are listed.
     FlakeShow !(Maybe String) !ShowFlags
+  | -- | @flake metadata@: what is known of its tree and its inputs is told.
+    FlakeMetadata !(Maybe String) !JsonFlags
   deriving (Eq, Show)
 
 -- | The commands by the word that names each, before any argument is read.
@@ -33,7 +36,8 @@ flakeCommands =
   [ ("lock", FlakeLock Nothing),
     ("update", FlakeUpdate Nothing []),
     ("check", FlakeCheck Nothing defaultCheckFlags),
-    ("show", FlakeShow Nothing defaultShowFlags)
+    ("show", FlakeShow Nothing defaultShowFlags),
+    ("metadata", FlakeMetadata Nothing defaultJsonFlags)
   ]
 
 -- | What a command locks the flake for.
@@ -43,6 +47,7 @@ flakeLocker command = case command of
   FlakeUpdate _ _ -> UpdatesInputs
   FlakeCheck _ _ -> UsesFlake
   FlakeShow _ _ -> UsesFlake
+  FlakeMetadata _ _ -> UsesFlake
 
 -- | Whether a command evaluates what the flake's outputs hold, and so takes
 -- the flags of an evaluation and of the builds one can ask for.
@@ -52,6 +57,7 @@ evaluatesOutputs command = case command of
   FlakeUpdate _ _ -> False
   FlakeCheck _ _ -> True
   FlakeShow _ _ -> True
+  FlakeMetadata _ _ -> False
 
 -- | Read a command's own argument, the first of those that are left, which
 -- is no flag that commands share, and give the arguments after it.  The
@@ -71,6 +77,9 @@ flakeArgument command argument rest = case command of
   FlakeShow given flags -> case showFlag argument of
     Just change -> Right (FlakeShow given (change flags), rest)
     Nothing -> operand "show" (`FlakeShow` flags) given
+  FlakeMetadata given flags -> case jsonFlag argument of
+    Just change -> Right (FlakeMetadata given (change flags), rest)
+    Nothing -> operand "metadata" (`FlakeMetadata` flags) given
   where
     unknown word = Left ("unknown flake " ++ word ++ " flag: " ++ argument)
     -- A command's one operand, the flake.

@@ -9,6 +9,7 @@ module Command.Locking
     updating,
     readWholeFlake,
     lockFlakeWith,
+    acceptedLocks,
   )
 where
 
@@ -29,8 +30,8 @@ import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
 import Nix.Eval.Types (bytesToTextLossy)
 import Nix.Flake.Callable (CallableFlake, FlakeStanding (..), LockTerms (..), lockedFlake)
 import Nix.Flake.Directory (FlakeSearch (..))
-import Nix.Flake.Lock (InputName, LockFile, emptyLockFile, readLockFile)
-import Nix.Flake.Lock.Plan (LockPlan (..), LockedFlake (..), planLock)
+import Nix.Flake.Lock (DirtyLocks, InputName, LockFile, emptyLockFile, readLockFile)
+import Nix.Flake.Lock.Plan (LockPlan (..), LockUse (..), LockedFlake (..), planLock)
 import Nix.Flake.Lock.Walk (LockRequest (..), UnlockedInputs (..), UpdatedInputs (..))
 import Nix.Flake.Lock.Write (carryOut, hostLockWriter, inStoreDirectory, lockPlace)
 import Nix.Flake.Open (OpenFlake, flakeLock)
@@ -83,6 +84,10 @@ readWholeFlake config search given = do
   unless (BS.null fragment) $
     failError ("unexpected fragment '" <> bytesToTextLossy fragment <> "' in flake reference '" <> bytesToTextLossy bytes <> "'")
   pure named
+
+-- | Which lock files count as locked under a command's options.
+acceptedLocks :: NixConfig -> LockOptions -> DirtyLocks
+acceptedLocks config options = luDirtyLocks (lockUse config (loLocker options) (loFlags options) Nothing)
 
 -- | Lock an open flake as a command's options say, under the configuration
 -- the command goes on with, and write its lock file, commit it or refuse to.
