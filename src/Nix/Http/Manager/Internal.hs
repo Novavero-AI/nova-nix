@@ -374,17 +374,23 @@ withoutDelay sock = Socket.setSocketOption sock Socket.NoDelay 1
 -- | A request with the HTTP proxy its URL's route names, and its
 -- credentials, and with none when the route names none; a refused proxy
 -- fails it, as the 'Nix.Http.Proxy.ProxyRefusal' inside an
--- 'HTTP.InternalException'.
--- http-client asks again at each redirect, with the request the last hop
--- made, so a proxy and credentials from before are dropped first.  The
--- credentials' header is redacted when the request is shown, as
--- http-client redacts @Authorization@.
+-- 'HTTP.InternalException'.  A port over 65535 fails it as a URL that does
+-- not parse, in upstream's words: glibc's resolver and a SOCKS request would
+-- each keep its low 16 bits and reach another port.  The port is the one
+-- http-client read from the URL, as an 'Int', so a number past what an 'Int'
+-- holds has wrapped before it is checked.  http-client asks again at each
+-- redirect, with the request the last hop made, so a proxy and credentials
+-- from before are dropped first.  The credentials' header is redacted when
+-- the request is shown, as http-client redacts @Authorization@.
 routeRequest :: ProxyEnvironment -> HTTP.Request -> IO HTTP.Request
-routeRequest env request = case proxyRoute env scheme (HTTP.host request) of
-  Left refusal -> throwIO (HTTP.HttpExceptionRequest request (HTTP.InternalException (toException refusal)))
-  Right (HttpProxyRoute endpoint credentials) ->
-    pure (maybe id authorized credentials direct {HTTP.proxy = Just (HTTP.Proxy (endpointHost endpoint) (endpointPort endpoint))})
-  Right _ -> pure direct
+routeRequest env request
+  | HTTP.port request > fromIntegral (maxBound :: Word16) =
+      throwIO (HTTP.InvalidUrlException (show (HTTP.getUri request)) ("port '" <> show (HTTP.port request) <> "' is invalid"))
+  | otherwise = case proxyRoute env scheme (HTTP.host request) of
+      Left refusal -> throwIO (HTTP.HttpExceptionRequest request (HTTP.InternalException (toException refusal)))
+      Right (HttpProxyRoute endpoint credentials) ->
+        pure (maybe id authorized credentials direct {HTTP.proxy = Just (HTTP.Proxy (endpointHost endpoint) (endpointPort endpoint))})
+      Right _ -> pure direct
   where
     scheme = if HTTP.secure request then SecureScheme else PlainScheme
     direct =
@@ -1055,7 +1061,8 @@ resolve (SocksExchange _ failure) name = do
     [] -> failure ("Could not resolve host: " <> shownName name)
     _ -> pure (map Socket.addrAddress infos)
 
--- | A port's two bytes, the high one first.
+-- | A port's two bytes, the high one first.  A request's port fits them
+-- ('routeRequest').
 portBytes :: Int -> [Word8]
 portBytes port = [fromIntegral (port `shiftR` 8), fromIntegral port]
 

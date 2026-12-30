@@ -20,7 +20,7 @@ where
 import Control.Concurrent.Async (race, waitCatch, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, tryPutMVar)
 import Control.Exception (IOException, bracket, bracketOnError, toException, try)
-import Control.Monad (unless, void, when)
+import Control.Monad (forM, unless, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -76,7 +76,7 @@ import System.IO (hClose)
 import System.Info (os)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, testLogger, withTempStore)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, testLogger, withTempStore)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
 import qualified System.Posix.Env.ByteString as PosixEnv
@@ -395,6 +395,24 @@ testProxyRoutingIO = do
                 "destinations"
                 ([Right "socks", Right "socks", Right "socks", Right "socks"], [NamedDestination "origin.invalid" 80, IPv4Destination [127, 0, 0, 1] 82, IPv4Destination [127, 0, 0, 1] 81, IPv6Destination (replicate 15 0 <> [1]) 83])
                 ([byName, literal, byAddress, sixth], destinations)
+            ),
+      -- 65616 is 80 in its low 16 bits.
+      runTestM "a URL whose port is over 65535 is refused before a proxy is asked for another port, and no retry is made for it" $
+        withSocksServer (SocksStub TcpSocks 0 BoundIPv4) $ \port seen -> do
+          let whole = fmap (Right . BS.concat) . HTTP.brConsume
+              url = "http://origin.invalid:65616/x"
+          results <- forM ["socks5h", "socks5", "socks4a"] $ \scheme ->
+            withProxyVariables [("http_proxy", scheme <> "://127.0.0.1:" <> show port)] (downloadUrlWith defaultTransferTimeouts url whole)
+          destinations <- map ssDestination <$> seen
+          pure
+            ( assertEqual "destinations" [] destinations
+                `andThen` allFailures
+                  [ case result of
+                      Left (FatalFailure message) -> assertEqual "refusal" "unable to download 'http://origin.invalid:65616/x': port '65616' is invalid" message
+                      Left failure -> Fail ("expected a refusal no retry changes, got " <> attemptFailureMessage failure)
+                      Right _ -> Fail "expected the port refused, got a download"
+                  | result <- results
+                  ]
             ),
       runTestM "a SOCKS5 proxy with credentials is given them, a SOCKS4 proxy the user and the address resolved here, and SOCKS4a the name" $
         withSocksServer (SocksStub TcpSocks 0 BoundIPv4) $ \port seen -> do
