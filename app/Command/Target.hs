@@ -17,6 +17,7 @@ module Command.Target
     storePathLedTo,
 
     -- * Evaluating a target
+    attributeAt,
     evalTargetDerivations,
     evalTargetInstallable,
 
@@ -37,7 +38,7 @@ module Command.Target
   )
 where
 
-import Command.Session (commandLineBytes, evalOrExit, failError, failWith, sessionObjects, withSource)
+import Command.Session (argumentText, commandLineBytes, evalOrExit, failError, failWith, pureEvalFor, sessionObjects, withSource)
 import Control.Exception (IOException, try)
 import Control.Monad (when, (>=>))
 import Data.List (find)
@@ -46,7 +47,6 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import qualified Data.Text.IO as TIO
 import Nix.Cli.Args (CliOpts, Source (..), Target (..))
 import Nix.Config (NixConfig)
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
@@ -63,32 +63,45 @@ import Nix.Push (isDerivationPath)
 import Nix.Store.Ops (Derivers (..), EvalObjects, StoreOps)
 import Nix.Store.Path (StoreDir, StorePath, defaultStoreDir, parseStorePathPrefix, storePathToFilePath, storePathToText)
 import qualified System.Directory.OsPath as OsDir
-import System.Exit (exitFailure)
 import System.FilePath (dropTrailingPathSeparator)
-import System.IO (stderr)
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
 -- Reading a target
 -- ---------------------------------------------------------------------------
 
--- | A target whose attribute path has been read.
-data ReadTarget = ReadSource !Source !(Maybe T.Text)
+-- | A target that has been read.
+data ReadTarget = ReadTarget
+  { -- | What is evaluated.
+    rtSource :: !Source,
+    -- | The attribute path that is selected in it, if one is.
+    rtAttrPath :: !(Maybe T.Text),
+    -- | The path that is the whole of the target, when it is one: it may be a
+    -- store path, or a link to one, for a command that takes one as it is.
+    -- The file that @--file@ names is none, since it is to be evaluated.
+    rtPath :: !(Maybe FilePath)
+  }
 
--- | Read a target's attribute path (@-A@ or @--attr@) as an @--arg@ name is
--- read: by its bytes ('commandLineBytes'), refused when they have no UTF-8
--- reading, since an attribute name here is text.
-readTarget :: Target -> IO ReadTarget
-readTarget (FromSource source attrPath) = ReadSource source <$> traverse attributePath attrPath
+-- | Read a command's target.  An attribute path is read as text
+-- ('argumentText'), as an attribute name is text here.  What @--file@ names
+-- is refused where evaluation is pure ('pureEvalFor'), whether the flag or
+-- the configuration says so, as upstream refuses it.
+readTarget :: NixConfig -> CliOpts -> Target -> IO ReadTarget
+readTarget config opts = \case
+  FromSource source attrPath -> (\selected -> ReadTarget source selected (wholePath source selected)) <$> traverse attributePath attrPath
+  FromFile source attrPath
+    | pureEvalFor opts config -> failError "'--file' is not compatible with '--pure-eval'"
+    | otherwise -> (\selected -> ReadTarget source selected Nothing) <$> traverse attributePath attrPath
   where
-    attributePath path = do
-      bytes <- commandLineBytes "the attribute path" path
-      either (const (failWith "error: --attr: invalid UTF-8 in attribute path")) pure (TE.decodeUtf8' bytes)
+    attributePath = argumentText "the attribute path"
+    wholePath source attrPath = case (source, attrPath) of
+      (TargetFile path, Nothing) -> Just path
+      _ -> Nothing
 
 -- | What messages call a target: its attribute path, and nothing for the
 -- whole of its source.
 targetName :: ReadTarget -> T.Text
-targetName (ReadSource _ attrPath) = fromMaybe "" attrPath
+targetName = fromMaybe "" . rtAttrPath
 
 -- ---------------------------------------------------------------------------
 -- A target in the store
@@ -107,13 +120,11 @@ data StoredTarget
 -- link to one ('spellingLedTo'): a path inside a store path is a file to
 -- evaluate, as any other.
 storedTargetNamed :: StoreDir -> ReadTarget -> IO StoredTarget
-storedTargetNamed storeDir target = case target of
-  ReadSource (TargetFile raw) Nothing ->
-    spellingLedTo storeDir raw >>= \case
-      Just (sp, spelled)
-        | dropTrailingPathSeparator spelled == storePathToFilePath storeDir sp -> pure (StoredPath sp)
-      _ -> pure NotInStore
-  _ -> pure NotInStore
+storedTargetNamed storeDir target =
+  traverse (spellingLedTo storeDir) (rtPath target) >>= \case
+    Just (Just (sp, spelled))
+      | dropTrailingPathSeparator spelled == storePathToFilePath storeDir sp -> pure (StoredPath sp)
+    _ -> pure NotInStore
 
 -- | How many links 'storePathLedTo' follows before it gives up, as
 -- upstream's @followLinksToStore@ does (store-api.cc, from 2.34.9).
@@ -188,19 +199,16 @@ evalTargetInstallable = evalTargetFound installable
 -- call when the path ends, as upstream's does not: the search calls it
 -- where it needs to.
 evalTargetFound :: (Maybe T.Text -> AutoArgs -> NixValue -> EvalIO r) -> NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> ReadTarget -> (EvalState -> r -> IO a) -> IO a
-evalTargetFound findIn config opts storeDir store dataDir (ReadSource source attrPath) action =
-  withSource config opts storeDir store dataDir RegionsCollect source $ \st autoArgs parsed -> do
-    found <- evalOrExit st $ do
-      root <- evalParsed (pure (evalBaseEnv st)) parsed
-      chosen <- case attrPath of
-        Nothing -> pure (Right root)
-        Just path -> selectAttrPath (autoCallFunction autoArgs) path root
-      traverse (findIn attrPath autoArgs) chosen
-    case found of
-      Left selectionErr -> do
-        TIO.hPutStrLn stderr ("error: " <> selectionErr)
-        exitFailure
-      Right result -> action st result
+evalTargetFound findIn config opts storeDir store dataDir target action =
+  withSource config opts storeDir store dataDir RegionsCollect (rtSource target) $ \st autoArgs parsed ->
+    evalOrExit st (evalParsed (pure (evalBaseEnv st)) parsed >>= attributeAt target autoArgs >>= findIn (rtAttrPath target) autoArgs) >>= action st
+
+-- | What is at a target's attribute path in the value of its source, the
+-- value itself with no path.  Each value on the way is called with the
+-- command line's arguments, and the one that is found is not.
+attributeAt :: ReadTarget -> AutoArgs -> NixValue -> EvalIO NixValue
+attributeAt target autoArgs value =
+  maybe (pure value) (\path -> selectAttrPath (autoCallFunction autoArgs) path value >>= either throwEvalError pure) (rtAttrPath target)
 
 -- ---------------------------------------------------------------------------
 -- The derivations a target stands for
