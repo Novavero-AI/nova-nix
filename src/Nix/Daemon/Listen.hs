@@ -55,7 +55,7 @@ import Nix.Logger (Logger, logMessage)
 #if !defined(mingw32_HOST_OS)
 import Data.Bifunctor (bimap)
 import Nix.StateDir (readSystemStateDirectoryBytes)
-import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
+import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, threadDelay, throwTo)
 import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, finally, mask, mask_, onException, try)
 import Control.Monad (forever, when)
 import Data.Bits ((.&.))
@@ -239,11 +239,20 @@ serveListener logger options (Listener sock) = withConnections (forever . accept
   where
     -- Masked from the accept to the thread's start, so a connection the
     -- loop accepts as it is stopped is still closed; the wait in accept
-    -- stays interruptible.
+    -- stays interruptible.  A failure to take one client is said and the
+    -- loop waits, since accept fails again at once while the process has
+    -- no file descriptor left, until a connection being served ends.
     acceptOne spawn =
       mask_ (accept sock >>= \(conn, _) -> spawn (serveClient logger options conn `finally` close conn) `onException` close conn)
-        `catch` \(err :: IOException) -> logMessage logger ("error: while processing connection: accepting connection: " <> exceptionMessage (toException err))
+        `catch` \(err :: IOException) -> do
+          logMessage logger ("error: while processing connection: accepting connection: " <> exceptionMessage (toException err))
+          threadDelay acceptRetryMicros
 #endif
+
+-- | How long, in microseconds, the daemon's accept loop waits after an
+-- accept that fails.
+acceptRetryMicros :: Int
+acceptRetryMicros = 500 * 1000
 
 -- | Run the accept loop with what it spawns each connection's thread by,
 -- and on the way out stop every connection still being served and wait
@@ -289,11 +298,9 @@ serveClient logger options conn = case doTrust options of
           Right (HandshakeFailed reason) -> logMessage logger ("error: " <> reason)
           Right _ -> pure ()
 
--- | How many accepts that fail in a row end the daemon's accept loop, and
--- how long, in microseconds, it waits after each one that fails.
-acceptFailureLimit, acceptRetryMicros :: Int
+-- | How many accepts that fail in a row end the daemon's accept loop.
+acceptFailureLimit :: Int
 acceptFailureLimit = 10
-acceptRetryMicros = 500 * 1000
 #else
 -- | How many connections may wait to be accepted, as upstream's daemon
 -- lets them.

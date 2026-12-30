@@ -30,7 +30,8 @@ module Test.Daemon
   )
 where
 
-import Control.Concurrent (forkFinally, killThread, myThreadId)
+import Control.Concurrent (forkFinally, forkIO, killThread, myThreadId)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (IOException, bracket, displayException, onException, try)
 import Control.Monad (replicateM, void, when)
@@ -58,6 +59,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Types (CInt (..))
+import GHC.Clock (getMonotonicTimeNSec)
 import Nix.Builder (BuildConfig (..), BuilderAdmission (..), BuilderRefusal (..), builderRefusalFor, defaultBuildConfig)
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, defaultBuildUsersGroup)
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
@@ -2282,6 +2284,36 @@ testDaemonSocketIO = do
               messages <- logged
               own <- T.pack . show <$> Proc.getCurrentPid
               pure (hello `andThen` assertEqual "logged" [Just own] (map (fmap (T.takeWhile (/= ',')) . T.stripPrefix "accepted connection from pid ") messages)),
+      -- A listener closed before it is served fails every accept at once,
+      -- as one does in a process with no file descriptor left.
+      runTestM "a daemon whose accepts fail says so and waits before the next" $
+        if SI.os == "mingw32"
+          then Pass <$ putStrLn "  SKIP  a closed pipe ends the accept loop"
+          else do
+            root <- (</> "nova-nix-test-daemon-accept") <$> Dir.getTemporaryDirectory
+            forceRemoveIfExists root
+            Dir.createDirectoryIfMissing True root
+            auth <- Listen.authSettingsFor defaultNixConfig
+            outcome <-
+              daemonAddress root >>= \case
+                Nothing -> pure (Fail "the socket path has no spelling as bytes")
+                Just address ->
+                  Listen.openListener address >>= \case
+                    Left refusal -> pure (Fail (Listen.listenFailureText refusal))
+                    Right listener -> do
+                      Listen.closeListener listener
+                      failures <- newChan
+                      let logger = textLogger (\_ message -> getMonotonicTimeNSec >>= \now -> writeChan failures (now, message)) (const (pure ()))
+                          options = Listen.DaemonOptions Listen.ForceTrusted auth (\_ _ -> pure Conn.ClientClosed)
+                          twoFailures = (,) <$> readChan failures <*> readChan failures
+                      seen <- bracket (forkIO (Listen.serveListener logger options listener)) killThread (\_ -> timeout socketTestMicros twoFailures)
+                      pure $ case seen of
+                        Nothing -> Fail "the daemon did not say that its accepts fail"
+                        Just ((first, message), (second, _)) ->
+                          assertEqual "said" True ("error: while processing connection: accepting connection: " `T.isPrefixOf` message)
+                            `andThen` assertEqual "a tenth of a second or more apart" True (second - first >= 100 * 1000 * 1000)
+            forceRemoveIfExists root
+            pure outcome,
       runTestM "two clients are served at once, one shown the temporary root the other holds" $
         withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \_ address _ ->
           bracket (connectDaemon address) linkClose $ \first -> do
