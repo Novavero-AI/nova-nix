@@ -105,7 +105,7 @@ import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sh
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes)
-import Nix.Json (Json (..), parseJson)
+import Nix.Json (Json (..), parseJson, renderIndentedJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Process as Process
@@ -485,7 +485,7 @@ testProfileCLI = withTestShell $ \shell -> do
                       (_, prettyOut, _) = prettyJson
                    in case parseJson (T.strip (T.pack compactOut)) of
                         Right json ->
-                          assertEqual "indented" (Ref.renderIndentedJson json) (TE.encodeUtf8 (T.pack (filter (/= '\r') prettyOut)))
+                          assertEqual "indented" (renderIndentedJson json) (TE.encodeUtf8 (T.pack (filter (/= '\r') prettyOut)))
                             `andThen` assertEqual "one line" 1 (length (lines compactOut))
                         Left err -> Fail err,
               runTest "a file at one path in two packages of one priority fails the add in upstream's words, with nova-nix's commands" $
@@ -5368,7 +5368,7 @@ testCliReference = do
         runTestM "indented JSON parses back to the value it came from" $
           quickCheckPasses $
             QC.forAll (genJson 3) $ \json ->
-              (parseJson =<< either (Left . T.pack . show) Right (TE.decodeUtf8' (Ref.renderIndentedJson json))) QC.=== Right json
+              (parseJson =<< either (Left . T.pack . show) Right (TE.decodeUtf8' (renderIndentedJson json))) QC.=== Right json
       ]
   ran <-
     bracket_

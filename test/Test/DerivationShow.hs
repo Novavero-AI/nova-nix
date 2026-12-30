@@ -22,12 +22,11 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Nix.Cli.Args as Cli
-import Nix.Cli.Reference (renderIndentedJson)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), fromATerm, readStoredDerivation)
 import Nix.Derivation.Json (derivationsJson)
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, hexToBytes, makeFixedOutputPath)
-import Nix.Json (Json (..), parseJson, renderJson)
+import Nix.Json (Json (..), parseJson, renderIndentedJson, renderJson)
 import Nix.Store.Path (defaultStoreDir, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.Base32 as Nix32

@@ -104,7 +104,7 @@ import Nix.Cli.Args
     evaluatesPurelyByDefault,
     storeFlagOf,
   )
-import Nix.Cli.Reference (SystemConfDirSource (..), renderIndentedJson, systemConfDirSource)
+import Nix.Cli.Reference (SystemConfDirSource (..), systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts (DenyTarget (ProgramData), denyDirectory)
@@ -163,7 +163,7 @@ import Nix.Fetch.CacheHome (lazyDownloadCache)
 import Nix.Flake.Registry (RegistryKind (..), RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes)
-import Nix.Json (Json, renderJson)
+import Nix.Json (Json, renderIndentedJson, renderJson)
 import Nix.Logger (EscapeFilter (..), Logger, escapeFilterFor, filterLogLine, handleLogger, logWarningBytes)
 import Nix.Parser
   ( Parse (..),

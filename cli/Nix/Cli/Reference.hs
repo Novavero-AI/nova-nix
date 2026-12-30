@@ -55,17 +55,13 @@ module Nix.Cli.Reference
     helpWidth,
     wrapWords,
     referenceJson,
-    renderIndentedJson,
   )
 where
 
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Builder as BB
-import qualified Data.ByteString.Char8 as BC
-import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Foldable (toList)
-import Data.List (intersperse, sortOn)
+import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Ord (Down (..))
@@ -82,7 +78,7 @@ import Nix.Host (Host (..))
 import Nix.HostPath (hostPathText)
 import Nix.Http (defaultDownloadAttempts, defaultMaxRetryDelayMs, defaultRateLimitedDelayMs, defaultRetryDelayMs)
 import Nix.Http.Timeout (defaultConnectTimeout, defaultStalledDownloadTimeout)
-import Nix.Json (Json (..), renderJson)
+import Nix.Json (Json (..), renderIndentedJson)
 import Nix.Push (pushCompressionValues)
 import Nix.StateDir (posixStateDirectory)
 import qualified System.FilePath.Posix as Posix
@@ -1700,24 +1696,3 @@ referenceJson =
     strings = JsonArray . map JsonString
     -- A blank line, which separates paragraphs in Markdown and plain text.
     paragraphBreak = "\n\n"
-
--- | JSON laid out one member or element per line, indented two spaces a
--- level, with a final newline: the layout of JavaScript's
--- @JSON.stringify(value, null, 2)@, so a change to one entry is a change
--- to its lines alone.  Each value is written as 'renderJson' writes it.
-renderIndentedJson :: Json -> BS.ByteString
-renderIndentedJson value = BL.toStrict (BB.toLazyByteString (layout 0 value <> BB.char7 '\n'))
-  where
-    layout :: Int -> Json -> BB.Builder
-    layout depth json = case json of
-      JsonArray items@(_ : _) -> nested depth '[' ']' (map (layout (depth + 1)) items)
-      JsonObject members
-        | not (Map.null members) ->
-            nested depth '{' '}' [BB.byteString (renderJson (JsonString key)) <> ": " <> layout (depth + 1) member | (key, member) <- Map.toAscList members]
-      leaf -> BB.byteString (renderJson leaf)
-    nested depth open close items =
-      BB.char7 open
-        <> mconcat (intersperse (BB.char7 ',') (map (\item -> newline (depth + 1) <> item) items))
-        <> newline depth
-        <> BB.char7 close
-    newline depth = BB.char7 '\n' <> BB.byteString (BC.replicate (2 * depth) ' ')

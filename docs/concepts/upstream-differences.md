@@ -549,6 +549,10 @@ escape such as `\u001b`, where upstream writes it as it is. The file may be
 someone else's, and a name could hide the next line of what is shown, or end a
 line and begin a false one.
 
+An input with a relative path, such as `path:./sub`, is shown as updated only
+where its path changed. Upstream also shows it as updated from its path to the
+same path, whenever it is locked anew and another input changed.
+
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`,

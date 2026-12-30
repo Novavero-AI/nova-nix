@@ -20,8 +20,10 @@ module Nix.Json
     -- * Rendering
     renderJson,
     renderJsonWith,
+    renderIndentedJson,
     formatJsonFloat,
     jsonText,
+    utf8Text,
 
     -- * Refusals
     expectJson,
@@ -149,6 +151,50 @@ renderJsonWith rewrite = BL.toStrict . BB.toLazyByteString . render
     member (name, value) = quoted name <> BB.char7 ':' <> render value
     quoted s = BB.char7 '"' <> escapeJsonString (rewrite s) <> BB.char7 '"'
     commaSeparated = mconcat . intersperse (BB.char7 ',')
+
+-- | JSON as nlohmann's @dump(2)@ writes it, with a final newline: one
+-- member or element per line, indented two spaces a level, so a change to one
+-- entry is a change to its lines alone, and an object or array with nothing
+-- in it as @{}@ or @[]@.  Any other value is written as 'renderJson' writes
+-- it.
+renderIndentedJson :: Json -> ByteString
+renderIndentedJson value = BL.toStrict (BB.toLazyByteString (layout 0 value <> BB.char7 '\n'))
+  where
+    layout :: Int -> Json -> BB.Builder
+    layout depth json = case json of
+      JsonArray items@(_ : _) -> nested depth '[' ']' (map (layout (depth + 1)) items)
+      JsonObject members
+        | not (Map.null members) ->
+            nested depth '{' '}' [BB.byteString (renderJson (JsonString key)) <> ": " <> layout (depth + 1) member | (key, member) <- Map.toAscList members]
+      leaf -> BB.byteString (renderJson leaf)
+    nested depth open close items =
+      BB.char7 open
+        <> mconcat (intersperse (BB.char7 ',') (map (\item -> newline (depth + 1) <> item) items))
+        <> newline depth
+        <> BB.char7 close
+    newline depth = BB.char7 '\n' <> BB.byteString (BS8.replicate (2 * depth) ' ')
+
+-- | The text a string of bytes is, or nlohmann's refusal to write one that
+-- is not UTF-8, which names the first byte that no well-formed sequence has
+-- there, or the last byte of one the string ends inside.
+utf8Text :: ByteString -> Either Text Text
+utf8Text bytes = lead 0
+  where
+    -- Every byte has been found well-formed at the end, so the decoding
+    -- substitutes nothing.
+    lead index = case BS.indexMaybe bytes index of
+      Nothing -> Right (TE.decodeUtf8With lenientDecode bytes)
+      Just byte
+        | byte < firstNonAscii -> lead (index + 1)
+        | otherwise -> maybe (badByte index byte) (trailing byte (index + 1)) (continuationRanges byte)
+    trailing _ index [] = lead index
+    trailing before index ((low, high) : more) = case BS.indexMaybe bytes index of
+      Nothing -> refused ("incomplete UTF-8 string; last byte: 0x" <> upperHex 2 (fromIntegral before))
+      Just byte
+        | byte >= low && byte <= high -> trailing byte (index + 1) more
+        | otherwise -> badByte index byte
+    badByte index byte = refused ("invalid UTF-8 byte at index " <> T.pack (show index) <> ": 0x" <> upperHex 2 (fromIntegral byte))
+    refused problem = Left ("[json.exception.type_error.316] " <> problem)
 
 -- | nlohmann's @dump_escaped@ without @ensure_ascii@: two-character escapes
 -- for the quote, the backslash, backspace, form feed, newline, carriage
@@ -693,7 +739,11 @@ controlCharacterNames =
 
 -- | A number four upper-case hex digits wide.
 hex4 :: Int -> Text
-hex4 n = T.justifyRight 4 '0' (T.toUpper (T.pack (showHex n "")))
+hex4 = upperHex 4
+
+-- | A number in upper-case hex, with zeros before it up to a width.
+upperHex :: Int -> Int -> Text
+upperHex width n = T.justifyRight width '0' (T.toUpper (T.pack (showHex n "")))
 
 -- | UTF-16 surrogate ranges: high surrogates from U+D800, low from U+DC00,
 -- each 0x400 wide, a pair naming a code point from U+10000.
