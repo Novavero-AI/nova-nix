@@ -382,9 +382,11 @@ read. So the two can differ:
 In the first case nova-nix gives a `rev` of zeros, the dirty warning and a
 `revCount` of 0, where upstream gives HEAD's revision and count.
 
-nova-nix does not read the `allow-dirty` and `warn-dirty` settings, so it
-always fetches a dirty tree and warns of it, as their defaults have it. Two
-fetches of one input in an evaluation read the tree and warn twice, where
+With `allow-dirty = false` nova-nix therefore refuses a tree of the first two
+rows, which upstream fetches, and fetches one of the third, which upstream
+refuses.
+
+Two fetches of one input in an evaluation read the tree and warn twice, where
 upstream answers the second from what it fetched first.
 
 #### Git's own settings
@@ -422,8 +424,9 @@ library.
 
 A work tree fetched with `submodules = true` is read from its HEAD commit, each
 submodule at the commit that commit records, where upstream reads each
-submodule's own work tree. Files `.gitattributes` marks `export-ignore` are
-kept, in a work tree as in a commit.
+submodule's own work tree. So it is never dirty: nova-nix does not warn of it,
+and `allow-dirty = false` does not refuse it. Files `.gitattributes` marks
+`export-ignore` are kept, in a work tree as in a commit.
 
 Upstream 2.36.0 does not copy a work tree it fetches into its store until
 something needs the copy: it reads the store path through the work tree itself,

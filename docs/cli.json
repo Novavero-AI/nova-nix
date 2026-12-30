@@ -1844,6 +1844,16 @@
         "name": "trace-import-from-derivation"
       },
       {
+        "description": "Whether a Git work tree whose tracked files differ from its last commit is fetched as it is; with `false` fetching it fails (default `true`)",
+        "flag": null,
+        "name": "allow-dirty"
+      },
+      {
+        "description": "Whether a Git work tree whose tracked files differ from its last commit is warned of when it is fetched (default `true`)",
+        "flag": null,
+        "name": "warn-dirty"
+      },
+      {
         "description": "Experimental features to turn on, by upstream's names (default: none); a name upstream does not know is dropped with a warning",
         "flag": "--extra-experimental-features",
         "name": "experimental-features"

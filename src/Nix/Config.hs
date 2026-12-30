@@ -12,7 +12,9 @@
 -- fetched with (@access-tokens@), whether @builtins.traceVerbose@
 -- traces (@trace-verbose@), whether a path
 -- reader may build what its argument's context names
--- (@allow-import-from-derivation@, @trace-import-from-derivation@), how
+-- (@allow-import-from-derivation@, @trace-import-from-derivation@),
+-- whether a dirty Git work tree is fetched, and warned of (@allow-dirty@,
+-- @warn-dirty@), how
 -- builds are sandboxed (@sandbox@ and the settings beside it, macOS's
 -- @allowed-impure-host-deps@ and @darwin-log-sandbox-violations@ among
 -- them), which systems' builders the machine runs (@extra-platforms@),
@@ -146,6 +148,7 @@ module Nix.Config
     defaultNixConfigFor,
     StringSetValue (..),
     DefaultUse (..),
+    dirtyTrees,
 
     -- * Where the files are
     ConfigLocations (..),
@@ -221,6 +224,7 @@ import Foreign.C.Types (CULong)
 import Nix.Builder.Log (defaultLogLines)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
+import Nix.Eval.Policy (DirtyTrees (..))
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.AccessToken (AccessTokens, parseAccessTokens)
 import Nix.Fetch.Cache (defaultTarballTtl)
@@ -290,6 +294,10 @@ data NixConfig = NixConfig
     ncAllowImportFromDerivation :: !Bool,
     -- | Upstream @trace-import-from-derivation@.
     ncTraceImportFromDerivation :: !Bool,
+    -- | Upstream @allow-dirty@.
+    ncAllowDirty :: !Bool,
+    -- | Upstream @warn-dirty@.
+    ncWarnDirty :: !Bool,
     -- | Upstream's @sandbox@, when a source sets it.  Its default is
     -- @true@ on Linux and @false@ elsewhere, the caller's to apply.
     ncSandbox :: !(Maybe SandboxMode),
@@ -441,7 +449,8 @@ defaultNixConfig = defaultNixConfigFor currentHost
 -- machine's default applies, upstream's call-depth ceiling, no allowed
 -- URIs, no @nix-path@ entries, no access tokens, both evaluation modes
 -- off, @trace-verbose@ off, an import from derivation allowed and not
--- traced, upstream's sandbox settings,
+-- traced, a dirty work tree fetched and warned of, upstream's sandbox
+-- settings,
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
@@ -476,6 +485,8 @@ defaultNixConfigFor host =
       ncTraceVerbose = False,
       ncAllowImportFromDerivation = True,
       ncTraceImportFromDerivation = False,
+      ncAllowDirty = True,
+      ncWarnDirty = True,
       ncSandbox = Nothing,
       ncSandboxFallback = True,
       ncSandboxPaths = StringSetValue KeepsDefault Set.empty,
@@ -561,6 +572,14 @@ windowsTrustedKey = "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa
 defaultTrustedUsers :: Host -> [ByteString]
 defaultTrustedUsers PosixHost = ["root"]
 defaultTrustedUsers WindowsHost = ["@S-1-5-32-544"]
+
+-- | What @allow-dirty@ and @warn-dirty@ together make of a dirty Git work
+-- tree.
+dirtyTrees :: NixConfig -> DirtyTrees
+dirtyTrees config
+  | not (ncAllowDirty config) = RefuseDirtyTrees
+  | ncWarnDirty config = WarnOfDirtyTrees
+  | otherwise = AllowDirtyTrees
 
 -- ---------------------------------------------------------------------------
 -- Where the files are
@@ -1260,6 +1279,8 @@ resolveName name = case baseSetting name of
       | n == traceVerboseKey = Just (BoolSetting TraceVerboseField)
       | n == allowImportFromDerivationKey = Just (BoolSetting AllowImportFromDerivationField)
       | n == traceImportFromDerivationKey = Just (BoolSetting TraceImportFromDerivationField)
+      | n == allowDirtyKey = Just (BoolSetting AllowDirtyField)
+      | n == warnDirtyKey = Just (BoolSetting WarnDirtyField)
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
       | n == substitutionJobsKey || n == substitutionJobsAlias = Just (ScalarSetting SubstitutionJobsField)
@@ -1349,6 +1370,8 @@ data BoolField
   | TraceVerboseField
   | AllowImportFromDerivationField
   | TraceImportFromDerivationField
+  | AllowDirtyField
+  | WarnDirtyField
   | SandboxFallbackField
   | RequireDropGroupsField
   | FilterSyscallsField
@@ -1527,6 +1550,8 @@ boolFieldKey PureEvalField = pureEvalKey
 boolFieldKey TraceVerboseField = traceVerboseKey
 boolFieldKey AllowImportFromDerivationField = allowImportFromDerivationKey
 boolFieldKey TraceImportFromDerivationField = traceImportFromDerivationKey
+boolFieldKey AllowDirtyField = allowDirtyKey
+boolFieldKey WarnDirtyField = warnDirtyKey
 boolFieldKey SandboxFallbackField = sandboxFallbackKey
 boolFieldKey RequireDropGroupsField = requireDropGroupsKey
 boolFieldKey FilterSyscallsField = filterSyscallsKey
@@ -1549,6 +1574,8 @@ getBool PureEvalField = Just . ncPureEval
 getBool TraceVerboseField = Just . ncTraceVerbose
 getBool AllowImportFromDerivationField = Just . ncAllowImportFromDerivation
 getBool TraceImportFromDerivationField = Just . ncTraceImportFromDerivation
+getBool AllowDirtyField = Just . ncAllowDirty
+getBool WarnDirtyField = Just . ncWarnDirty
 getBool SandboxFallbackField = Just . ncSandboxFallback
 getBool RequireDropGroupsField = ncRequireDropSupplementaryGroups
 getBool FilterSyscallsField = Just . ncFilterSyscalls
@@ -1569,6 +1596,8 @@ setBool PureEvalField v config = config {ncPureEval = v}
 setBool TraceVerboseField v config = config {ncTraceVerbose = v}
 setBool AllowImportFromDerivationField v config = config {ncAllowImportFromDerivation = v}
 setBool TraceImportFromDerivationField v config = config {ncTraceImportFromDerivation = v}
+setBool AllowDirtyField v config = config {ncAllowDirty = v}
+setBool WarnDirtyField v config = config {ncWarnDirty = v}
 setBool SandboxFallbackField v config = config {ncSandboxFallback = v}
 setBool RequireDropGroupsField v config = config {ncRequireDropSupplementaryGroups = Just v}
 setBool FilterSyscallsField v config = config {ncFilterSyscalls = v}
@@ -1783,12 +1812,13 @@ data Carriage
     -- substitute.
     InOptions
   | -- | Not at all: the client's own.  These are the settings of
-    -- upstream's other configuration objects (the fetchers', the access
-    -- tokens among them, which no daemon is told; the evaluator's, which says
+    -- upstream's other configuration objects (the evaluator's, which says
     -- how deep calls nest, what an evaluation may reach, where a lookup
     -- path finds a file and whether an import from a derivation builds
-    -- and traces; the @develop@ command's prompt; the daemon command's,
-    -- who it trusts and who may connect),
+    -- and traces; the fetchers', where the global flake registry is, how
+    -- long a download is fresh, what becomes of a dirty work tree and the
+    -- access tokens, which no daemon is told; the @develop@ command's
+    -- prompt; the daemon command's, who it trusts and who may connect),
     -- and the two its client takes out of its overrides because they are
     -- its own: @experimental-features@, which a daemon ignores from a
     -- client, and @use-xdg-base-directories@, which places the client's
@@ -1869,6 +1899,8 @@ boolCarriage PureEvalField = ClientsOwn
 boolCarriage TraceVerboseField = ClientsOwn
 boolCarriage AllowImportFromDerivationField = ClientsOwn
 boolCarriage TraceImportFromDerivationField = ClientsOwn
+boolCarriage AllowDirtyField = ClientsOwn
+boolCarriage WarnDirtyField = ClientsOwn
 boolCarriage SandboxFallbackField = everySystem
 boolCarriage RequireDropGroupsField = Sent (EverySystemBut [windowsOs])
 boolCarriage FilterSyscallsField = Sent (OnlySystems [linuxOs])
@@ -2037,6 +2069,11 @@ pureEvalKey = "pure-eval"
 restrictEvalKey = "restrict-eval"
 traceImportFromDerivationKey = "trace-import-from-derivation"
 traceVerboseKey = "trace-verbose"
+
+-- | The settings of a dirty Git work tree's fetch.
+allowDirtyKey, warnDirtyKey :: ByteString
+allowDirtyKey = "allow-dirty"
+warnDirtyKey = "warn-dirty"
 
 sandboxKey, sandboxFallbackKey, sandboxPathsKey, sandboxBuildDirKey, sandboxDevShmSizeKey, requireDropGroupsKey, sslCertFileKey :: ByteString
 sandboxKey = "sandbox"
