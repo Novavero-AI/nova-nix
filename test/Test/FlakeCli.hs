@@ -219,6 +219,16 @@ namedFlake shell =
       "}"
     ]
 
+-- | A file with a derivation of two outputs, by itself and twice in a list,
+-- which the shell given builds.
+outputsFile :: Text -> Text
+outputsFile shell =
+  T.unlines
+    [ "let",
+      "  two = derivation { name = \"two\"; system = \"" <> currentSystemStr <> "\"; builder = " <> nixQuotedPath (T.unpack shell) <> "; outputs = [ \"out\" \"dev\" ]; args = [ \"-c\" \"printf out > $out; printf dev > $dev\" ]; };",
+      "in { inherit two; pair = [ two two ]; }"
+    ]
+
 -- ---------------------------------------------------------------------------
 -- Naming and evaluating
 -- ---------------------------------------------------------------------------
@@ -349,7 +359,7 @@ testFlakeBuildCLI :: IO [Bool]
 testFlakeBuildCLI = withTestShell $ \shell ->
   withFlakes
     "flake-build"
-    [("named", [("flake.nix", namedFlake shell), ("data", "data"), ("default.nix", "{ }")])]
+    [("named", [("flake.nix", namedFlake shell), ("data", "data"), ("default.nix", "{ }"), ("outputs.nix", outputsFile shell)])]
     $ \root run -> do
       links <- symlinksAvailable
       let command = run "named" ""
@@ -367,6 +377,13 @@ testFlakeBuildCLI = withTestShell $ \shell ->
           builds "an output of a derivation that a string names is built" [".#string"] ["two-dev"],
           builds "a path is copied to the store and printed" [".#file"] ["source"],
           fails "an output a package has not is refused" (withoutPath <$> build [".#hello^absent"]) ["error: derivation 'DRV' does not have wanted outputs 'absent'"],
+          builds "beside --file an attribute may have outputs after a ^ too" ["--file", "outputs.nix", "two^dev"] ["two-dev"],
+          builds "of each derivation found there, once" ["--file", "outputs.nix", "pair^*"] ["two-dev", "two"],
+          builds "and of the whole value, which a dot is" ["--file", "outputs.nix", ".^dev"] ["two-dev"],
+          builds "with none it is built as with -A" ["--file", "outputs.nix", "two"] ["two"],
+          fails "an output that is not there is refused beside --file too" (withoutPath <$> build ["--file", "outputs.nix", "two^absent"]) ["error: derivation 'DRV' does not have wanted outputs 'absent'"],
+          fails "and so is a ^ with none after it" (build ["--file", "outputs.nix", "two^"]) ["error: invalid extended outputs specifier 'two^'"],
+          fails "-A takes a path alone" (build ["--file", "outputs.nix", "-A", "two^dev"]) ["error: attribute 'two^dev' in selection path 'two^dev' not found"],
           fails "a set is not searched for packages" (build [".#set"]) ["error: expected flake output attribute 'set' to be a derivation or path but found a set: { a = 1; b = \x00ABthunk\x00BB; }"],
           fails "-A does not go with a flake" (build [".#", "-A", "hello"]) ["build: -A selects from a file or an expression; name an attribute of a flake after its #, as in .#hello"],
           runTestM "instantiate, derivation show, trust and eval --aterm read the one derivation" $ do
@@ -374,6 +391,7 @@ testFlakeBuildCLI = withTestShell $ \shell ->
             instantiated <- command ["instantiate", ".#two^dev"]
             shown <- command ["derivation", "show", ".#two^dev"]
             byDefault <- command ["derivation", "show"]
+            shownByFile <- command ["derivation", "show", "--file", "outputs.nix", "two^absent"]
             trusted <- command ["trust", "--json", ".#two"]
             aterm <- command ["eval", "--aterm", ".#two"]
             let shownNames (_, out, _) = case parseJson (T.concat out) of
@@ -384,6 +402,7 @@ testFlakeBuildCLI = withTestShell $ \shell ->
               assertEqual "instantiate" (map (T.pack . takeFileName . T.unpack) drv) ((\(_, out, _) -> map (T.pack . takeFileName . T.unpack) out) instantiated)
                 `andThen` assertEqual "derivation show" ["two.drv"] (shownNames shown)
                 `andThen` assertEqual "derivation show with no target" ["default.drv"] (shownNames byDefault)
+                `andThen` assertEqual "derivation show beside --file" ["two.drv"] (shownNames shownByFile)
                 `andThen` assertEqual "trust" ExitSuccess (status trusted)
                 `andThen` assertEqual "aterm" True ((\(_, out, _) -> any ("Derive(" `T.isPrefixOf`) out) aterm),
           fails "a shell is looked for in devShells first" (command ["print-dev-env", ".#hello"]) ["error: expected flake output attribute '" <> onSystem "devShells.SYSTEM.hello" <> "' to be a derivation or path but found an integer: 1"],
@@ -577,7 +596,7 @@ testFlakeSettingsCLI = withTestShell $ \shell ->
 -- | What @profile add@ records of a flake's package.
 testFlakeProfileCLI :: IO [Bool]
 testFlakeProfileCLI = withTestShell $ \shell ->
-  withFlakes "flake-profile" [("named", [("flake.nix", namedFlake shell), ("data", "data")])] $ \root run -> do
+  withFlakes "flake-profile" [("named", [("flake.nix", namedFlake shell), ("data", "data"), ("outputs.nix", outputsFile shell)])] $ \root run -> do
     links <- symlinksAvailable
     let profile = root </> "profile"
         add args = run "named" "" (["profile", "add", "--profile", profile] ++ args)
@@ -621,6 +640,10 @@ testFlakeProfileCLI = withTestShell $ \shell ->
                 (Map.map recorded held),
             runTestM "the reference of the tree it was fetched as is kept" . pure $
               assertEqual "locked" [True] [(flakeUrl <> "?lastModified=") `T.isPrefixOf` url && "narHash=sha256-" `T.isInfixOf` url | Just (JsonString url) <- [Map.lookup "hello" held >>= member "url"]],
+            runTestM "beside --file the outputs after a ^ are added, and no others" $ do
+              (code, _, _) <- add ["--file", "outputs.nix", "two^dev"]
+              now <- elements
+              pure (assertEqual "added" (ExitSuccess, [True]) (code, ["-two-dev" `T.isSuffixOf` path | Just element <- [Map.lookup "two-dev" now], Just (JsonArray [JsonString path]) <- [member "storePaths" element]])),
             runTestM "a priority of more than 32 bits is cut as upstream cuts it, and the profile reads" $ do
               (code, _, _) <- run "named" "" ["profile", "list", "--profile", profile]
               pure (assertEqual "list" ExitSuccess code),

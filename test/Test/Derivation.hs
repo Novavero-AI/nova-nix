@@ -1893,7 +1893,7 @@ testDevelopShell = do
       runTest "develop takes a target and build's target and store flags" $
         assertEqual
           "parsed"
-          (Right (Cli.CmdDevelop (Cli.FromSource (Cli.TargetExpr "1") (Just "a.b")) developDefaults))
+          (Right (Cli.CmdDevelop (Cli.FromSource (Cli.TargetExpr "1") (Just (Cli.AttributeFlag "a.b"))) developDefaults))
           (Cli.optCommand <$> Cli.parseArgs ["develop", "--expr", "1", "-A", "a.b", "--store", "/s", "--no-sandbox", "--substituter", "u", "--arg", "x", "1"])
           `andThen` assertEqual "with no target" (Right (Cli.CmdDevelop (Cli.FromFlake ".") developDefaults)) (Cli.optCommand <$> Cli.parseArgs ["develop"])
           `andThen` assertEqual "exec-wrapper" (Left "unknown develop flag: --exec-wrapper") (Cli.optCommand <$> Cli.parseArgs ["develop", "--exec-wrapper", "s=p", "--expr", "1"])
@@ -1943,7 +1943,7 @@ testDevelopShell = do
            in QC.property ((held == 3) == sameVariable matching first second),
       runTest "print-dev-env prints the script, or with --json the environment, and takes no develop flag" $
         assertEqual "script" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetFile "f.nix") Nothing) Cli.DevEnvScript Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "f.nix"])
-          `andThen` assertEqual "json" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") (Just "a")) Cli.DevEnvJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--json", "--expr", "1", "-A", "a"])
+          `andThen` assertEqual "json" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") (Just (Cli.AttributeFlag "a"))) Cli.DevEnvJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--json", "--expr", "1", "-A", "a"])
           `andThen` assertEqual "pretty" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.DevEnvJson Cli.Indented)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--no-pretty", "--json", "--pretty", "--expr", "1"])
           `andThen` assertEqual "no-pretty" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.DevEnvScript Cli.Compact)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--expr", "1", "--pretty", "--no-pretty"])
           `andThen` assertEqual "develop's pretty" (Left "unknown develop flag: --pretty") (Cli.optCommand <$> Cli.parseArgs ["develop", "--pretty", "--expr", "1"])

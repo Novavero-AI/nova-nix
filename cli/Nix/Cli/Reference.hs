@@ -1221,9 +1221,9 @@ globalFlags = filter ((== GlobalFlag) . flagScope . flag) flagNames
 flag :: FlagName -> FlagEntry
 flag name = case name of
   ExprFlag ->
-    long "expr" (Just "EXPR") "Evaluate `EXPR` in place of a file; a relative path in it resolves against the working directory. An argument beside it is an attribute path as `-A` takes one, or `.` for the whole value" evaluating
+    long "expr" (Just "EXPR") "Evaluate `EXPR` in place of a file; a relative path in it resolves against the working directory. An argument beside it is an attribute path as `-A` takes one, or `.` for the whole value, and may have outputs after a `^`, as in `hello^dev`" evaluating
   FileFlag ->
-    short 'f' "file" (Just "FILE") "Evaluate `FILE`: a file, a directory for its `default.nix`, a `<NAME>`, or `-` for standard input. It is evaluated also where it is a store path, which `derivation show` and `profile add` otherwise take as it is. An argument beside it is an attribute path as `-A` takes one, or `.` for the whole value. Refused beside `--expr`, and where evaluation is pure, by `--pure-eval` or by the `pure-eval` setting" evaluating
+    short 'f' "file" (Just "FILE") "Evaluate `FILE`: a file, a directory for its `default.nix`, a `<NAME>`, or `-` for standard input. It is evaluated also where it is a store path, which `derivation show` and `profile add` otherwise take as it is. An argument beside it is an attribute path as `-A` takes one, or `.` for the whole value, and may have outputs after a `^`, as in `hello^dev`. Refused beside `--expr`, and where evaluation is pure, by `--pure-eval` or by the `pure-eval` setting" evaluating
   AttrFlag ->
     short 'A' "attr" (Just "ATTRPATH") "Select a dotted attribute path (`a.b.c`), in which a number is the place of an element in a list, from 0" evaluating
   OutLinkFlag ->

@@ -4213,8 +4213,8 @@ testInstantiateCLI = do
             `andThen` assertEqual "the last wins" (Right (instantiating (Just "second"))) (parsed ["instantiate", "--add-root", "first", "--expr", "1", "--add-root", "second"])
             `andThen` assertEqual "an empty path" (Right (instantiating Nothing)) (parsed ["instantiate", "--add-root", "first", "--expr", "1", "--add-root", ""]),
         runTest "instantiate takes the targets and the attribute path build does" $
-          assertEqual "a file" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetFile "f.nix") (Just "a.b")) Nothing)) (parsed ["instantiate", "f.nix", "-A", "a.b"])
-            `andThen` assertEqual "a search path name" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetSearchPath "nixpkgs") (Just "hello")) Nothing)) (parsed ["instantiate", "<nixpkgs>", "--attr", "hello"])
+          assertEqual "a file" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetFile "f.nix") (Just (Cli.AttributeFlag "a.b"))) Nothing)) (parsed ["instantiate", "f.nix", "-A", "a.b"])
+            `andThen` assertEqual "a search path name" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetSearchPath "nixpkgs") (Just (Cli.AttributeFlag "hello"))) Nothing)) (parsed ["instantiate", "<nixpkgs>", "--attr", "hello"])
             `andThen` assertEqual "no target" (Right (Cli.CmdInstantiate (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing) Nothing)) (parsed ["instantiate"])
             `andThen` assertEqual "two targets" (Left "instantiate takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
         -- nix-instantiate reads ./default.nix given no file and nix-build
@@ -4222,7 +4222,7 @@ testInstantiateCLI = do
         runTest "eval and instantiate given no target read nix-instantiate's default, build and trust nix-build's, and the rest the flake of the working directory" $
           assertEqual "eval" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing))) (parsed ["eval"])
             `andThen` assertEqual "eval with a flag" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./default.nix") Nothing))) (parsed ["eval", "--strict"])
-            `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.FromSource (Cli.TargetFile ".") (Just "hello")) (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "-A", "hello"])
+            `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.FromSource (Cli.TargetFile ".") (Just (Cli.AttributeFlag "hello"))) (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "-A", "hello"])
             `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetFile ".") Nothing) Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust"])
             `andThen` assertEqual "no command" (Right Cli.CmdUsage) (parsed [])
             `andThen` assertEqual "develop" (Right (Just (Cli.FromFlake "."))) (targetOf ["develop"])
@@ -4233,7 +4233,7 @@ testInstantiateCLI = do
         runTest "- names standard input as the target of every command that takes one, and is one target" $
           let targetCommands = [["eval"], ["instantiate"], ["build"], ["bundle"], ["develop"], ["print-dev-env"], ["trust"], ["derivation", "show"], ["profile", "add"]]
            in assertEqual "each command" (map (const (Right (Just (Cli.FromSource Cli.TargetStdin Nothing)))) targetCommands) [targetOf (command ++ ["-"]) | command <- targetCommands]
-                `andThen` assertEqual "among flags" (Right (Cli.CmdInstantiate (Cli.FromSource Cli.TargetStdin (Just "a")) (Just "root"))) (parsed ["instantiate", "--add-root", "root", "-", "-A", "a"])
+                `andThen` assertEqual "among flags" (Right (Cli.CmdInstantiate (Cli.FromSource Cli.TargetStdin (Just (Cli.AttributeFlag "a"))) (Just "root"))) (parsed ["instantiate", "--add-root", "root", "-", "-A", "a"])
                 `andThen` assertEqual "eval's flags after it" (Right (Cli.CmdEval (Cli.FromSource Cli.TargetStdin Nothing))) (parsed ["eval", "-", "--strict"])
                 `andThen` assertEqual "a second target" (Left "build takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["build", "-", "f.nix"])
                 `andThen` assertEqual "a file named -" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./-") Nothing))) (parsed ["eval", "./-"]),
@@ -4244,7 +4244,7 @@ testInstantiateCLI = do
           assertEqual
             "files"
             [ Right (Just (Cli.FromFile (Cli.TargetFile "./a#b.nix") Nothing)),
-              Right (Just (Cli.FromFile (Cli.TargetFile "github:x") (Just "a.b"))),
+              Right (Just (Cli.FromFile (Cli.TargetFile "github:x") (Just (Cli.AttributeFlag "a.b")))),
               Right (Just (Cli.FromFile Cli.TargetStdin Nothing)),
               Right (Just (Cli.FromFile (Cli.TargetSearchPath "nixpkgs") Nothing))
             ]
@@ -4252,17 +4252,17 @@ testInstantiateCLI = do
         runTest "beside --file or --expr the argument is an attribute path, as -A is" $
           assertEqual
             "attributes"
-            [ Right (Just (Cli.FromFile (Cli.TargetFile "f.nix") (Just "a.b"))),
-              Right (Just (Cli.FromFile (Cli.TargetFile "f.nix") (Just ".#a"))),
-              Right (Just (Cli.FromSource (Cli.TargetExpr "{ }") (Just "a"))),
-              Right (Just (Cli.FromSource (Cli.TargetExpr "{ }") (Just "a")))
+            [ Right (Just (Cli.FromFile (Cli.TargetFile "f.nix") (Just (Cli.AttributeArgument "a.b")))),
+              Right (Just (Cli.FromFile (Cli.TargetFile "f.nix") (Just (Cli.AttributeArgument ".#a")))),
+              Right (Just (Cli.FromSource (Cli.TargetExpr "{ }") (Just (Cli.AttributeArgument "a")))),
+              Right (Just (Cli.FromSource (Cli.TargetExpr "{ }") (Just (Cli.AttributeFlag "a"))))
             ]
             (map targetOf [["build", "a.b", "--file", "f.nix"], ["eval", "--file", "f.nix", ".#a"], ["eval", "--expr", "{ }", "a"], ["eval", "--expr", "{ }", "-A", "a"]])
             `andThen` assertEqual "two" (Left "build accepts one attribute path") (parsed ["build", "--expr", "1", "a", "-A", "b"]),
-        runTest "beside --file or --expr a dot is the whole value, and beside neither the directory" $
+        runTest "beside --file or --expr a dot is an argument like another, and beside neither the directory" $
           assertEqual
-            "wholes"
-            [Right (Just (Cli.FromFile (Cli.TargetFile "f.nix") Nothing)), Right (Just (Cli.FromSource (Cli.TargetExpr "{ }") Nothing)), Right (Just (Cli.FromSource (Cli.TargetFile ".") Nothing))]
+            "dots"
+            [Right (Just (Cli.FromFile (Cli.TargetFile "f.nix") (Just (Cli.AttributeArgument ".")))), Right (Just (Cli.FromSource (Cli.TargetExpr "{ }") (Just (Cli.AttributeArgument ".")))), Right (Just (Cli.FromSource (Cli.TargetFile ".") Nothing))]
             (map targetOf [["build", "--file", "f.nix", "."], ["eval", ".", "--expr", "{ }"], ["build", "."]]),
         runTest "--file goes with no --expr, and one of each is taken" $
           assertEqual "both" (replicate 2 (Left "error: '--file' and '--expr' are exclusive")) (map parsed [["build", "--file", "f.nix", "--expr", "1"], ["eval", "--expr", "1", "-f", "f.nix"]])
