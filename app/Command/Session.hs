@@ -323,16 +323,18 @@ lookupPathSources opts config policy home = do
     nixPathFlagBytes (SetNixPath value) = SetNixPath <$> commandLineBytes "--nix-path" value
     nixPathFlagBytes (ExtendNixPath value) = ExtendNixPath <$> commandLineBytes "--extra-nix-path" value
 
--- | The flake registries a flake reference is looked up in: the user's, the
--- system's, and the global one the @flake-registry@ setting names
--- ('Config.flakeRegistryPaths', 'globalRegistrySource').
-flakeRegistrySources :: NixConfig -> IO (Map RegistryKind RegistrySource)
-flakeRegistrySources config = do
+-- | The flake registries a flake reference is looked up in: what the command
+-- line's flags map, the user's, the system's, and the global one the
+-- @flake-registry@ setting names ('Config.flakeRegistryPaths',
+-- 'globalRegistrySource').
+flakeRegistrySources :: CliOpts -> NixConfig -> IO (Map RegistryKind RegistrySource)
+flakeRegistrySources opts config = do
   locations <- configLocations
   (user, system) <- either (failWith . ("error: " <>)) pure (Config.flakeRegistryPaths locations)
   pure . Map.mapMaybe id $
     Map.fromList
-      [ (UserRegistry, Just (RegistryFile user)),
+      [ (FlagRegistry, Just (RegistryEntries (optRegistryEntries opts))),
+        (UserRegistry, Just (RegistryFile user)),
         (SystemRegistry, RegistryFile <$> system),
         (GlobalRegistry, globalRegistrySource hostPathRules (ncFlakeRegistry config))
       ]
@@ -390,7 +392,7 @@ withSessionOver entriesFrom opts config storeDir store dataDir baseDir regions a
   -- when nothing else names where they look.
   entries <- entriesFrom userHome
   corepkgs <- corepkgsDirBytes dataDir
-  registries <- flakeRegistrySources config
+  registries <- flakeRegistrySources opts config
   let searchPath = mapM parseSearchPathEntry entries
   downloadCache <- lazyDownloadCache logger (ncTarballTtl config) userHome
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do

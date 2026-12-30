@@ -1144,6 +1144,8 @@ data FlagName
   | ImpureFlag
   | AcceptFlakeConfigFlag
   | NoAcceptFlakeConfigFlag
+  | OverrideFlakeFlag
+  | InputsFromFlag
   | FlakeFlag
   | OverrideInputFlag
   | ReferenceLockFileFlag
@@ -1320,6 +1322,10 @@ flag name = case name of
     long "accept-flake-config" Nothing "Use the settings a flake asks for in its `nixConfig` without asking, as `accept-flake-config = true` does" takingFlakes
   NoAcceptFlakeConfigFlag ->
     long "no-accept-flake-config" Nothing "Ask about the settings a flake asks for, as `accept-flake-config = false` does" takingFlakes
+  OverrideFlakeFlag ->
+    long "override-flake" (Just "FROM TO") "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at" takingFlakes
+  InputsFromFlag ->
+    long "inputs-from" (Just "FLAKE") "Take each input of the flake `FLAKE` refers to, by its name, for what that flake locks it to, before any flake registry is looked at" takingFlakes
   FlakeFlag ->
     long "flake" (Just "FLAKE") "Update the inputs of the flake `FLAKE` refers to in place of the working directory's" (CommandFlag (FlakeUpdateCommand :| []))
   OverrideInputFlag ->
