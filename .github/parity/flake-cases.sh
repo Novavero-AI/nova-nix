@@ -2432,7 +2432,12 @@ commandsCases() {
   fails "flake clone with no destination" flake clone "git+file://$repo"
   if upstreamAtLeast 2.34.9; then
     inCopyOf "$fixture/empty" writing filesMade prints "flake init of the default template" flake init -t "$templates"
-    inCopyOf "$fixture/empty" writing filesMade prints "flake init of a template that says welcome" flake init -t "$templates#welcoming"
+    # Upstream renders what the template says as Markdown, and nova-nix prints
+    # it as it is written.
+    local wrote="0:wrote: \"$work/flake.nix\"${newline}wrote: \"$work/run\"${newline}wrote: \"$work/src/run.sh\"${newline}wrote: \"$work/src\"$newline$newline$newline"
+    local made="$newline./$newline./flake.nix$newline*$newline./run -> src/run.sh$newline./src/$newline./src/run.sh$newline"
+    apart "${wrote}Welcome$newline${newline}Read flake.nix.$made" "${wrote}# Welcome${newline}Read \`flake.nix\`.$made" \
+      inCopyOf "$fixture/empty" writing filesMade running bothAsMeant "flake init of a template that says welcome" flake init -t "$templates#welcoming"
     inCopyOf "$fixture/empty" writing filesMade prints "flake new" flake new -t "$templates" new
     inCopyOf "$flakes/templates/start" writing filesMade prints "flake init over the same files" flake init -t "$templates"
     inCopyOf "$fixture/begun" writing filesMade fails "flake init over a file of the same name" flake init -t "$templates"
