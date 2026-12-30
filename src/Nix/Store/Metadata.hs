@@ -22,8 +22,9 @@
 -- and @security.csm@, which
 -- nova-nix does not read as a setting: a default ACL would otherwise leave
 -- what is made beneath a directory writable by others whatever its mode says.
--- Upstream also clears a node's file flags on macOS (@lchflags@), which
--- nova-nix does not.  A build's output is checked before it is made
+-- On macOS a node's file flags are cleared first, as upstream clears them
+-- (@lchflags@): a node its builder locked takes no mode or time, and cannot
+-- be removed from the store.  A build's output is checked before it is made
 -- canonical: every node of it must belong to the user who wrote it, a build
 -- user or the user nova-nix runs as ('canonicalizeOutput').
 --
@@ -148,17 +149,21 @@ import Control.Monad (when)
 import Data.Bits (complement, testBit, (.&.), (.|.))
 import Data.Foldable (traverse_)
 import Foreign.C.Types (CTime (..))
-#if defined(linux_HOST_OS)
+#if defined(linux_HOST_OS) || defined(darwin_HOST_OS)
 import Control.Monad (unless)
-import qualified Data.ByteString as BS
-import Data.Foldable (for_)
-import Foreign.C.Error (eNODATA, eNOTSUP, getErrno, throwErrnoPath, throwErrnoPathIfMinus1, throwErrnoPathIfMinus1_)
+import Foreign.C.Error (eNOTSUP, getErrno, throwErrnoPath)
 import Foreign.C.String (CString)
-import Foreign.C.Types (CInt (..), CSize (..))
-import Foreign.Marshal.Alloc (allocaBytes)
-import Foreign.Ptr (nullPtr)
+import Foreign.C.Types (CInt (..))
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
+#endif
+#if defined(linux_HOST_OS)
+import qualified Data.ByteString as BS
+import Data.Foldable (for_)
+import Foreign.C.Error (eNODATA, throwErrnoPathIfMinus1, throwErrnoPathIfMinus1_)
+import Foreign.C.Types (CSize (..))
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Ptr (nullPtr)
 import System.Posix.Types (CSsize (..))
 #endif
 import System.Directory (listDirectory)
@@ -563,7 +568,7 @@ foreignOwnedNode owner root = case owner of
     openForOwner path status = do
       let mode = fileMode status
           openable = mode .|. ownerReadMode .|. ownerExecuteMode
-      when (openable /= mode) (setFileMode path openable)
+      when (openable /= mode) (clearFileFlags path *> setFileMode path openable)
 
 ownedByAnother owner path = case owner of
   OwnedByInvoker -> pure False
@@ -601,6 +606,7 @@ canonicalizeNode :: UserID -> GroupID -> FilePath -> IO ()
 canonicalizeNode user group path = do
   status <- getSymbolicLinkStatus path
   kind <- maybe (ioError (userError ("file '" <> path <> "' has an unsupported type"))) pure (statusKind status)
+  clearFileFlags path
   removeExtendedAttributes path
   traverse_ (applyChange status) (metadataChanges (statusMetadata user kind status))
   case kind of
@@ -632,6 +638,32 @@ statusMetadata user kind status =
     }
   where
     CTime seconds = modificationTime status
+
+-- | Clear every file flag of a node, a link's own: the lock (@uchg@), which
+-- keeps its mode and time from being set and the node from being removed, and
+-- the rest, which a NAR does not carry.  A filesystem that keeps no flags is
+-- no error.  macOS only, as upstream's clearing is.
+clearFileFlags :: FilePath -> IO ()
+#if defined(darwin_HOST_OS)
+clearFileFlags path = withSystemPath path $ \cpath -> do
+  result <- c_lchflags cpath 0
+  when (result == -1) $ do
+    errno <- getErrno
+    unless (errno == eNOTSUP) (throwErrnoPath "clearing flags" path)
+
+foreign import ccall unsafe "sys/stat.h lchflags"
+  c_lchflags :: CString -> Word32 -> IO CInt
+#else
+clearFileFlags _ = pure ()
+#endif
+
+#if defined(linux_HOST_OS) || defined(darwin_HOST_OS)
+-- | A path as the system calls take it.
+withSystemPath :: FilePath -> (CString -> IO a) -> IO a
+withSystemPath path action = do
+  encoding <- getFileSystemEncoding
+  GHC.withCString encoding path action
+#endif
 
 #endif
 
@@ -665,11 +697,6 @@ removeExtendedAttributes path = do
     for_ names $ \name ->
       BS.useAsCString name $ \cname ->
         throwErrnoPathIfMinus1_ "removing extended attribute" path (c_lremovexattr cpath cname)
-
-withSystemPath :: FilePath -> (CString -> IO a) -> IO a
-withSystemPath path action = do
-  encoding <- getFileSystemEncoding
-  GHC.withCString encoding path action
 
 -- | The attributes upstream's @ignored-acls@ keeps by default, which even
 -- root may be unable to remove.

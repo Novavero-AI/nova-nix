@@ -98,7 +98,7 @@ import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
-import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
+import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), OutputOwner (..), Ownership (..), canonicalPermissions, canonicalizeOutput, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, canonicalStoreDirOn, defaultStoreDir, defaultStoreDirText, hashPartsFound, isCanonicalStoreText, newHashPartSearch, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, searchHashParts, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -7302,6 +7302,47 @@ testStoreMetadata = do
             ]
         Dir.removePathForcibly tree
         pure (foldr andThen Pass results),
+      -- A locked node takes no mode or time and cannot be removed.  The closed
+      -- directory is opened before it is made canonical, which takes its lock
+      -- off first.
+      runTestM "a build's output with locked nodes on macOS is made canonical, and its nodes keep no flag" $
+        if SI.os /= "darwin"
+          then pure Pass
+          else do
+            tmpBase <- getTemporaryDirectory
+            let tree = tmpBase </> "nova-nix-test-canonical-locked"
+                closed = tree </> "closed"
+                nodes =
+                  [ (executablePermissions, tree),
+                    (readOnlyPermissions, tree </> "data"),
+                    (readOnlyPermissions, tree </> "hidden"),
+                    (executablePermissions, closed),
+                    (readOnlyPermissions, closed </> "inner")
+                  ]
+                link = tree </> "link"
+                unlock = Proc.readProcessWithExitCode "/usr/bin/chflags" ["-R", "nouchg", tree] "" *> Dir.removePathForcibly tree
+            _ <- unlock
+            createDirectoryIfMissing True closed
+            BS.writeFile (tree </> "data") "data"
+            BS.writeFile (tree </> "hidden") "hidden"
+            BS.writeFile (closed </> "inner") "inner"
+            Dir.createFileLink "data" link
+            Dir.setPermissions closed Dir.emptyPermissions
+            Proc.callProcess "/usr/bin/chflags" ["hidden", tree </> "hidden"]
+            -- The lock comes off whatever happens, so the tree can go.
+            ( do
+                Proc.callProcess "/usr/bin/chflags" ["-h", "uchg", tree </> "data", link, closed, tree]
+                foreignNode <- canonicalizeOutput OwnedByInvoker tree
+                canonical <- traverse (uncurry canonicalAs) nodes
+                linkTime <- fmap nsModificationTime <$> nodeStatus link
+                flags <- Proc.readProcess "/usr/bin/stat" ("-f" : "%Sf" : link : map snd nodes) ""
+                pure $
+                  assertEqual "a node of another user's" Nothing foreignNode
+                    `andThen` foldr andThen Pass canonical
+                    `andThen` assertEqual "the link's own time" (Just storeModificationTime) linkTime
+                    `andThen` assertEqual "flags" (map (const "-") (link : map snd nodes)) (lines flags)
+              )
+              `finally` unlock,
       runTestM "a canonical tree moved within its volume is canonical there" $ do
         tmpBase <- getTemporaryDirectory
         let parent = tmpBase </> "nova-nix-test-move-parent"
