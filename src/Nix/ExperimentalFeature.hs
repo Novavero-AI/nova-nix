@@ -12,6 +12,7 @@ module Nix.ExperimentalFeature
     ExperimentalFeature,
     featureName,
     flakesFeature,
+    fetchTreeFeature,
     nixCommandFeature,
     verifiedFetchesFeature,
     caDerivationsFeature,
@@ -84,6 +85,10 @@ knownFeatureNames =
 flakesFeature :: ExperimentalFeature
 flakesFeature = ExperimentalFeature "flakes"
 
+-- | @fetch-tree@: @builtins.fetchTree@, which @flakes@ turns on too.
+fetchTreeFeature :: ExperimentalFeature
+fetchTreeFeature = ExperimentalFeature "fetch-tree"
+
 -- | @nix-command@: the new command line, whose @nix log@ shows a build's
 -- log.
 nixCommandFeature :: ExperimentalFeature
@@ -144,17 +149,24 @@ featureSetWarnings = fsWarnings
 -- | Parse a value as upstream's setting parses one: its whitespace
 -- separated names as a set, so a repeated name counts once and the names
 -- are read in byte order, each it does not know dropped with a warning.
+-- One that turns another on brings it.
 parseFeatures :: ByteString -> FeatureSet
 parseFeatures value = foldr add noFeatures (Set.toAscList names)
   where
     names = Set.fromList (tokens value)
     add raw (FeatureSet features warnings)
-      | name `Set.member` knownFeatureNames = FeatureSet (Set.insert (ExperimentalFeature name) features) warnings
+      | name `Set.member` knownFeatureNames = FeatureSet (Set.union (withImplied (ExperimentalFeature name)) features) warnings
       | name == stabilizedUrlLiterals =
           FeatureSet features (("experimental feature '" <> name <> "' has been stabilized and renamed; use 'lint-url-literals = fatal' setting instead") : warnings)
       | otherwise = FeatureSet features (("unknown experimental feature '" <> name <> "'") : warnings)
       where
         name = TE.decodeUtf8With lenientDecode raw
+
+-- | A feature and the one it turns on, if it does.
+withImplied :: ExperimentalFeature -> Set ExperimentalFeature
+withImplied feature
+  | feature == flakesFeature = Set.fromList [flakesFeature, fetchTreeFeature]
+  | otherwise = Set.singleton feature
 
 -- | An assignment of the setting: its features replace the set's, and
 -- its warnings follow the set's.

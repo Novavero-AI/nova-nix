@@ -6,6 +6,7 @@ module Test.Fetch
     testFlakeRefs,
     testExperimentalFeatures,
     testFlakeRefBuiltins,
+    testFetchTreeArguments,
     testFlakeRegistry,
   )
 where
@@ -14,11 +15,15 @@ import Control.Monad (void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
+import Data.Functor ((<&>))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
+import Nix.Builtins (rootScopeNames)
 import Nix.Config (ConfigAssignment (..), NixConfig (..), resolveConfig)
 import Nix.Eval.CRegion (Regions (RegionsCollect))
 import Nix.Eval.IO (SessionSettings (..), newEvalStateWith, withEvalSession)
@@ -26,7 +31,7 @@ import Nix.Eval.Policy (EvalPolicy (..), PathRules (..), unrestrictedPolicy)
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString, isLegalRefName)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputLocked, inputToUrlString, isLegalRefName)
 import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), decodeQuery, fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentDecode, percentEncode, renderUrl, runChecked, urlPathToPath)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
 import Nix.Flake.Registry (Registries, RegistryEntry (..), RegistryKind (..), RegistrySource (..), RegistryUse (..), globalRegistrySource, lookupInRegistries, readRegistry, registryEntry, showInput)
@@ -508,9 +513,13 @@ flakesPolicy = unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flake
 -- evaluates under the default policy whatever its builtins were made
 -- under.
 evalWithFlakes :: Text -> IO (Either Text NixValue)
-evalWithFlakes source = do
+evalWithFlakes = evalUnder flakesPolicy
+
+-- | Evaluate under the IO evaluator with a policy.
+evalUnder :: EvalPolicy -> Text -> IO (Either Text NixValue)
+evalUnder policy source = do
   storeDir <- evalNixIOStoreDir
-  st <- newEvalStateWith testLogger flakesPolicy [] (testSessionStore storeDir) storeDir testBaseDir
+  st <- newEvalStateWith testLogger policy [] (testSessionStore storeDir) storeDir testBaseDir
   evalNixIOIn st testBaseDir source
 
 -- | @builtins.parseFlakeRef@ and @builtins.flakeRefToString@.
@@ -534,8 +543,88 @@ testFlakeRefBuiltins = do
           <$> evalWithFlakes "builtins.flakeRefToString { type = \"path\"; path = \"/a\"; revCount = -1; }",
       runTest "with no feature on, a GitHub reference is refused" $
         assertEvalError "parseFlakeRef" "builtins.parseFlakeRef \"github:NixOS/nixpkgs\"" "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
-      runTest "both are builtins whatever the features, getFlake is not listed, and fetchTree is not there" $
-        assertEval "listed" "builtins.toJSON [ (builtins ? parseFlakeRef) (builtins ? flakeRefToString) (builtins ? getFlake) (builtins ? fetchTree) ]" (mkStr "[true,true,false,false]")
+      runTest "both are builtins whatever the features, and getFlake is not listed" $
+        assertEval "listed" "builtins.toJSON [ (builtins ? parseFlakeRef) (builtins ? flakeRefToString) (builtins ? getFlake) ]" (mkStr "[true,true,false]")
+    ]
+
+-- | What @builtins.fetchTree@ makes of its argument, up to the fetch: when
+-- there is one, what it refuses, and what an input names one tree for good
+-- by.
+testFetchTreeArguments :: IO [Bool]
+testFetchTreeArguments = do
+  putStrLn "fetch/fetch-tree-arguments"
+  let withFeatures names = unrestrictedPolicy {epExperimentalFeatures = parseFeatures names}
+      refusals policy cases =
+        traverse (evalUnder policy . ("builtins.fetchTree " <>) . fst) cases <&> \outcomes ->
+          assertEqual "refusals" (map (Left . snd) cases) (map void outcomes)
+      revision = T.replicate 40 "1"
+      repository = "type = \"git\"; url = \"https://example.invalid/r\"; "
+      zeroHash = "sha256-" <> T.replicate 43 "A" <> "="
+      locked attrs = fst (runChecked (inputFromAttrs flakesOn (Map.fromList attrs) >>= inputLocked (icFeatures flakesOn)))
+      text name value = (name, AttrString value)
+      forge scheme = [text "type" scheme, text "owner" "o", text "repo" "r"]
+  sequence
+    [ runTestM "fetchTree is there while fetch-tree is on, which flakes turns on, under both its names" $ do
+        listed <- traverse (\names -> evalUnder (withFeatures names) "builtins ? fetchTree") ["", "nix-command", "fetch-tree", "flakes"]
+        pure $
+          assertEqual "listed" (map (Right . VBool) [False, False, True, True]) listed
+            `andThen` assertEqual "global" [False, False, True, True] (map (Set.member "fetchTree" . rootScopeNames . withFeatures) ["", "nix-command", "fetch-tree", "flakes"]),
+      runTestM "the argument is refused as upstream refuses it" $
+        refusals
+          flakesPolicy
+          [ ("{ url = \"x\"; }", "argument 'type' is missing in call to 'fetchTree'"),
+            ("{ type = 1; }", "expected a string but found an integer: 1"),
+            ("{ " <> repository <> "name = \"x\"; }", "argument 'name' isn\8217t supported in call to 'fetchTree'"),
+            ("{ " <> repository <> "revCount = -1; }", "negative value given for 'fetchTree' argument 'revCount': -1"),
+            ("{ " <> repository <> "rev = [ ]; }", "argument 'rev' to 'fetchTree' is a list while a string, Boolean or integer is expected"),
+            ("{ type = \"parity\"; url = \"x\"; }", "cannot show unsupported input '{\"type\":\"parity\",\"url\":\"x\"}'"),
+            ("{ type = \"path\"; path = \"/a\"; __final = true; }", "input 'path:/a' is not allowed to use the '__final' attribute"),
+            ("{ type = \"path\"; path = \"a\"; }", "cannot fetch input 'path:a' because it uses a relative path"),
+            ("{ type = \"hg\"; url = \"https://example.invalid/r\"; }", "nova-nix does not fetch Mercurial repositories"),
+            ("[ ]", "cannot coerce a list to a string: [ ]"),
+            ("\"parity\"", "'parity' doesn't have a scheme"),
+            ("\"parity:x\"", "input 'parity:x' is unsupported"),
+            ("\"flake:absent\"", "cannot find flake 'flake:absent' in the flake registries")
+          ],
+      runTestM "a string, and a scheme flakes own, need flakes, and a Git input does not" $
+        refusals
+          (withFeatures "fetch-tree")
+          [ ("\"path:/a\"", "passing a string argument to 'fetchTree' requires the 'flakes' experimental feature"),
+            ("{ type = \"path\"; path = \"/a\"; }", "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"),
+            ("{ " <> repository <> "ref = 5; }", "input attribute 'ref' is not a string {\"ref\":5,\"shallow\":true,\"type\":\"git\",\"url\":\"https://example.invalid/r\"}")
+          ],
+      runTestM "a Git input's set is shallow unless it says otherwise, and its string is not" $
+        refusals
+          flakesPolicy {epRestrictEval = True}
+          [ ("{ " <> repository <> "}", "access to URI 'git+https://example.invalid/r?shallow=1' is forbidden in restricted mode"),
+            ("{ " <> repository <> "shallow = false; }", "access to URI 'git+https://example.invalid/r' is forbidden in restricted mode"),
+            ("\"git+https://example.invalid/r\"", "access to URI 'git+https://example.invalid/r' is forbidden in restricted mode")
+          ],
+      runTestM "in pure mode an input that names no tree for good is refused, a flake ID among them" $
+        refusals
+          flakesPolicy {epPureEval = True}
+          [ ("\"" <> input <> "\"", "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '" <> input <> "'")
+          | input <- ["path:/a", "https://example.invalid/r.tar.gz", "git+https://example.invalid/r?ref=main", "github:o/r", "github:o/r/main", "flake:nixpkgs"]
+          ],
+      runTest "an input names a tree for good by its scheme's rule" $
+        assertEqual
+          "locked"
+          (map Right [True, False, True, False, True, False, True, False, True, False, False])
+          ( map
+              locked
+              [ [text "type" "git", text "url" "https://h/r", text "rev" (TE.encodeUtf8 revision)],
+                [text "type" "git", text "url" "https://h/r", text "rev" (BC.replicate 40 '0'), text "narHash" (TE.encodeUtf8 zeroHash)],
+                text "rev" (TE.encodeUtf8 revision) : forge "github",
+                text "ref" "main" : text "narHash" (TE.encodeUtf8 zeroHash) : forge "gitlab",
+                [text "type" "path", text "path" "/a", text "narHash" (TE.encodeUtf8 zeroHash)],
+                [text "type" "path", text "path" "/a", text "rev" (TE.encodeUtf8 revision)],
+                [text "type" "tarball", text "url" "https://h/r.tar", text "narHash" ""],
+                [text "type" "file", text "url" "https://h/r", text "rev" (TE.encodeUtf8 revision)],
+                [text "type" "hg", text "url" "https://h/r", text "rev" (TE.encodeUtf8 revision)],
+                forge "sourcehut",
+                [text "type" "indirect", text "id" "nixpkgs", text "rev" (TE.encodeUtf8 revision)]
+              ]
+          )
     ]
 
 -- ---------------------------------------------------------------------------

@@ -41,7 +41,10 @@ import Nix.ErrorText (codeLines, lineNumberWidth)
 import Nix.Eval (NixValue (..), currentSystemStr, emptyContext, unrestrictedPolicy)
 import Nix.Eval.CEnv (cenvNameTable)
 import Nix.Eval.IO (newEvalStateWith)
+import Nix.Eval.Policy (EvalPolicy (..))
+import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
+import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), impureOnlyGlobalNames, resolveVars, staticGlobalNames)
 import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
@@ -2000,6 +2003,13 @@ testStaticGlobalsSync = do
       runTest "pure evaluation drops upstream's impure-only constants" $
         assertEqual "impure-only" upstreamImpureOnlyNames impureOnlyGlobalNames
           `andThen` assertSameNames "pure scope" pureNames (rootScopeNames purePolicy),
+      runTestM "the fetch-tree feature adds upstream's fetchTree, interned before the other fetchers" $ do
+        let featured = unrestrictedPolicy {epExperimentalFeatures = parseFeatures "fetch-tree"}
+            fetchers = filter (`elem` ["fetchTree", "__fetchurl", "fetchGit"])
+        root <- rootEnvNames featured
+        pure $
+          assertSameNames "root env" (Set.insert "fetchTree" upstreamBaseEnvNames) root
+            `andThen` assertEqual "interned" (["__fetchurl", "fetchGit"], ["fetchTree", "__fetchurl", "fetchGit"]) (fetchers (startupSymbols unrestrictedPolicy), fetchers (startupSymbols featured)),
       runTest "the root env binds exactly those names" $
         assertSameNames "root env" upstreamBaseEnvNames unrestrictedRoot
           `andThen` assertSameNames "pure root env" pureNames pureRoot,

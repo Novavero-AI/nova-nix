@@ -200,6 +200,8 @@ import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
 import Nix.Fetch.Input (FetchedInput, Input, TarballUrl)
 import Nix.Fetch.WorkTree (WorkTreeFiles, WorkTreeNode)
+import Nix.Flake.Ref (FlakeRef)
+import Nix.Flake.Registry (RegistryUse)
 import Nix.Host (Host (..))
 import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
@@ -1894,6 +1896,11 @@ class (MonadCData m) => MonadEval m where
   -- input for an evaluation.
   inputTree :: Input -> m FetchedInput
 
+  -- | The flake a reference names once the flake registries that may be
+  -- used have been consulted ('Nix.Flake.Registry.lookupInRegistries'), and
+  -- a refusal where the reference is a flake ID that none of them maps.
+  registryFlake :: RegistryUse -> FlakeRef -> m FlakeRef
+
   -- | A URL's body, whole: a @file:@ URL's file as curl reads it under
   -- upstream's fetchers ('Nix.Fetch.FileUrl.fileUrlRead'), any other URL through the transfer
   -- layer every download goes through ("Nix.Http"), a transient failure
@@ -2238,6 +2245,7 @@ instance MonadEval PureEval where
   addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   inputTree _ = throwEvalError "fetching an input: not available in pure evaluation"
+  registryFlake _ _ = throwEvalError "flake registries: not available in pure evaluation"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in pure evaluation"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"

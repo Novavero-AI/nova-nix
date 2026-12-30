@@ -1075,7 +1075,7 @@ allowSpellings given = do
 -- | The store path a @flake:@ search path entry resolves to, as upstream's
 -- lookup path hook for the scheme resolves one: the entry's flake reference
 -- ('parseFlakeEntry'), looked up in the flake registries
--- ('lookupInRegistries'), and fetched into the store.  A tree the store
+-- ('registryFlake'), and fetched into the store.  A tree the store
 -- holds already under the input's NAR hash is taken with no fetch, and one
 -- that is fetched is held to it, as older upstream releases hold it and newer
 -- ones do not in a lookup; a path's hash is read and not held to, as those
@@ -1083,10 +1083,7 @@ allowSpellings given = do
 -- of it holds the flake.
 resolveFlakeEntry :: BS.ByteString -> EvalIO BS.ByteString
 resolveFlakeEntry ref = do
-  flakeRef <- parseFlakeEntry ref
-  registries <- flakeRegistries
-  ctx <- flakeInputContext
-  input <- flakeInput <$> either throwEvalError pure (lookupInRegistries ctx AllRegistries registries flakeRef)
+  input <- flakeInput <$> (parseFlakeEntry ref >>= registryFlake AllRegistries)
   shown <- inputUrlText input
   let fetching = addErrorTrace (fetchingInput shown)
   declared <- fetching (inputFeatureAttr inputNarHash input)
@@ -2056,6 +2053,11 @@ instance MonadEval EvalIO where
     fetchArchive ServedTree url name (holdToPin pin) >>= either (pure . Left) (\(storePath, _) -> Right storePath <$ allowPath storePath)
 
   inputTree input = rememberedInput input (fetchedTree input)
+
+  registryFlake use ref = do
+    registries <- flakeRegistries
+    ctx <- flakeInputContext
+    either throwEvalError pure (lookupInRegistries ctx use registries ref)
 
   fetchFileToStore url name pin = fetchAllowedFile Nothing heldToNothing url name (holdToPin pin)
 

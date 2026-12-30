@@ -393,6 +393,8 @@ read. So the two can differ:
 
 In the first case nova-nix gives a `rev` of zeros, the dirty warning and a
 `revCount` of 0, where upstream gives HEAD's revision and count.
+`builtins.fetchTree` of a work tree differs in the same cases: nova-nix gives a
+`dirtyRev` and no `rev` in the first.
 
 With `allow-dirty = false` nova-nix therefore refuses a tree of the first two
 rows, which upstream fetches, and fetches one of the third, which upstream
@@ -531,13 +533,13 @@ GitLab owner can be `%2F` in `access-tokens` too.
 
 ### What nova-nix does not implement
 
-- Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`, and
-  `builtins.fetchMercurial`.
+- Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`,
+  `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`.
 - The checks of a build's outputs ([Builds](#builds)).
 - Content-addressed and impure derivations (`__contentAddressed` and
   `__impure`), which are refused.
-- `lfs = true` in `builtins.fetchGit`, and its check of a commit's signature,
-  which are refused.
+- `lfs = true` in `builtins.fetchGit` and `builtins.fetchTree`, and their check
+  of a commit's signature, which are refused.
 - Builds on other machines (`builders`), and more than one build at a time in
   one command (`max-jobs`).
 - A sandbox on Windows for a process that cannot start a build as another
