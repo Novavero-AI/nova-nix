@@ -102,6 +102,7 @@ $ rm result
   command and flag.
 - [The store](../reference/store.md): where it is and how to set it up.
 - [Pin a package set in a project](../guides/use-in-a-project.md),
+  [build a project with a flake](../guides/flakes.md),
   [manage a profile](../guides/profiles.md),
   [use binary caches](../guides/binary-caches.md),
   [clean up the store](../guides/clean-up-store.md) and
