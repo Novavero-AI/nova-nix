@@ -221,6 +221,7 @@ library
     Nix.Fetch.Zip
     Nix.FileRead
     Nix.FileWrite
+    Nix.Flake.Archive
     Nix.Flake.Attribute
     Nix.Flake.Call
     Nix.Flake.Callable
@@ -813,6 +814,7 @@ test-suite nova-nix-test
     Test.FileRead
     Test.FileWrite
     Test.Flake
+    Test.FlakeArchive
     Test.FlakeCli
     Test.FlakeInstallable
     Test.FlakeLock

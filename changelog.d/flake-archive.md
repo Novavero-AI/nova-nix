@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Archive` gives what upstream's `flake prefetch` and `flake archive --json` print of the trees they put in the store.
