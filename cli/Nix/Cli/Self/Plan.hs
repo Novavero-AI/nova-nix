@@ -9,7 +9,6 @@ module Nix.Cli.Self.Plan
     Audience (..),
     StoreFate (..),
     Scope (..),
-    Asked (..),
 
     -- * The part that is root's on macOS
     StorePart (..),
@@ -119,25 +118,12 @@ storePartArguments part user =
 storePartFailed :: Int
 storePartFailed = 3
 
--- | What a command that installs or removes is asked for.
-data Asked
-  = ToInstall !Scope
-  | ToUninstall !Audience
-  deriving (Eq, Show)
-
--- | Why a command does not run on a POSIX system, by the name
--- @System.Info.os@ gives it.
-systemRefusal :: String -> Asked -> Maybe Text
-systemRefusal system asked = case asked of
-  _ | system `elem` ["linux", "darwin"] -> Nothing
-  ToInstall (WholeInstall EveryUser) -> instead "install does not install for every user" (posixScript <> " with --daemon")
-  ToUninstall EveryUser -> instead "uninstall does not remove the install for every user" (posixScriptUninstall <> " --daemon")
-  ToInstall StoreOnly -> instead installsHere (posixScript <> " with --store-only")
-  ToInstall (WholeInstall OneUser) -> instead installsHere posixScript
-  ToUninstall OneUser -> instead "uninstall does not remove an install on this system" posixScriptUninstall
-  where
-    installsHere = "install does not install on this system"
-    instead what script = Just ("nova-nix self " <> what <> " yet; run " <> script)
+-- | Why nova-nix does not install or remove itself or its daemon on a POSIX
+-- system, by the name @System.Info.os@ gives it.
+systemRefusal :: String -> Maybe Text
+systemRefusal system
+  | system `elem` ["linux", "darwin"] = Nothing
+  | otherwise = Just "nova-nix installs and removes itself and its daemon on Linux, macOS and Windows alone"
 
 -- | Whether a user other than root started this process with @sudo@, given
 -- @SUDO_UID@, which it sets to the id of who ran it.
@@ -248,10 +234,7 @@ scriptUninstall = "install.ps1 of https://github.com/Novavero-AI/install-nova-ni
 
 -- | The install script's uninstall of Linux and macOS.
 posixScriptUninstall :: Text
-posixScriptUninstall = posixScript <> " with --uninstall"
-
-posixScript :: Text
-posixScript = "install.sh of https://github.com/Novavero-AI/install-nova-nix"
+posixScriptUninstall = "install.sh of https://github.com/Novavero-AI/install-nova-nix with --uninstall"
 
 -- | Why the store of a POSIX machine is not one user's where there is an
 -- install for every user.

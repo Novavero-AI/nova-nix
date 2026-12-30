@@ -350,10 +350,10 @@ permissionBits = 0o7777
 -- The record
 -- ---------------------------------------------------------------------------
 
--- | The record's first line, and the line of each state, as the installer's
--- script reads them.
+-- | The record's first line, which is for a person who reads the file, and
+-- the line of each state.
 recordNote, convertingState, installedState, removingState :: ByteString
-recordNote = "/nix is root's for the nova-nix daemon; install.sh --uninstall --daemon gives it back"
+recordNote = "/nix is root's for the nova-nix daemon; nova-nix self uninstall --daemon gives it back"
 convertingState = "state=converting"
 installedState = "state=installed"
 removingState = "state=removing"

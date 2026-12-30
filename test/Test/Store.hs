@@ -3177,12 +3177,12 @@ testParseStorePath = do
 -- | Who a directory the store creates is open to, and when one already
 -- there may hold a store or lead to one ("Nix.Store.Access").  The SDDL
 -- each is created with on Windows is checked on every platform, and so
--- are the directories a store's open checks, install-nova-nix's rule
+-- are the directories a store's open checks, the rule
 -- over an owner and DACL, the security descriptor that rule reads, and
 -- the refusal's words.  On Windows a new store's directories, the
 -- parents made for them and a build directory are read back through the
 -- API: protected, with nothing inherited, and granting what
--- install-nova-nix grants on @C:\\nix@, with Users' entry on a parent
+-- a store's directories are granted, with Users' entry on a parent
 -- applying to it alone, or the user alone, so no entry names
 -- Authenticated Users or Everyone.  A
 -- store nova-nix made opens again, and one whose parent another account
@@ -3373,8 +3373,8 @@ testStoreAccessIO = do
           ("GENERIC_ALL", 0x10000000),
           ("GENERIC_WRITE", 0x40000000)
         ]
-      -- OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, as the installer and
-      -- nova-nix write their entries.
+      -- OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, as nova-nix writes its
+      -- entries.
       passedDownFlags = 0x3
       allowing rights sid = AllowEntry passedDownFlags rights <$> sidFromText sid
       installerEntries = [allowing fullControl someUser, allowing fullControl localSystem, allowing fullControl administrators, allowing readAndExecute users]
@@ -3773,8 +3773,8 @@ testStoreAccessIO = do
         property $
           QC.forAll (QC.oneof [genAltered, T.pack <$> QC.arbitrary]) $ \text ->
             maybe (QC.property True) (rendersIntended text) (sidFromText text),
-      -- Two parents are missing, as C:\nix is at a drive root without
-      -- the installer, and one is made below the other.
+      -- Two parents are missing, as C:\nix is at a drive root before
+      -- an install, and one is made below the other.
       onWindows "a new store's directories and the parents made for them carry a protected DACL with no entry for Authenticated Users or Everyone" $ \user ->
         fresh "new" $
           bracket (openStore testLogger (StoreDir (scratch "new" </> "nix" </> "store"))) closeStore $ \store -> do
@@ -3927,7 +3927,7 @@ testStoreAccessIO = do
           [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess), ("C:\\nix\\store\\.nova-nix", StateAccess)]
           (stateDirectories "C:\\nix\\store\\.nova-nix")
           `andThen` assertEqual "a store at a drive root" [("E:\\.nova-nix", StateAccess)] (stateDirectories "E:\\.nova-nix"),
-      decides "install-nova-nix's DACL, on a directory the user owns, is trusted with a store" (Just someUser) (Just installerEntries) accepted,
+      decides "an install's DACL, on a directory the user owns, is trusted with a store" (Just someUser) (Just installerEntries) accepted,
       decides "a directory Administrators own, as one an elevated shell makes is, is trusted" (Just administrators) (Just installerEntries) accepted,
       decides "a directory SYSTEM owns is trusted" (Just localSystem) (Just installerEntries) accepted,
       decides "a directory another account owns is refused, naming its owner" (Just otherUser) (Just installerEntries) (refusedAs (OwnedBy . Just <$> sidFromText otherUser)),
@@ -4132,7 +4132,7 @@ testStoreAccessIO = do
           owner <- sidFromText otherUser
           grantee <- sidFromText authenticatedUsers
           let refusal = distrustMessage "C:\\nix" "C:\\nix\\store"
-              advice = ", so the store in C:\\nix\\store cannot be trusted; move C:\\nix aside and let nova-nix or install-nova-nix create it"
+              advice = ", so the store in C:\\nix\\store cannot be trusted; move C:\\nix aside and let nova-nix create it"
           pure $
             assertEqual "another owner" ("C:\\nix belongs to S-1-5-21-1-2-3-1002, not to you, SYSTEM or Administrators" <> advice) (refusal (OwnedBy (Just owner)))
               `andThen` assertEqual "no owner" ("C:\\nix belongs to no one, not to you, SYSTEM or Administrators" <> advice) (refusal (OwnedBy Nothing))

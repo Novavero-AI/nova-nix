@@ -39,11 +39,11 @@ clients it admits and trusts, and what it does for them.
 
 ## Windows
 
-The store is `C:\nix\store`. The installer creates `C:\nix` so that only you,
-SYSTEM and Administrators can change it, and nova-nix creates a store directory
-with the same permissions. A `C:\nix` that nova-nix creates itself lets other
-users list it and nothing more; the installer accepts it and gives it its own
-permissions.
+The store is `C:\nix\store`. Installing nova-nix creates `C:\nix` so that only
+you, SYSTEM and Administrators can change it, and nova-nix creates a store
+directory with the same permissions. A `C:\nix` that nova-nix creates as it
+makes a store, where it is not installed, lets other users list it and nothing
+more; an install accepts it and gives it its own permissions.
 
 nova-nix refuses a store when the store directory, or a directory on the way to
 it below the drive root, is owned by another account or lets one change it. The
@@ -204,7 +204,8 @@ the store's drive: `C:` for the default store, or the drive of the directory
 ## Linux
 
 The store is `/nix/store`, which nova-nix creates when `/nix` is
-yours. Installing nova-nix gives you `/nix`. To set up `/nix` alone:
+yours. Installing nova-nix for yourself gives you `/nix`. An install for every
+user gives it to root and [the daemon](daemon.md). To set up `/nix` alone:
 
 ```sh
 nova-nix self install --store-only

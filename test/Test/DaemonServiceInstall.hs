@@ -312,7 +312,7 @@ pureTests =
                 "and it is what an install makes, in the same bytes"
                 (Right (Just (madeDirectorySddl RootAccess)))
                 (rootHandoverSddl toService (userMadeSecurity user users PoolAccess))
-              `andThen` assertEqual "a root install-nova-nix made, whose entry for Users is passed down to what it holds, has the entry already" (handoverResult toService OutsideStorePaths installersRoot) (handed installersRoot)
+              `andThen` assertEqual "a root an install made, whose entry for Users is passed down to what it holds, has the entry already" (handoverResult toService OutsideStorePaths installersRoot) (handed installersRoot)
               `andThen` assertEqual
                 "a root the service already holds is given it, and its owner and entries stay, and its descriptor names no owner"
                 (Right (Just ("D:P(A;OICI;0x1f01ff;;;" <> service <> ")(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)")))

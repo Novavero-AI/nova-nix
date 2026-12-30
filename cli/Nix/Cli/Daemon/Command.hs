@@ -27,7 +27,7 @@ import qualified Nix.Cli.Daemon.Posix as Posix
 import Nix.Cli.Daemon.Posix.Host (Host (..), Places (..))
 import Nix.Cli.Daemon.Posix.InstallPlan (installPlan, stepsAfterMaking)
 import Nix.Cli.Daemon.Posix.Plan (Caller (..), Step, describeStep, ownerAsked, planInstalled, planNotes, planSteps, refusalText, uninstallPlan)
-import Nix.Cli.Self.Plan (EncryptAsked (..), carryOnText, posixScriptUninstall, refusedWith, stoppedWith)
+import Nix.Cli.Self.Plan (EncryptAsked (..), carryOnText, refusedWith, stoppedWith, systemRefusal)
 import Nix.Cli.Self.Run (Ended (..), runSteps)
 import Nix.Store.Tree (removalFailureMessage)
 import qualified System.Directory as Dir
@@ -81,7 +81,7 @@ posixUninstall = Just uninstall
 
 install :: Maybe Word32 -> Changes -> IO (Either Text (Maybe Text, [FilePath])) -> Output -> IO (Either Text ())
 install named changes readSettings output
-  | os `notElem` servedSystems = pure (Left "this system is not served yet")
+  | Just why <- systemRefusal os = pure (Left why)
   | otherwise = asked "install" named changes $ \owner -> do
       program <- getExecutablePath >>= Dir.canonicalizePath
       asTheService
@@ -114,7 +114,7 @@ install named changes readSettings output
 
 uninstall :: Maybe Word32 -> Changes -> Output -> IO (Either Text ())
 uninstall named changes output
-  | os `notElem` servedSystems = pure (Left ("this system is not served yet; run " <> posixScriptUninstall <> " --daemon"))
+  | Just why <- systemRefusal os = pure (Left why)
   | otherwise = asked "uninstall" named changes $ \owner -> do
       found <- Posix.lookAt machine owner
       case first (refusedWith refusalText) (uninstallPlan found) of
@@ -164,9 +164,5 @@ doAll output describing perform steps = do
 -- | A step of the daemon's, as the system of the machine says it.
 describe :: Places -> Step -> Text
 describe = describeStep . hostConvention . placeHost
-
--- | The systems the @daemon@ commands serve, as 'os' names them.
-servedSystems :: [String]
-servedSystems = ["linux", "darwin"]
 
 #endif

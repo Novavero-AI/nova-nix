@@ -75,12 +75,11 @@ which its entries do not inherit.
 Users can list a parent because the C runtime that GNU bash, make and gcc link
 against finds a directory for `stat` by listing the directory above it. A build
 that resolves a path below `C:\nix` therefore needs to list `C:\nix`.
-[install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme)
-gives `C:\nix` the store's list.
+`nova-nix self install` gives `C:\nix` the store's list.
 
 A directory that already exists keeps the list it has, and is used only when no
-account but the user, SYSTEM and Administrators can change it. Where the
-installer never ran, another user can make `C:\nix` first, and as its owner
+account but the user, SYSTEM and Administrators can change it. Where
+nova-nix is not installed, another user can make `C:\nix` first, and as its owner
 move the store aside and put a store and database of their own in its place.
 
 A lock can be taken through a handle opened only to read. So a lock file is
@@ -708,6 +707,8 @@ from the spellings above. The rest is checked on Windows itself, where CI:
   Manager
 - installs it as the service `daemon install` registers, checks the build
   accounts it makes, and uninstalls it
+- installs, upgrades and uninstalls nova-nix with its `self` commands, for one
+  user and for every user, and sets up a store on a volume mounted at `C:\nix`
 - has a standard user read the store, add to it, substitute into it and build
   GNU Hello through the service, with Developer Mode off, both as a user the
   service trusts and as one it does not

@@ -45,12 +45,10 @@
 -- directory holds.  nova-nix sets that protected DACL on each store directory
 -- it creates, since a store can be wherever @--store@ names.  A build
 -- directory grants full control to that user alone.  The user is the process
--- token's, and the owner stays the token's default.  install-nova-nix's
--- @install.ps1@ gives @C:\\nix@ a protected DACL that grants the same
--- accounts the same rights, inherited by what the directory holds
--- (ContainerInherit and ObjectInherit), and writes it again on a @C:\\nix@
--- whose DACL differs, once it has checked that no account but those owns or
--- can change what the directory holds.
+-- token's, and the owner stays the token's default.  @nova-nix self install@
+-- gives @C:\\nix@ the same DACL ('protectOwnStoreRoot'), and writes it again
+-- on a @C:\\nix@ whose DACL differs, once it has checked that no account but
+-- those owns or can change what the directory holds.
 --
 -- == Build accounts
 --
@@ -125,9 +123,9 @@
 -- change it: one of them owns it, it has a DACL, and no allow entry of
 -- any kind grants another account a right that changes it, an
 -- inherit-only entry, which grants nothing on the directory itself,
--- included.  That is install-nova-nix's rule for @C:\\nix@ and what it
--- holds.  A drive root lets every signed-in user create a folder in it,
--- so where the installer never ran another user can make @C:\\nix@
+-- included.  An install holds @C:\\nix@ and what is in it to the same
+-- rule.  A drive root lets every signed-in user create a folder in it,
+-- so where nova-nix is not installed another user can make @C:\\nix@
 -- first, and as its owner give themselves the right to delete what it
 -- holds, move the store aside and put a store and database of their own
 -- in its place.
@@ -1544,10 +1542,10 @@ data Distrust
 
 -- | Why a directory with the owner and DACL given, of the access given,
 -- cannot be trusted with a store for the accounts given, or 'Nothing'
--- when it can: install-nova-nix's rule, which the module header gives,
--- with the service in the user's place.  One grant to another account
--- is trusted, on the store's directory alone: the build accounts'
--- group's, and the capability's of the containers builds run in
+-- when it can: the rule the module header gives, with the service in the
+-- user's place.  One grant to another account is trusted, on the store's
+-- directory alone: the build accounts' group's, and the capability's of
+-- the containers builds run in
 -- ('storeCapability'), to create entries in it and nothing more, applying
 -- to the directory itself and passed to nothing it holds, as 'accessSddl'
 -- writes it.  Of the entries that fail the rule, the first is named.
@@ -1672,11 +1670,10 @@ passingDown :: Word8
 passingDown = 0x1 .|. 0x2 .|. 0x8
 
 -- | The refusal of a store, given its directory second, for a directory
--- on the way to it, given first, that cannot be trusted with it, in
--- install-nova-nix's words where it has them.  A directory that the service
--- ('novaNixServiceSid') owns or may change is the service's store, or on the
--- way to it, and is never to be moved aside: the message says how to use the
--- store and how to take it back.
+-- on the way to it, given first, that cannot be trusted with it.  A
+-- directory that the service ('novaNixServiceSid') owns or may change is the
+-- service's store, or on the way to it, and is never to be moved aside: the
+-- message says how to use the store and how to take it back.
 distrustMessage :: FilePath -> FilePath -> Distrust -> String
 distrustMessage dir store reason
   | keptByService reason =
@@ -1692,7 +1689,7 @@ distrustMessage dir store reason
     -- A volume's root cannot be moved aside.
     advice = case reason of
       VolumeDistrust _ _ -> "let no account but you, SYSTEM and Administrators own or change the volume's root"
-      _ -> "move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
+      _ -> "move " <> dir <> " aside and let nova-nix create it"
 
 -- | The refusal of a single-user store whose directory carries a build
 -- accounts' group's entry, as the directory of a store the service keeps
@@ -1770,10 +1767,9 @@ distrustWhy trusted reason = case reason of
   OwnerNotLimited -> "leaves its owner the right to change its access list, as no entry for OWNER RIGHTS that applies to it grants read control alone"
   NotValidPathList -> "has an access list that is not the protected one a registered path's node is given"
 
--- | The rights that let an account change a directory, install-nova-nix's
--- write rights (winnt.h).  The generic two are among them because an
--- inherit-only entry can hold them in place of the rights they map to
--- once inherited.
+-- | The rights that let an account change a directory (winnt.h).  The
+-- generic two are among them because an inherit-only entry can hold them in
+-- place of the rights they map to once inherited.
 changeRights :: Word32
 changeRights = foldl' (.|.) 0 (map fst changeRightNames)
 
@@ -2523,9 +2519,9 @@ data HandoverLayout = HandoverLayout
 
 -- | The layout of the handover of the store whose directory is given, in
 -- full: its root is the store directory's parent, @C:\\nix@ for the
--- default store, which the installer and nova-nix make for the store and
--- is the store's own, and the store directory itself where that parent
--- is the drive's root, which is no directory to hand over.  'Nothing' for
+-- default store, which nova-nix makes for the store and is the store's own,
+-- and the store directory itself where that parent is the drive's root,
+-- which is no directory to hand over.  'Nothing' for
 -- a path with no directory below the drive's root, the drive's root
 -- itself.  It follows Windows' path rules on every platform.
 handoverLayout :: FilePath -> Maybe HandoverLayout
@@ -5924,11 +5920,10 @@ wideHighDigits = 4
 -- DACL (@D:P@) of allow entries.  'StateAccess' grants full control to
 -- the service, SYSTEM and Administrators and read and execute to Users,
 -- in that order, naming the service once when it is SYSTEM itself, each
--- inherited by files and directories below (@OICI@), as install-nova-nix
--- grants them on @C:\\nix@.  'StoreAccess' grants the same where the
--- accounts have no build accounts' group, so a single-user store is as it
--- always was.  Where they have one, each of those entries applies to the
--- store's directory alone, so what a build makes there takes its token's
+-- inherited by files and directories below (@OICI@).  'StoreAccess' grants
+-- the same where the accounts have no build accounts' group, as in a
+-- single-user store.  Where they have one, each of those entries applies to
+-- the store's directory alone, so what a build makes there takes its token's
 -- own default DACL rather than one passed down, and the group, and the
 -- capability the container of every build holds ('storeCapability'), each
 -- get the right to create files and directories there and nothing else, and
@@ -6118,9 +6113,8 @@ accessGrants accounts access = case access of
 rootListing :: Grant
 rootListing = Grant ItselfAlone readAndExecute usersSid
 
--- | The accounts the installer trusts with a store, the service in the
--- user's place: the service, named once when it is SYSTEM itself,
--- SYSTEM and Administrators.
+-- | The accounts trusted with a store that the service keeps: the service,
+-- named once when it is SYSTEM itself, SYSTEM and Administrators.
 trustedAccounts :: StoreAccounts -> [Sid]
 trustedAccounts = trustedSids . saService
 
@@ -6130,10 +6124,9 @@ trustedSids :: Sid -> [Sid]
 trustedSids service = [service | service /= localSystemSid] <> [localSystemSid, administratorsSid]
 
 -- | An allow entry (@A@) in SDDL, its flags @OICI@ when it is passed
--- down, the installer's @ContainerInherit, ObjectInherit@ with no
--- propagation flags, and none when it applies to the directory itself
--- alone.  Its object and inherited-object type fields stay empty: they
--- apply to directory-service objects, not to files.
+-- down, and none when it applies to the directory itself alone.  Its object
+-- and inherited-object type fields stay empty: they apply to
+-- directory-service objects, not to files.
 grantSddl :: Grant -> Text
 grantSddl (Grant inheritance rights sid) = "(A;" <> flags <> ";0x" <> T.pack (showHex rights "") <> ";;;" <> sidText sid <> ")"
   where
@@ -6157,8 +6150,7 @@ inheritanceFlags inheritance = case inheritance of
   ItselfAlone -> 0
 
 -- | SDDL's DACL (@D:@), protected (@P@): it takes no entry from the
--- parent, as the installer's @SetAccessRuleProtection($true, $false)@
--- makes its own.
+-- parent.
 protectedDacl :: Text
 protectedDacl = "D:P"
 
@@ -6205,7 +6197,7 @@ fileGenericRead = 0x120089
 readAndExecute :: Word32
 readAndExecute = 0x1200A9
 
--- | SYSTEM, the installer's @LocalSystemSid@.
+-- | SYSTEM.
 localSystemSid :: Sid
 localSystemSid = Sid "S-1-5-18"
 
@@ -6324,12 +6316,11 @@ buildersGroupName = "nixbld"
 fixedOutputGroupName :: String
 fixedOutputGroupName = "nixfod"
 
--- | The local Administrators group, the installer's
--- @BuiltinAdministratorsSid@.
+-- | The local Administrators group.
 administratorsSid :: Sid
 administratorsSid = Sid "S-1-5-32-544"
 
--- | The local Users group, the installer's @BuiltinUsersSid@.
+-- | The local Users group.
 usersSid :: Sid
 usersSid = Sid "S-1-5-32-545"
 

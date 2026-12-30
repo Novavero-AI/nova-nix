@@ -92,8 +92,10 @@ after a collection.
 
 ## The Linux service
 
-`nova-nix daemon install`, run as root, sets up the daemon for every user: the
-build users `nixbld1` to `nixbld32` in the group `nixbld`, a store that root and
+[`nova-nix self install --daemon`](../guides/install-by-hand.md#macos-and-linux)
+installs nova-nix for every user, and sets up and starts this service.
+`nova-nix daemon install`, run as root, sets up the service alone: the build
+users `nixbld1` to `nixbld32` in the group `nixbld`, a store that root and
 they alone write, and the systemd service `nova-nix-daemon`. It enables the
 service and does not start it:
 
@@ -108,8 +110,9 @@ user whose store in `/nix` the install may take for root.
 
 ## The macOS service
 
-`sudo nova-nix daemon install` does on macOS what it does on Linux, with the
-build users `_nixbld1` to `_nixbld32` and these parts:
+`nova-nix self install --daemon` and `sudo nova-nix daemon install` do on macOS
+what they do on Linux, with the build users `_nixbld1` to `_nixbld32` and these
+parts:
 
 | Part | Value |
 | --- | --- |
@@ -117,7 +120,7 @@ build users `_nixbld1` to `_nixbld32` and these parts:
 | Script | `/Library/Application Support/nova-nix/nova-nix-daemon`, which waits for the program and runs it |
 | Log | `/var/log/nova-nix-daemon.log` |
 
-It writes and enables the job and does not load it:
+`daemon install` writes and enables the job and does not load it:
 
 ```console
 $ sudo nova-nix daemon install --owner "$(id -u)"
@@ -130,7 +133,9 @@ a new `bootstrap`.
 
 ## The Windows service
 
-`nova-nix daemon install` registers the service `nova-nix`:
+[`nova-nix self install --daemon`](../guides/install-by-hand.md#windows)
+installs nova-nix for every user with this service.
+`nova-nix daemon install` registers the service alone, as `nova-nix`:
 
 | Part | Value |
 | --- | --- |

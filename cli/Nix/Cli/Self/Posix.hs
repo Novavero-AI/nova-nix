@@ -183,11 +183,11 @@ asRoot common command arguments =
 runStorePart :: CommonPlaces -> StorePart -> IO (Either Text ())
 runStorePart common part = runAsRoot common (storePartArguments part (fromIntegral (placeUser common)))
 
--- | Have the program do its part as root, through @sudo@ where the user is
--- another, given the arguments, and say why it was not done.  Where @sudo@ did
--- not run it, the answer is the command for a person to run as root another
--- way.  It does not say where the program is, since a release that an upgrade
--- or the installer unpacked goes once it ends.
+-- | Have the program do its part as root, through @sudo@, given the
+-- arguments, and say why it was not done.  Where @sudo@ did not run it, the
+-- answer is the command for a person to run as root another way.  It does not
+-- say where the program is, since a release that an upgrade or the installer
+-- unpacked goes once it ends.
 runAsRoot :: CommonPlaces -> [String] -> IO (Either Text ())
 runAsRoot common arguments = do
   ran <- attempt (placeRun common "/usr/bin/sudo" (["--set-home", "--", placeProgram common] <> arguments))

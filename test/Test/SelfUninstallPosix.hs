@@ -15,7 +15,7 @@ where
 import qualified Data.ByteString as BS
 import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
-import Nix.Cli.Self.Plan (Asked (..), Audience (..), Place (..), SelfPlan (..), StoreFate (..), systemRefusal)
+import Nix.Cli.Self.Plan (Place (..), SelfPlan (..), StoreFate (..))
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), Written (..), ZshReads (..), installerLine, installerLines, startupFiles, strayLines, withoutInstallerLines)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
@@ -208,11 +208,6 @@ testSelfUninstallPosix = do
             lists wording = [selfQuestion wording, selfNotes wording, selfFinished wording, selfNothing wording]
          in assertEqual "said" (replicate 4 True) (map (elem "x") (said installed {foundStartupNotes = ["x"]})),
       runTestM "a run cut short and run again ends where a whole one does" (quickly prop_runAgainEndsTheSame),
-      runTest "Linux and macOS, for one user" $
-        assertEqual
-          "refused"
-          [False, False, False, True, True]
-          (map (/= Nothing) [systemRefusal system (ToUninstall audience) | (system, audience) <- [("linux", OneUser), ("linux", EveryUser), ("darwin", OneUser), ("freebsd", OneUser), ("freebsd", EveryUser)]]),
       runTest "what an install's folder is" $
         assertEqual
           "places"
