@@ -553,6 +553,18 @@ An input with a relative path, such as `path:./sub`, is shown as updated only
 where its path changed. Upstream also shows it as updated from its path to the
 same path, whenever it is locked anew and another input changed.
 
+As in upstream, an entry is locked once for each path of inputs that leads to
+it, so locking does not end over a `flake.lock` of 40 entries that each lead to
+the next one twice.
+
+An input's input that a flake gave a relative path, as with
+`inputs.a.inputs.b.url = "path:./near"`, is locked again from the `flake.nix` of
+`a` once the flake gives it no more. Upstream keeps `./near` and writes that it
+starts at `a`, which has no such directory, so what it locks does not evaluate.
+In the same way, a relative input that comes from the lock file of an input is
+read from the flake that has it. Upstream looks for it in the input whose lock
+file it is, and fails to lock where that has no such directory.
+
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`,
