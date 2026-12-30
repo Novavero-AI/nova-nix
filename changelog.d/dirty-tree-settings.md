@@ -1,0 +1,2 @@
+- **`allow-dirty` and `warn-dirty` are read.** A local Git repository that `builtins.fetchGit` reads where it is may hold changes no commit has. `warn-dirty = false` in `nix.conf` silences the warning about it, and `allow-dirty = false` makes the fetch fail.
+- **Library API:** `EvalPolicy` gains `epDirtyTrees`, a `DirtyTrees` of `Nix.Eval.Policy`. `NixConfig` gains `ncAllowDirty` and `ncWarnDirty`, of which `Nix.Config.dirtyTrees` makes one.

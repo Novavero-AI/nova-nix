@@ -1179,6 +1179,7 @@ evalPolicyFor opts config =
       epAllowedUris = ncAllowedUris config,
       epTraceVerbose = optTraceVerbose opts || ncTraceVerbose config,
       epImportFromDerivation = importFromDerivationFor opts config,
+      epDirtyTrees = Config.dirtyTrees config,
       epExperimentalFeatures = ncExperimentalFeatures config
     }
 

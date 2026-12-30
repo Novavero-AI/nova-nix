@@ -3365,6 +3365,11 @@ git init --quiet "$fixture/nocommit"
 readTree='r: builtins.toJSON [ r.rev r.shortRev r.revCount r.lastModified (r.dirtyRev or null) (r.dirtyShortRev or null) r.narHash (builtins.mapAttrs (name: type: builtins.readFile (r.outPath + "/${name}")) (builtins.readDir r.outPath)) ]'
 withNovaStore check "fetchGit of a dirty work tree" "($readTree) (builtins.fetchGit \"$fixture/dirty\")"
 withNovaStore check "fetchGit of a clean work tree beside an untracked file" "($readTree) (builtins.fetchGit \"$fixture/clean\")"
+# warn-dirty silences the warning, and allow-dirty fails the fetch in its
+# words, of a dirty tree alone.
+withConfig "warn-dirty = false" withNovaStore check "fetchGit of a dirty work tree with warn-dirty off" "($readTree) (builtins.fetchGit \"$fixture/dirty\")"
+withConfig "allow-dirty = false" withNovaStore refused "fetchGit of a dirty work tree with allow-dirty off" "(builtins.fetchGit \"$fixture/dirty\").rev"
+withConfig "allow-dirty = false" withNovaStore check "fetchGit of a clean work tree with allow-dirty off" "($readTree) (builtins.fetchGit \"$fixture/clean\")"
 withNovaStore check "fetchGit of a repository with no commit" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
 printf 'foo\n' >"$fixture/nocommit/x"
 withNovaStore check "fetchGit of a repository with no commit beside an untracked file" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"

@@ -182,7 +182,7 @@ import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, e
 import Nix.Eval.EvalFormals (FormalDefault (..), hasDefault, lambdaNameText)
 import Nix.Eval.Operator (ValueOp (..), addToFloat, addToInteger, assertEqual, evalBinary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual, updateLeftLine, updateOperand, updateRightLine)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
-import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
+import Nix.Eval.Policy (DirtyTrees (..), PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (Forcing (..), PrintOptions (..), XmlLocations (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), contextRefusalMessage, contextRefusalTraces, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), inDerivationWrapper, lookupPos, noPos, printPos)
@@ -5211,7 +5211,8 @@ submodulePlace clone path = do
 -- HEAD commit holds ('copyWorkTreeToStore').  A tree whose index differs
 -- from that commit's tree, or whose files differ from the index, is
 -- dirty, as upstream's git library decides it for a status
--- ('workTreeStatus'), and warned of: it has no revision, and names the
+-- ('workTreeStatus'), and warned of or refused as the policy has it
+-- ('heedDirtyTree'): it has no revision, and names the
 -- commit, when there is one, only as it is dirty ('dirtyRevisions').  Its
 -- @lastModified@ is the commit's, or 0 while HEAD names none, and so is a
 -- clean one's @revCount@ unless the fetch is shallow; a dirty one counts
@@ -5221,10 +5222,8 @@ fetchWorkTree :: (MonadEval m) => FetchGitArgs -> Text -> m (FetchCache, Fetched
 fetchWorkTree args path = do
   headRev <- workTreeHead path
   (dirty, files) <- workTreeStatus path headRev
+  when dirty (heedDirtyTree path)
   let state = if dirty then DirtyWorkTree headRev else CleanWorkTree
-  case state of
-    DirtyWorkTree _ -> warnMessage ("Git tree '" <> path <> "' is dirty")
-    CleanWorkTree -> pure ()
   lastModified <- maybe (pure 0) (commitTime (workTreeSite path)) headRev
   revCount <- case (state, headRev) of
     (CleanWorkTree, Just commit) | not (fgaShallow args) -> gitDecimal (workTreeSite path) ["rev-list", "--count", commit]
@@ -5241,6 +5240,18 @@ fetchWorkTree args path = do
             fcNarHash = bytesToBase64 narHash
           }
   pure (fields, WorkTree state)
+
+-- | Say what the policy has a fetch say of a dirty work tree at a path:
+-- upstream's words, as a failure or as a warning, or nothing.
+heedDirtyTree :: (MonadEval m) => Text -> m ()
+heedDirtyTree path = do
+  policy <- evalPolicy
+  case epDirtyTrees policy of
+    RefuseDirtyTrees -> throwEvalError isDirty
+    WarnOfDirtyTrees -> warnMessage isDirty
+    AllowDirtyTrees -> pure ()
+  where
+    isDirty = "Git tree '" <> path <> "' is dirty"
 
 -- | Whether a work tree is dirty, and what of it a fetch reads, as
 -- upstream's git library decides both for a status: the index held
