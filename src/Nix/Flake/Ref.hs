@@ -24,6 +24,7 @@ module Nix.Flake.Ref
     inputFlakeRefFromAttrs,
     flakeRefAttrs,
     flakeRefToString,
+    canonicalFlakeRef,
 
     -- * How a reference is spelled
     RefSpelling (..),
@@ -55,7 +56,7 @@ import Nix.Eval.Policy (PathRules (..), isDriveBytes)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeStrAttr)
 import Nix.Fetch.FileUrl (isNetworkPath)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputToUrlString)
-import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), bytesToTextLossy, decodeQuery, emptyAuthority, isAbsoluteHostPath, parseUrl, pathToUrlPath, percentDecode, refuse, runChecked)
+import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), bytesToTextLossy, decodeQuery, emptyAuthority, isAbsoluteHostPath, parseUrl, pathToUrlPath, percentDecode, refuse, renderUrl, runChecked)
 
 -- | A flake reference: the input that fetches the flake's tree, and the
 -- directory in it that holds @flake.nix@, empty for its root.
@@ -265,6 +266,26 @@ flakeRefAttrs (FlakeRef input subdir)
 flakeRefToString :: InputContext -> FlakeRef -> Checked ByteString
 flakeRefToString ctx (FlakeRef input subdir) =
   inputToUrlString ctx [(dirParam, subdir) | not (BS.null subdir)] input
+
+-- | A reference as two are compared to tell whether a flake still gives the
+-- one an entry of its lock file was made from: its URL, where it has one, as
+-- it is written back from being read, and without a @dir@ parameter that says
+-- what the reference's subdirectory does, which older versions of upstream
+-- left there.
+canonicalFlakeRef :: FlakeRef -> FlakeRef
+canonicalFlakeRef ref@(FlakeRef input subdir) = case Map.lookup urlKey (inputAttrs input) of
+  Just (AttrString url)
+    | (Right parsed, _) <- runChecked (parseUrl Lenient url) ->
+        ref {flakeInput = input {inputAttrs = Map.insert urlKey (AttrString (renderUrl parsed {urlQuery = withoutDir (urlQuery parsed)})) (inputAttrs input)}}
+  _ -> ref
+  where
+    withoutDir query
+      | not (BS.null subdir) && Map.lookup dirParam query == Just subdir = Map.delete dirParam query
+      | otherwise = query
+
+-- | The attribute holding an input's URL.
+urlKey :: Text
+urlKey = "url"
 
 -- | The attribute naming a flake's subdirectory.
 dirKey :: Text

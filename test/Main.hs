@@ -428,6 +428,7 @@ import Test.FileRead (testFileRead)
 import Test.FileWrite (testFileWrite)
 import Test.Flake (testCallFlake, testFlakeFiles)
 import Test.FlakeLock (testLockFileChanges, testLockFileInputs, testLockFileReading, testLockFileWriting)
+import Test.FlakeLocking (testLockWalk)
 import Test.FlakeOutputs (testFlakeCheck, testFlakeShow)
 import Test.FlakeTarget (testFlakeAttributes, testFlakeDirectories, testSuggestions)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
@@ -957,6 +958,7 @@ runSuite = do
           testLockFileWriting,
           testLockFileInputs,
           testLockFileChanges,
+          testLockWalk,
           testTarReader,
           testTarSink,
           testTarTimes,

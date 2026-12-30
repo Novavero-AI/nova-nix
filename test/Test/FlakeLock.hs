@@ -5,6 +5,10 @@ module Test.FlakeLock
     testLockFileWriting,
     testLockFileInputs,
     testLockFileChanges,
+
+    -- * Generated lock files
+    genLockFile,
+    genPath,
   )
 where
 
@@ -353,19 +357,27 @@ relativeGraph =
 -- | A graph of a few nodes, which inputs share and which may lead back to
 -- one another, but never to the root.
 genGraph :: QC.Gen (Graph Int)
-genGraph = do
+genGraph = genGraphOf 4 genName (LockedNode <$> genLocked <*> genOriginal <*> QC.arbitrary <*> QC.oneof [pure Nothing, Just <$> genPath genName] <*> pure Map.empty)
+
+-- | Such a graph, given how many inputs a node has at most, what they are
+-- called, and what a node is but for its inputs.
+genGraphOf :: Int -> QC.Gen InputName -> QC.Gen (LockedNode Int) -> QC.Gen (Graph Int)
+genGraphOf most named bare = do
   size <- QC.chooseInt (0, 6)
-  let inputs = Map.fromList <$> (QC.chooseInt (0, 4) >>= (`QC.vectorOf` ((,) <$> genName <*> input)))
-      input = QC.oneof ([LeadsTo <$> QC.chooseInt (1, size) | size > 0] ++ [Follows <$> genPath])
-      node = LockedNode <$> genLocked <*> genOriginal <*> QC.arbitrary <*> QC.oneof [pure Nothing, Just <$> genPath] <*> inputs
-  Graph <$> inputs <*> (Map.fromList . zip [1 ..] <$> QC.vectorOf size node)
+  let inputs = QC.chooseInt (0, most) >>= (`QC.vectorOf` ((,) <$> named <*> input))
+      input = QC.frequency ([(2, LeadsTo <$> QC.chooseInt (1, size)) | size > 0] ++ [(1, Follows <$> genPath named)])
+  Graph . Map.fromList <$> inputs <*> (Map.fromList . zip [1 ..] <$> QC.vectorOf size (with <$> bare <*> inputs))
+
+-- | The lock file of such a graph.
+genLockFile :: Int -> QC.Gen InputName -> QC.Gen (LockedNode Int) -> QC.Gen LockFile
+genLockFile most named bare = lockOf <$> genGraphOf most named bare
 
 -- | An input's name, of a few that make keys of one another, or any text.
 genName :: QC.Gen InputName
 genName = QC.frequency [(6, QC.elements ["a", "a_2", "a_2_2", "a_3", "b", "root", "root_2"]), (1, genText)]
 
-genPath :: QC.Gen InputPath
-genPath = InputPath <$> (QC.chooseInt (0, 3) >>= (`QC.vectorOf` genName))
+genPath :: QC.Gen InputName -> QC.Gen InputPath
+genPath named = InputPath <$> (QC.chooseInt (0, 3) >>= (`QC.vectorOf` named))
 
 -- | Text with characters JSON escapes, and some past ASCII.
 genText :: QC.Gen Text

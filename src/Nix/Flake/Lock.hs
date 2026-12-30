@@ -1,3 +1,5 @@
+{-# LANGUAGE DeriveFunctor #-}
+
 -- | A flake's lock file, @flake.lock@, as pure data: the graph of the
 -- flakes and trees its inputs lead to, each at the reference that names one
 -- tree for good.
@@ -35,6 +37,8 @@ module Nix.Flake.Lock
     FoundNode (..),
     findInput,
     checkFollows,
+    Listing,
+    inputsByPath,
 
     -- * What a lock file locks
     DirtyLocks (..),
@@ -121,7 +125,7 @@ data NodeInput node
     LeadsTo !node
   | -- | To wherever the input at a path leads.
     Follows !InputPath
-  deriving (Eq, Show)
+  deriving (Eq, Show, Functor)
 
 -- | The name a flake gives one of its inputs.
 type InputName = Text
@@ -130,6 +134,10 @@ type InputName = Text
 -- the ones before it lead to.  The empty path leads to the root.
 newtype InputPath = InputPath [InputName]
   deriving (Eq, Ord, Show)
+
+-- | The second path, taken from where the first leads.
+instance Semigroup InputPath where
+  InputPath names <> InputPath more = InputPath (names ++ more)
 
 -- | An input path as a message shows it, its names joined by slashes.  The
 -- names of a lock file are someone else's.
@@ -428,16 +436,19 @@ checkFollows lock = for_ (inputsByPath lock) $ \(path, input) -> case input of
     when (isNothing found) $
       Left ("input '" <> inputPathText path <> "' follows a non-existent input '" <> inputPathText target <> "'")
 
--- | Every input by its path, in the order of the paths, and the locked
--- reference of the node it leads to.  The inputs of a node are listed once,
--- under the first path that leads to it.  A path is made only where it is
--- looked at, since those of a file whose nodes lie deep are long.
-inputsByPath :: LockFile -> [(InputPath, NodeInput FlakeRef)]
+-- | Inputs by their paths, in the order of the paths.
+type Listing node = [(InputPath, NodeInput node)]
+
+-- | Every input by its path, in the order of the paths, and the node it leads
+-- to, with its key.  The inputs of a node are listed once, under the first
+-- path that leads to it.  A path is made only where it is looked at, since
+-- those of a file whose nodes lie deep are long.
+inputsByPath :: LockFile -> Listing (NodeKey, LockedNode NodeKey)
 inputsByPath lock = evalState (below [] (lockInputs lock)) Set.empty []
   where
     -- What comes before a list, given the names that lead to a node, the
     -- last first.
-    below :: [InputName] -> Map InputName (NodeInput NodeKey) -> State (Set NodeKey) ([(InputPath, NodeInput FlakeRef)] -> [(InputPath, NodeInput FlakeRef)])
+    below :: [InputName] -> Map InputName (NodeInput NodeKey) -> State (Set NodeKey) (Listing (NodeKey, LockedNode NodeKey) -> Listing (NodeKey, LockedNode NodeKey))
     below names inputs = foldr (.) id <$> traverse (\(name, input) -> listed (name : names) input) (Map.toList inputs)
     listed names input = case input of
       Follows target -> pure ((path, Follows target) :)
@@ -446,7 +457,7 @@ inputsByPath lock = evalState (below [] (lockInputs lock)) Set.empty []
         Just node -> do
           met <- state (\keys -> (Set.member key keys, Set.insert key keys))
           rest <- if met then pure id else below names (nodeInputs node)
-          pure (((path, LeadsTo (nodeLocked node)) :) . rest)
+          pure (((path, LeadsTo (key, node)) :) . rest)
       where
         path = InputPath (reverse names)
 
@@ -481,7 +492,7 @@ data Change
 
 -- | What became of the inputs that are not the same in two lists of them,
 -- each in the order of their paths.
-changes :: [(InputPath, NodeInput FlakeRef)] -> [(InputPath, NodeInput FlakeRef)] -> [(InputPath, Change)]
+changes :: Listing FlakeRef -> Listing FlakeRef -> [(InputPath, Change)]
 changes before after = case (before, after) of
   ([], _) -> [(path, Added input) | (path, input) <- after]
   (_, []) -> [(path, Removed) | (path, _) <- before]
@@ -499,8 +510,9 @@ changes before after = case (before, after) of
 -- parent, or whether it is a flake, so two files that are not equal may show
 -- no change.
 lockFileDiff :: InputContext -> LockFile -> LockFile -> Checked Text
-lockFileDiff ctx old new = T.concat <$> traverse shownChange (changes (inputsByPath old) (inputsByPath new))
+lockFileDiff ctx old new = T.concat <$> traverse shownChange (changes (lockedByPath old) (lockedByPath new))
   where
+    lockedByPath lock = [(path, nodeLocked . snd <$> input) | (path, input) <- inputsByPath lock]
     shownChange (path, change) = case change of
       Added input -> do
         shown <- shownInput input

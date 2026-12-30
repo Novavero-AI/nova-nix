@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Lock.Walk` locks the inputs a flake declares over the lock file it has, given how a flake is fetched and read. `Nix.Flake.Lock` exports `inputsByPath` and `Listing`, and `Nix.Flake.Ref` `canonicalFlakeRef`.
