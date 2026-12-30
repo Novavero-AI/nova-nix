@@ -18,7 +18,7 @@ module Nix.Cli.Self.Posix.Volume
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, bracket, catch, finally, tryJust)
+import Control.Exception (IOException, bracket, catch, finally, throwIO, tryJust)
 import Control.Monad (filterM, guard, join, mfilter, unless, when)
 import Control.Monad.Except (ExceptT (..), catchError, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -80,7 +80,7 @@ import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (..), withFileLock)
 import System.FilePath (makeRelative, takeDirectory, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
-import System.IO.Error (isPermissionError)
+import System.IO.Error (isPermissionError, isResourceVanishedError)
 import qualified System.Posix.Files as Posix
 import System.Posix.IO (OpenMode (..), closeFd, defaultFileFlags, openFd)
 import qualified System.Posix.Temp as Temp
@@ -136,16 +136,19 @@ macSystem = systemAt "/"
 
 -- | Run a program with an environment that holds nothing of the caller's.
 -- Each program that is given input reads all of it before it prints, so
--- writing first cannot block.
+-- writing first cannot block.  One that ends before it has read its input
+-- says why in its exit code and its errors, so the write's own failure is
+-- dropped.
 runProgram :: FilePath -> [String] -> ByteString -> IO (ExitCode, ByteString)
 runProgram program arguments input =
   withCreateProcess spec $ \inward outward errors process -> do
-    for_ inward $ \handle -> BS.hPut handle input >> hClose handle
+    for_ inward $ \handle -> (BS.hPut handle input >> hClose handle) `catch` endedEarly
     -- Both are read at once, since a program may fill either.
     (complaint, printed) <- overlapped (written errors) (written outward)
     status <- Process.waitForProcess process
     pure (status, if status == ExitSuccess then printed else printed <> complaint)
   where
+    endedEarly failure = unless (isResourceVanishedError failure) (throwIO failure)
     written = maybe (pure BS.empty) BS.hGetContents
     spec =
       (Process.proc program arguments)

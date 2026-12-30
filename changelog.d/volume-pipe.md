@@ -1,0 +1,1 @@
+- **On macOS a failure to make or encrypt the store's volume says what the system's program said.** A program that ended before it read what nova-nix sent it, a passphrase or a line of `/etc/fstab`, was reported as a broken pipe in place of its own reason.
