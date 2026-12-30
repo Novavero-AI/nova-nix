@@ -32,10 +32,10 @@ module Nix.Fetch.Input
 
     -- * Attributes every input reads alike
     inputRev,
-    isNullRev,
     inputNarHash,
     narHashText,
     inputName,
+    inputLocked,
 
     -- * Final inputs
     isFinalInput,
@@ -60,7 +60,7 @@ import qualified Data.ByteString.Char8 as BC
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
 import Data.Foldable (foldlM)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
@@ -654,6 +654,26 @@ publicKeys attrs = do
       JsonString _ -> "string"
       JsonArray _ -> "array"
       JsonObject _ -> "object"
+
+-- | Whether an input names one tree for good, by its scheme's rule: a Git or
+-- Mercurial input by a revision, which for Git is not the null one, a
+-- forge's by a revision, its archive trusted to be the revision's, and a
+-- path, a tarball or a file by its NAR hash.  A flake ID names none.
+inputLocked :: FeatureSet -> Input -> Checked Bool
+inputLocked features (Input scheme attrs) = case scheme of
+  Just SchemeGit -> maybe False (not . isNullRev) <$> inputRev features attrs
+  Just SchemeMercurial -> hasRev
+  Just SchemeGitHub -> hasRev
+  Just SchemeGitLab -> hasRev
+  Just SchemeSourceHut -> hasRev
+  Just SchemePath -> hasNarHash
+  Just SchemeTarball -> hasNarHash
+  Just SchemeFile -> hasNarHash
+  Just SchemeIndirect -> pure False
+  Nothing -> pure False
+  where
+    hasRev = isJust <$> inputRev features attrs
+    hasNarHash = isJust <$> inputNarHash features attrs
 
 -- ---------------------------------------------------------------------------
 -- Final inputs

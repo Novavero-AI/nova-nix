@@ -58,7 +58,8 @@ import Nix.Eval.CThunk (cthunkNewBlackhole, cthunkPrimop, cthunkSetComputedAttrs
 import Nix.Eval.CanonPath (isDriveOn)
 import Nix.Eval.SourcePos (derivationWrapperOrigin)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
-import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
+import Nix.ExperimentalFeature (featureEnabled, fetchTreeFeature)
+import Nix.Expr.Resolve (fetchTreeGlobalName, impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Host (Host (..), currentHost)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
@@ -102,11 +103,14 @@ builtinEnv policy timestamp searchPaths = do
 
 -- | The names the root environment binds under a policy: upstream's base
 -- environment, which leaves out its @impureOnly@ constants under
--- @pure-eval@.  Source evaluated in 'builtinEnv' is bound against these.
+-- @pure-eval@, and holds @fetchTree@ only while its feature is on.  Source
+-- evaluated in 'builtinEnv' is bound against these.
 rootScopeNames :: EvalPolicy -> Set Text
-rootScopeNames policy
-  | epPureEval policy = staticGlobalNames `Set.difference` impureOnlyGlobalNames
-  | otherwise = staticGlobalNames
+rootScopeNames policy = featured (if epPureEval policy then staticGlobalNames `Set.difference` impureOnlyGlobalNames else staticGlobalNames)
+  where
+    featured
+      | featureEnabled fetchTreeFeature (epExperimentalFeatures policy) = Set.insert fetchTreeGlobalName
+      | otherwise = id
 
 -- | The value of a builtin function bound under its own name: the
 -- builtin's shared cell, so every environment 'builtinEnv' builds binds
@@ -136,7 +140,7 @@ builtinEnvWithScope base = newScopeEnv EnvRoot (Just base)
 builtinsAttrSet :: (MonadCData m) => EvalPolicy -> Int64 -> [Thunk] -> m AttrSet
 builtinsAttrSet policy timestamp searchPaths = do
   standard <- standardEntries policy timestamp searchPaths
-  functions <- sequenceA (Map.fromList [(builtinName builtin, builtinFunction builtin) | builtin <- listedBuiltins])
+  functions <- sequenceA (Map.fromList [(builtinName builtin, builtinFunction builtin) | builtin <- listedBuiltins (epExperimentalFeatures policy)])
   itself <- cthunkNewBlackhole
   set <- attrSetFromMap SetRoot (Map.insert "builtins" (Thunk itself) (Map.union functions standard))
   filled <- cthunkSetComputedAttrs itself (castPtr (unAttrSet set))

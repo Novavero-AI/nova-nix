@@ -118,6 +118,7 @@ module Test.Eval
     testForgeRules,
     testForgeFlakeIO,
     testLockedInputsIO,
+    testFetchTreeIO,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -238,6 +239,7 @@ import qualified Data.Text.IO as TIO
 import qualified Data.Text.Read as TR
 import qualified Data.Time.Clock as Clock
 import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
+import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Void (Void, absurd)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
@@ -11073,7 +11075,7 @@ testEvalFidelity = do
       runTest "toXML of builtins is too deep" $
         assertEvalError "toXML-builtins" "builtins.toXML builtins" "stack overflow; max-call-depth exceeded",
       runTest "every builtin builtins lists is in it" $
-        let missing = [n | n <- map builtinName listedBuiltins, evalNix ("builtins ? \"" <> n <> "\"") /= Right (VBool True)]
+        let missing = [n | n <- map builtinName (listedBuiltins (epExperimentalFeatures unrestrictedPolicy)), evalNix ("builtins ? \"" <> n <> "\"") /= Right (VBool True)]
          in if null missing then Pass else Fail ("not exposed: " <> T.intercalate ", " missing),
       runTest "every builtin is the one its name names" $
         let misnamed = [builtinName b | b <- [minBound .. maxBound], builtinNamed (builtinName b) /= Just b]
@@ -13505,6 +13507,78 @@ testLockedInputsIO = do
             pure (assertEqual "status" (Left 102) (Bifunctor.first failureStatus (void outcome)))
         ]
     _ -> sequence [runTest "the fixture has two commits" (Fail (T.pack (show commits)))]
+  forceRemoveIfExists root
+  pure results
+
+-- | The sets @builtins.fetchTree@ gives, of an input of each scheme that
+-- needs no server.
+testFetchTreeIO :: IO [Bool]
+testFetchTreeIO = do
+  putStrLn "eval/fetch-tree"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-fetch-tree"
+      storeDir = StoreDir (root </> "store")
+      policy = unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"}
+      repo = root </> "repo"
+      tree = root </> "tree"
+      quoted = nixQuotedPath . T.unpack . canonPathValue . T.pack
+      -- The set of a tree as JSON, but for where it is and its hash, which
+      -- are held to be the tree's own.
+      described argument = do
+        st <- newEvalStateWith testLogger policy [] (testSessionStore storeDir) storeDir root
+        evalNixIOIn st root $
+          "let t = builtins.fetchTree "
+            <> argument
+            <> "; in "
+            <> "assert t.narHash == (builtins.fetchTree { type = \"path\"; path = t.outPath; }).narHash; "
+            <> "builtins.toJSON (builtins.removeAttrs t [ \"outPath\" \"narHash\" ])"
+      gives label argument expected = runTestM label (assertEqual "set" (Right (mkStr expected)) <$> described argument)
+  forceRemoveIfExists root
+  createDirectoryIfMissing True tree
+  shas <- makeGitFixture repo [("a.txt", "one\n"), ("b.txt", "two\n")]
+  BS.writeFile (tree </> "f") "x"
+  traverse_ (`Dir.setModificationTime` posixSecondsToUTCTime 1600000000) [tree </> "f", tree]
+  results <- case shas of
+    [_, tip] -> do
+      tipTime <- fixtureGit repo ["show", "-s", "--format=%ct", T.unpack tip]
+      seconds <- either (ioError . userError) (pure . fst) (TR.decimal tipTime)
+      let date = T.pack (formatTime defaultTimeLocale "%Y%m%d%H%M%S" (posixSecondsToUTCTime (fromInteger seconds)))
+          modified = "\"lastModified\":" <> tipTime <> ",\"lastModifiedDate\":\"" <> date <> "\""
+          revision = "\"rev\":\"" <> tip <> "\""
+          short = "\"shortRev\":\"" <> T.take 7 tip <> "\",\"submodules\":false}"
+          gitUrl = bytesText (Url.renderUrl (Url.ParsedUrl "git+file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack repo))) Map.empty ""))
+          fileUrl = bytesText (Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack (tree </> "f")))) Map.empty ""))
+      sequence
+        [ gives "a path's set has the time of its newest node" ("{ type = \"path\"; path = " <> quoted tree <> "; }") "{\"lastModified\":1600000000,\"lastModifiedDate\":\"20200913122640\"}",
+          gives "a path's set has the revision it is given" ("{ type = \"path\"; path = " <> quoted tree <> "; rev = \"" <> tip <> "\"; revCount = 3; lastModified = 5; }") ("{\"lastModified\":5,\"lastModifiedDate\":\"19700101000005\"," <> revision <> ",\"revCount\":3,\"shortRev\":\"" <> T.take 7 tip <> "\"}"),
+          gives "a file's set has no time" ("{ type = \"file\"; url = " <> nixQuotedPath (T.unpack fileUrl) <> "; }") "{}",
+          gives "a Git input's set counts no revisions where it is shallow" ("{ type = \"git\"; url = " <> quoted repo <> "; }") ("{" <> modified <> "," <> revision <> "," <> short),
+          gives "a Git input's set counts them where it is not" ("\"" <> gitUrl <> "\"") ("{" <> modified <> "," <> revision <> ",\"revCount\":2," <> short),
+          runTestM "a dirty work tree's set has no revision, where fetchGit's has the null one" $ do
+            BS.writeFile (repo </> "a.txt") "changed\n"
+            ofTree <- described ("{ type = \"git\"; url = " <> quoted repo <> "; }")
+            ofGit <- evalNixIOStore storeDir root ("let t = builtins.fetchGit " <> quoted repo <> "; in builtins.toJSON [ t.rev t.shortRev t.revCount t.dirtyShortRev ]")
+            BS.writeFile (repo </> "a.txt") "one\n"
+            pure $
+              assertEqual "fetchTree" (Right (mkStr ("{\"dirtyRev\":\"" <> tip <> "-dirty\",\"dirtyShortRev\":\"" <> T.take 7 tip <> "-dirty\"," <> modified <> ",\"submodules\":false}"))) ofTree
+                `andThen` assertEqual "fetchGit" (Right (mkStr ("[\"" <> T.replicate 40 "0" <> "\",\"0000000\",0,\"" <> T.take 7 tip <> "-dirty\"]"))) ofGit,
+          runTestM "a dirty work tree is refused, or taken with a warning or without a word, as the policy has it, by its set and by its URL" $ do
+            let isDirty = "Git tree '" <> canonPathValue (T.pack repo) <> "' is dirty"
+                under dirtyTrees argument = do
+                  told <- newIORef []
+                  let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
+                  st <- newEvalStateWith logger policy {epDirtyTrees = dirtyTrees} [] (testSessionStore storeDir) storeDir root
+                  answer <- evalNixIOIn st root ("(builtins.fetchTree " <> argument <> ").dirtyRev")
+                  warnings <- filter ("warning: " `T.isPrefixOf`) <$> readIORef told
+                  pure (answer, warnings)
+                underEach argument = traverse (`under` argument) [RefuseDirtyTrees, WarnOfDirtyTrees, AllowDirtyTrees]
+                taken = Right (mkStr (tip <> "-dirty"))
+            BS.writeFile (repo </> "a.txt") "changed\n"
+            outcomes <- traverse underEach ["{ type = \"git\"; url = " <> quoted repo <> "; }", "\"" <> gitUrl <> "\""]
+            BS.writeFile (repo </> "a.txt") "one\n"
+            pure (assertEqual "outcomes" (replicate 2 [(Left isDirty, []), (taken, ["warning: " <> isDirty]), (taken, [])]) outcomes)
+        ]
+    _ -> sequence [runTest "the fixture has two commits" (Fail (T.pack (show shas)))]
   forceRemoveIfExists root
   pure results
 
@@ -17957,6 +18031,7 @@ instance MonadEval StubStoreEval where
   addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   inputTree = fetchGitTree
+  registryFlake _ _ = throwEvalError "flake registries: not available in the stub evaluator"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"

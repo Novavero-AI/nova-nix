@@ -4132,6 +4132,23 @@ if upstreamAtLeast 2.36.0; then
   noFeatures="experimental-features ="
   flakes="experimental-features = flakes"
   withConfig "$noFeatures" check "parseFlakeRef and flakeRefToString are builtins with no feature on" 'let v = [ (builtins ? parseFlakeRef) (builtins ? flakeRefToString) (builtins ? fetchTree) ]; in builtins.deepSeq v v'
+  # fetchTree needs a feature of its own, which flakes implies, and its name
+  # is interned before fetchFinalTree's only while it is on.  Its argument is
+  # refused before anything is fetched.
+  withConfig "experimental-features = fetch-tree" check "fetchTree is a builtin and a global under fetch-tree" 'let v = [ (builtins ? fetchTree) (builtins.typeOf fetchTree) ]; in builtins.deepSeq v v'
+  withConfig "$flakes" check "flakes turns fetch-tree on" 'builtins ? fetchTree'
+  withConfig "$noFeatures" refused "fetchTree is no global with no feature on" 'fetchTree { }'
+  withConfig "$flakes" refusedAtPosition "fetchTree's name precedes fetchFinalTree's" '({ }: null) { fetchFinalTree = 1; fetchTree = 2; }' "from call site"
+  withConfig "$flakes" refused "fetchTree needs a type" 'builtins.fetchTree { url = "https://example.org/r.git"; }'
+  withConfig "$flakes" refused "fetchTree takes no name" 'builtins.fetchTree { type = "git"; url = "https://example.org/r.git"; name = "r"; }'
+  withConfig "$flakes" refused "fetchTree takes no negative number" 'builtins.fetchTree { type = "git"; url = "https://example.org/r.git"; revCount = -1; }'
+  withConfig "$flakes" refused "fetchTree takes no list" 'builtins.fetchTree { type = "git"; url = "https://example.org/r.git"; rev = [ ]; }'
+  withConfig "$flakes" refused "fetchTree takes no relative path" 'builtins.fetchTree { type = "path"; path = "a"; }'
+  withConfig "$flakes" refused "fetchTree takes no final input" 'builtins.fetchTree { type = "path"; path = "/a"; __final = true; }'
+  withConfig "experimental-features = fetch-tree" refused "fetchTree of a string needs flakes" 'builtins.fetchTree "path:/a"'
+  withConfig "experimental-features = fetch-tree" refused "fetchTree of a path input needs flakes" 'builtins.fetchTree { type = "path"; path = "/a"; }'
+  withConfig "$flakes${newline}pure-eval = true" refused "fetchTree in pure mode of an input that names no tree for good" 'builtins.fetchTree "git+https://example.org/r.git"'
+  withConfig "$flakes${newline}restrict-eval = true" refused "fetchTree in restricted mode of a URL that is not allowed" 'builtins.fetchTree { type = "git"; url = "https://example.org/r.git"; }'
   withConfig "$noFeatures" refusedAtPosition "getFlake's name is interned as the evaluator starts" '({ }: null) { zzz = 1; getFlake = 2; }' "from call site"
   withConfig "$noFeatures" refusedAtPosition "fetchFinalTree's name is interned as the evaluator starts" '({ }: null) { zzz = 1; fetchFinalTree = 2; }' "from call site"
   withConfig "$noFeatures" refusedAtPosition "fetchFinalTree's name precedes fetchurl's" '({ }: null) { fetchurl = 1; fetchFinalTree = 2; }' "from call site"

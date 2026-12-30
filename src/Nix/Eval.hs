@@ -87,6 +87,7 @@ module Nix.Eval
     -- * Fetching an input
     fetchInput,
     fetchedTreeSet,
+    MissingRevision (..),
     fetchGitTree,
     heldPinnedPath,
     inputStep,
@@ -290,7 +291,7 @@ import Nix.Eval.Types
     withScopeAt,
     pattern ThunkComputed,
   )
-import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, flakesFeature, gitHashingFeature, impureDerivationsFeature, requireFeature, verifiedFetchesFeature)
+import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, featureEnabled, fetchTreeFeature, flakesFeature, gitHashingFeature, impureDerivationsFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Print (builderText)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types
@@ -302,12 +303,13 @@ import Nix.Expr.Types
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
 import Nix.Fetch.GitConvert (PathAttributes, asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
-import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputName, inputNarHash, inputRev, inputToUrlString, isFinalInput, isLegalRefName, isNullRev, narHashText, tarballInputUrl, tarballUrl)
+import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputLocked, inputName, inputNarHash, inputRev, inputToUrlString, isFinalInput, isLegalRefName, narHashText, tarballInputUrl, tarballUrl)
 import Nix.Fetch.Submodule (Submodule (..), commitSubmodules, isRelativeUrl, submoduleAttrs, submoduleUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
-import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
+import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
+import Nix.Flake.Registry (RegistryUse (..))
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, hexToBytes, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.Host (currentHost)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
@@ -1989,6 +1991,7 @@ builtinDef builtin = shape builtin
       -- Network fetchers
       Builtin.Fetchurl -> forced1 builtinFetchurl
       Builtin.FetchTarball -> forced1 builtinFetchTarball
+      Builtin.FetchTree -> forced1 builtinFetchTree
       Builtin.FetchGit -> forced1 builtinFetchGit
       -- Derivation construction.  The lazy 'derivation' wrapper is not a
       -- primop: it is a Nix lambda over this one, bound as a constant by
@@ -2024,10 +2027,15 @@ builtinDef builtin = shape builtin
 -- | The builtins @builtins@ lists: every one but @fetchMercurial@ and
 -- @getFlake@, which nova-nix binds under upstream's names but does not
 -- implement, and leaves out so that a feature test still sees them
--- missing, and the two accessors of a position's line and column, which
--- no name reaches.
-listedBuiltins :: [Builtin]
-listedBuiltins = filter (`notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Builtin.LineOfPos, Builtin.ColumnOfPos]) [minBound .. maxBound]
+-- missing, the two accessors of a position's line and column, which no name
+-- reaches, and @fetchTree@ while its experimental feature is off, as
+-- upstream has a builtin that needs one only while it is on.
+listedBuiltins :: FeatureSet -> [Builtin]
+listedBuiltins features = filter listed [minBound .. maxBound]
+  where
+    listed builtin = case builtin of
+      Builtin.FetchTree -> featureEnabled fetchTreeFeature features
+      _ -> builtin `notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Builtin.LineOfPos, Builtin.ColumnOfPos]
 
 -- ---------------------------------------------------------------------------
 -- Builtin dispatch (partial application via accumulated args)
@@ -4673,56 +4681,90 @@ data FetchGitArgs = FetchGitArgs
 supportedGitAttrs :: [Text]
 supportedGitAttrs = ["type", "url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash", "exportIgnore", "lastModified", "revCount", "dirtyRev", "dirtyShortRev", "__final"]
 
--- | A set is read for its attributes, and any other argument is the URL,
--- coerced as upstream's @fetchTree@ coerces it (fetchTree.cc at 2.36.0):
--- without a copy, so a path names the repository where it is, and under
--- upstream's line of context.  Either way the input is read from what is
--- collected ('fetchGitInput').
+-- | @builtins.fetchTree@: the input its argument names ('treeInput'), fetched
+-- as any is ('builtinTree').  A flake ID is looked up in the global registry
+-- and in what the command line maps, not in the user's registry or the
+-- system's, and not at all in pure mode, where it is no locked input.
+builtinFetchTree :: (MonadEval m) => NixValue -> m NixValue
+builtinFetchTree arg = do
+  policy <- evalPolicy
+  input <- treeInput (epExperimentalFeatures policy) arg
+  resolved <-
+    if inputScheme input == Just SchemeIndirect && not (epPureEval policy)
+      then flakeInput <$> registryFlake FlagsAndGlobal (FlakeRef input BS.empty)
+      else pure input
+  builtinTree "fetchTree" NoRevision resolved
+
+-- | The input the argument of @builtins.fetchTree@ names: a set of an input's
+-- attributes, its @type@ read first, or a URL of an input, which needs the
+-- @flakes@ feature.  A Git input's set is shallow unless it says otherwise,
+-- and a @name@ is refused.
+treeInput :: (MonadEval m) => FeatureSet -> NixValue -> m Input
+treeInput features arg = case arg of
+  VAttrs attrs -> do
+    typeThunk <- attrSetLookup "type" attrs >>= maybe (throwEvalError "argument 'type' is missing in call to 'fetchTree'") pure
+    scheme <- addErrorTrace "while evaluating the `type` argument passed to 'fetchTree'" (force typeThunk >>= structuredStringValue RefuseContext)
+    given <- attrSetFoldM (collectTreeArgument "fetchTree" pure) Map.empty attrs
+    when (Map.member "name" given) $
+      throwEvalError "argument 'name' isn\8217t supported in call to 'fetchTree'"
+    let withShallow = if scheme == "git" then Map.insertWith (\_ held -> held) "shallow" (AttrBool True) else id
+    inputStep (`inputFromAttrs` Map.insert "type" (AttrString scheme) (withShallow given))
+  other -> do
+    url <- treeUrlArgument "fetchTree" other
+    unless (featureEnabled flakesFeature features) $
+      throwEvalError "passing a string argument to 'fetchTree' requires the 'flakes' experimental feature"
+    inputStep (\ctx -> Url.parseUrl Url.Strict url >>= inputFromUrl ctx RequireTree)
+
+-- | @builtins.fetchGit@: a set of a Git input's attributes, a @type@ refused,
+-- or its URL, a path among them, which names the repository where it is.
 builtinFetchGit :: (MonadEval m) => NixValue -> m NixValue
-builtinFetchGit (VAttrs attrs) = fetchGitAttrs attrs
-builtinFetchGit other = do
-  (url, _) <- addErrorTrace "while evaluating the first argument passed to 'fetchGit'" (coerceToString CoerceBasic force applyCell coercePathVerbatim (pure other))
-  gitUrl <- gitUrlAttribute hostPathRules url
-  fetchGitInput (Map.singleton "url" (AttrString gitUrl))
+builtinFetchGit arg = do
+  given <- case arg of
+    VAttrs attrs -> do
+      typed <- isJust <$> attrSetLookup "type" attrs
+      when typed (throwEvalError "unexpected argument 'type'")
+      attrSetFoldM (collectTreeArgument "fetchGit" (gitUrlAttribute hostPathRules)) Map.empty attrs
+    other -> Map.singleton "url" . AttrString <$> (treeUrlArgument "fetchGit" other >>= gitUrlAttribute hostPathRules)
+  input <- inputStep (\ctx -> withExportIgnore given >>= inputFromAttrs ctx . Map.insert "type" (AttrString "git"))
+  builtinTree "fetchGit" NullRevision input
 
--- | @builtins.fetchGit@ given a set of attributes, read as upstream's
--- @fetchTree@ reads one (fetchTree.cc at 2.36.0): a @type@ is refused,
--- and each value is collected in symbol order into the input's
--- attributes ('collectFetchGitArgument').
-fetchGitAttrs :: (MonadEval m) => AttrSet -> m NixValue
-fetchGitAttrs attrs = do
-  typed <- isJust <$> attrSetLookup "type" attrs
-  when typed (throwEvalError "unexpected argument 'type'")
-  attrSetFoldM collectFetchGitArgument Map.empty attrs >>= fetchGitInput
+-- | The URL given, in place of a set, to the builtin named, which fetches a
+-- tree: any value that is coerced to a string, without a copy, so that a
+-- path stays the path it is.
+treeUrlArgument :: (MonadEval m) => Text -> NixValue -> m BS.ByteString
+treeUrlArgument who value =
+  fst <$> addErrorTrace ("while evaluating the first argument passed to '" <> who <> "'") (coerceToString CoerceBasic force applyCell coercePathVerbatim (pure value))
 
--- | One argument of @fetchGit@, collected into the input's attributes as
--- upstream's @fetchTree@ collects each (fetchTree.cc at 2.36.0): forced;
--- a string or a path as its text, without a copy, the URL as
--- 'gitUrlAttribute' makes it; a Boolean; an integer that is not negative;
--- and @publicKeys@, which takes any value JSON can hold, as its JSON,
--- only under the @verified-fetches@ feature.
-collectFetchGitArgument :: (MonadEval m) => Attrs -> Symbol -> AttrEntry -> m Attrs
-collectFetchGitArgument collected symbol entry = do
-  value <- force (entryThunk entry)
-  attr <- case value of
-    VStr {} -> textual value
-    VPath {} -> textual value
-    VBool b -> pure (AttrBool b)
-    VInt n
-      | n < 0 -> throwEvalError ("negative value given for 'fetchGit' argument '" <> name <> "': " <> T.pack (show n))
-      | otherwise -> pure (AttrInt (fromIntegral n))
-    other
-      | name == "publicKeys" -> do
-          policy <- evalPolicy
-          either throwEvalError pure (requireFeature verifiedFetchesFeature (epExperimentalFeatures policy))
-          AttrString . renderJson . fst <$> valueToJSON (pure other)
-      | otherwise -> throwEvalError ("argument '" <> name <> "' to 'fetchGit' is " <> typeName other <> " while a string, Boolean or integer is expected")
-  pure (Map.insert name attr collected)
+-- | One attribute of a set given to the builtin named, which fetches a tree,
+-- collected into the input's attributes: forced; a string or a path as its
+-- text, without a copy, the URL as the function given makes it; a Boolean;
+-- an integer that is not negative; and @publicKeys@, which takes any value
+-- JSON can hold, as its JSON, only under the @verified-fetches@ feature.
+-- The @type@ is left out, being read before the rest.
+collectTreeArgument :: (MonadEval m) => Text -> (BS.ByteString -> m BS.ByteString) -> Attrs -> Symbol -> AttrEntry -> m Attrs
+collectTreeArgument who readUrl collected symbol entry
+  | name == "type" = pure collected
+  | otherwise = do
+      value <- force (entryThunk entry)
+      attr <- case value of
+        VStr {} -> textual value
+        VPath {} -> textual value
+        VBool b -> pure (AttrBool b)
+        VInt n
+          | n < 0 -> throwEvalError ("negative value given for '" <> who <> "' argument '" <> name <> "': " <> T.pack (show n))
+          | otherwise -> pure (AttrInt (fromIntegral n))
+        other
+          | name == "publicKeys" -> do
+              policy <- evalPolicy
+              either throwEvalError pure (requireFeature verifiedFetchesFeature (epExperimentalFeatures policy))
+              AttrString . renderJson . fst <$> valueToJSON (pure other)
+          | otherwise -> throwEvalError ("argument '" <> name <> "' to '" <> who <> "' is " <> typeName other <> " while a string, Boolean or integer is expected")
+      pure (Map.insert name attr collected)
   where
     name = symbolText symbol
     textual value = do
       (text, _) <- coerceToString CoerceBasic force applyCell coercePathVerbatim (pure value)
-      AttrString <$> if name == "url" then gitUrlAttribute hostPathRules text else pure text
+      AttrString <$> if name == "url" then readUrl text else pure text
 
 -- | The @url@ attribute @fetchTree@ collects for @fetchGit@ from a URL or
 -- a path under the path rules given (fetchTree.cc): the URL @fixGitURL@
@@ -4734,14 +4776,6 @@ gitUrlAttribute rules url = do
   qualified <- qualifyPath =<< decodedText gitFetching url
   inputStep (const (renderUrl <$> Url.fetchGitUrl rules (TE.encodeUtf8 qualified)))
 
--- | @builtins.fetchGit@ once its argument is collected into attributes
--- (fetchTree.cc): @exportIgnore@ set as @fetchGit@ sets it
--- ('withExportIgnore'), and the input read from them as the git scheme
--- reads one ('inputFromAttrs') and fetched ('fetchGit').
-fetchGitInput :: (MonadEval m) => Attrs -> m NixValue
-fetchGitInput given =
-  inputStep (\ctx -> withExportIgnore given >>= inputFromAttrs ctx . Map.insert "type" (AttrString "git")) >>= fetchGit
-
 -- | @fetchGit@'s own default (fetchTree.cc): @exportIgnore@ on, unless
 -- it is given or submodules are asked for.
 withExportIgnore :: Attrs -> Checked Attrs
@@ -4751,28 +4785,31 @@ withExportIgnore attrs
       submodules <- maybeBoolAttr "submodules" attrs
       pure (if submodules == Just True then attrs else Map.insert "exportIgnore" (AttrBool True) attrs)
 
--- | A git input fetched as upstream's @fetchTree@ fetches one
--- (fetchTree.cc at 2.36.0), named by its URL ('inputUrlText'): in pure
--- mode one that is not locked is refused, or fetched with a warning when a
--- NAR hash checks it; the URL passes the URI gate; and one that says it
--- is final is refused ('refuseFinalInput').  Then it is fetched
--- ('fetchInput'), and gives the set of its tree ('fetchedTreeSet').
-fetchGit :: (MonadEval m) => Input -> m NixValue
-fetchGit input = do
+-- | The set of an input's tree, fetched for the builtin named once the input
+-- may be fetched ('checkTreeInput').  One that says it is final is refused
+-- ('refuseFinalInput').
+builtinTree :: (MonadEval m) => Text -> MissingRevision -> Input -> m NixValue
+builtinTree who missing input = do
+  checkTreeInput who input
+  inputStep (`refuseFinalInput` input)
+  fetchInput input >>= fetchedTreeSet missing
+
+-- | Hold an input to what an expression may fetch, by the builtin named: in
+-- pure mode one that is not locked ('inputLocked') is refused, or warned of
+-- where a NAR hash checks it, and the input's URL ('inputUrlText') passes
+-- the URI gate.
+checkTreeInput :: (MonadEval m) => Text -> Input -> m ()
+checkTreeInput who input = do
   policy <- evalPolicy
   when (epPureEval policy) $ do
-    -- Locked is a revision that is not the null one (the git scheme's
-    -- isLocked at 2.36.0).
-    rev <- inputFeatureAttr inputRev input
-    unless (maybe False (not . isNullRev) rev) $ do
+    locked <- inputStep (\ctx -> inputLocked (icFeatures ctx) input)
+    unless locked $ do
       narHash <- inputFeatureAttr inputNarHash input
       shown <- inputUrlText input
       if isJust narHash
         then warnMessage ("Input '" <> shown <> "' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. This is not reproducible and will break after garbage collection or when shared.")
-        else throwEvalError ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> shown <> "'")
+        else throwEvalError ("in pure evaluation mode, '" <> who <> "' doesn't fetch unlocked input '" <> shown <> "'")
   checkUri =<< inputUrlText input
-  inputStep (`refuseFinalInput` input)
-  fetchInput input >>= fetchedTreeSet
 
 -- ---------------------------------------------------------------------------
 -- Fetching an input
@@ -4818,35 +4855,45 @@ narHashMismatch shown expected got = "NAR hash mismatch in input '" <> shown <> 
 throwFetchFailure :: (MonadEval m) => FetchFailure -> m a
 throwFetchFailure (FetchFailure traces message) = foldr addErrorTrace (throwEvalError message) traces
 
+-- | What the set of a fetched tree has for the revision and the revision
+-- count of a tree that has none.
+data MissingRevision
+  = -- | Neither.
+    NoRevision
+  | -- | The revision of no commit, and a count of 0, as @fetchGit@ gives.
+    NullRevision
+  deriving (Eq, Show)
+
 -- | The set upstream describes a fetched tree by, as the fetchers that take
 -- any input return it and a flake's outputs are given it: its path and NAR
 -- hash, and what its input's attributes say of its revision, its count of
 -- revisions and when it was last modified.  A git input's has its
--- @submodules@ flag too, and the commit a dirty work tree is of.  A tree that
--- has no revision is given that of no commit and a count of 0, as @fetchGit@
--- gives them.
-fetchedTreeSet :: (MonadEval m) => FetchedInput -> m NixValue
-fetchedTreeSet fetched = do
+-- @submodules@ flag too, and the commit a dirty work tree is of.
+fetchedTreeSet :: (MonadEval m) => MissingRevision -> FetchedInput -> m NixValue
+fetchedTreeSet missing fetched = do
   rev <- inputFeatureAttr inputRev input
   revCount <- inputAttr (maybeIntAttr "revCount") input
   lastModified <- inputAttr (maybeIntAttr "lastModified") input
   submodules <- inputAttr (maybeBoolAttr "submodules") input
   dirty <- inputAttr dirtyAttrs input
   count <- case (revCount, fetchedUncounted fetched) of
-    (Nothing, Just reason) -> failingThunk reason
-    _ -> evaluated (VInt (maybe 0 fromIntegral revCount))
+    (Nothing, Just reason) -> Just <$> failingThunk reason
+    _ -> traverse (evaluated . VInt . fromIntegral) (revCount <|> standIn 0)
   known <-
     traverse evaluated . Map.fromList $
       [ ("outPath", storePathString (canonPathValue (fetchedPath fetched))),
         ("narHash", mkStrBytes (narHashText (fetchedNarHash fetched)))
       ]
         ++ [("submodules", VBool (submodules == Just True)) | inputScheme input == Just SchemeGit]
-        ++ revision (maybe nullRevision (bytesToHexText . snd) rev)
+        ++ foldMap revision ((bytesToHexText . snd <$> rev) <|> standIn nullRevision)
         ++ dirty
         ++ foldMap modified lastModified
-  VAttrs <$> attrSetFromMap SetFetchedTree (Map.insert "revCount" count known)
+  VAttrs <$> attrSetFromMap SetFetchedTree (maybe id (Map.insert "revCount") count known)
   where
     input = fetchedInput fetched
+    standIn value = case missing of
+      NoRevision -> Nothing
+      NullRevision -> Just value
     -- The short one is given beside the long one alone.
     dirtyAttrs attrs =
       maybeStrAttr "dirtyRev" attrs >>= \case

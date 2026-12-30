@@ -1825,7 +1825,7 @@
         "name": "stalled-download-timeout"
       },
       {
-        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL, a flake's tarball input or the page of GitHub, GitLab or SourceHut that says which commit a flake's branch or tag names is reused before the server is asked whether it is current, `0` asking every time; a commit's own archive is not asked for again; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
+        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL, a tarball or file input of `builtins.fetchTree` or a flake, or the page of GitHub, GitLab or SourceHut that says which commit an input's branch or tag names is reused before the server is asked whether it is current, `0` asking every time; a commit's own archive is not asked for again; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
         "flag": null,
         "name": "tarball-ttl"
       },
@@ -1895,7 +1895,7 @@
         "name": "experimental-features"
       },
       {
-        "description": "The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's: a URL, which that lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
+        "description": "The global flake registry, in which a search path entry `flake:REF` is looked up after the `registry.json` beside the user's `nix.conf` and the one beside the system's, and the only one `builtins.fetchTree` looks a flake ID up in: a URL, which a lookup downloads, an absolute path, or empty for none (default: `flake-registry.json` on `https://channels.nixos.org`); ignored with a warning unless `experimental-features` turns on `flakes` in the same source or an earlier one, which `--extra-experimental-features` does too late",
         "flag": null,
         "name": "flake-registry"
       },
@@ -2394,7 +2394,7 @@
         "nova-nix derivation show",
         "nova-nix profile add"
       ],
-      "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `flakes` lets `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
+      "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `fetch-tree` adds `builtins.fetchTree`, and `flakes`, which turns it on too, lets that builtin, `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
       "name": "--extra-experimental-features",
       "spellings": [
         "--extra-experimental-features"

@@ -308,16 +308,18 @@ testAccessTokensCLI = do
         ]
       replaced = ["nix_config", "nix_cache_home", "ssl_cert_file", "ssl_cert_dir", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
   bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) . withTunnelServer answer $ \proxy -> do
-    -- A run that reads a file of the flake, with its store and its cache in
-    -- the directory named, and the requests it made.
-    let reading flake name tokens = do
+    -- A run that evaluates what the arguments give, with its store and its
+    -- cache in the directory named, and the requests it made.
+    let evaluating arguments name tokens = do
           modifyIORef' seen (const [])
           (code, out, err) <-
             Proc.readCreateProcessWithExitCode
-              ((Proc.proc exe ["eval", "--store", root </> name </> "store", "-I", "p=flake:" <> flake, "--expr", "builtins.readFile <p/f>"]) {Proc.env = Just (set proxy name tokens ++ filter ((`notElem` replaced) . map toLower . fst) ambient)})
+              ((Proc.proc exe (["eval", "--store", root </> name </> "store"] ++ arguments)) {Proc.env = Just (set proxy name tokens ++ filter ((`notElem` replaced) . map toLower . fst) ambient)})
               ""
           requests <- reverse <$> readIORef seen
           pure ((code, lines out, err), requests)
+        -- One that reads a file of the flake.
+        reading flake = evaluating ["-I", "p=flake:" <> flake, "--expr", "builtins.readFile <p/f>"]
         contents = (ExitSuccess, ["\"private\\n\""], "")
         own = reading "github:owner/repo"
         withTheToken = [("api.github.com", page, Just header), ("api.github.com", archive, Just header), ("codeload.github.com", temporary, Nothing)]
@@ -331,6 +333,10 @@ testAccessTokensCLI = do
             `andThen` allFailures [if text `isInfixOf` err then Fail ("the refusal shows the token: " <> T.pack err) else Pass | text <- [BS8.unpack secret, "wr0ng"]]
     withToken <- own "own" ("github.com/owner=" <> BS8.unpack secret)
     withoutToken <- own "own" ""
+    let treeOf more = "builtins.readFile \"${builtins.fetchTree { type = \"github\"; owner = \"owner\"; repo = \"repo\"; " <> more <> "}}/f\""
+    ofTree <- evaluating ["--expr", treeOf ""] "tree" ("github.com/owner=" <> BS8.unpack secret)
+    ofOtherTree <- evaluating ["--expr", treeOf ("narHash = \"sha256-" <> replicate 43 'A' <> "=\"; ")] "other-tree" ("github.com/owner=" <> BS8.unpack secret)
+    storedOtherTree <- filesHolding "private\n" (root </> "other-tree")
     another <- own "another" ""
     wrong <- own "wrong" "github.com=wr0ng"
     ofNoKind <- reading "gitlab:owner/repo?host=github.com" "kind" ("github.com=" <> BS8.unpack secret)
@@ -345,6 +351,12 @@ testAccessTokensCLI = do
            in assertEqual "run" (ExitFailure 102, [], withTheToken) (code, out, requests)
                 `andThen` (if "NAR hash mismatch in input 'github:owner/repo?narHash=" `isInfixOf` err then Pass else Fail ("refused as " <> T.pack err))
                 `andThen` assertEqual "stored" [] storedOther,
+        runTest "fetchTree fetches one the same way" $ assertEqual "run" (contents, withTheToken) ofTree,
+        runTest "fetchTree refuses one of another hash before any of it is stored, saying it expected the hash the tree has" $
+          let ((code, out, err), requests) = ofOtherTree
+           in assertEqual "run" (ExitFailure 102, [], withTheToken) (code, out, requests)
+                `andThen` (if ("' but got 'sha256-" <> replicate 43 'A' <> "='") `isInfixOf` err then Pass else Fail ("refused as " <> T.pack err))
+                `andThen` assertEqual "stored" [] storedOtherTree,
         runTest "what the token fetched is there for a later run of the same user's without it, with no request" $
           assertEqual "run" (contents, []) withoutToken,
         runTest "a user with no token is told the repository is not there" $ refused [] ("api.github.com" <> page) Nothing another,

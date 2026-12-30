@@ -56,6 +56,7 @@ data Builtin
   | FetchGit
   | FetchMercurial
   | FetchTarball
+  | FetchTree
   | Fetchurl
   | Filter
   | FilterSource
@@ -170,6 +171,7 @@ builtinName builtin = case builtin of
   FetchGit -> "fetchGit"
   FetchMercurial -> "fetchMercurial"
   FetchTarball -> "fetchTarball"
+  FetchTree -> "fetchTree"
   Fetchurl -> "fetchurl"
   Filter -> "filter"
   FilterSource -> "filterSource"

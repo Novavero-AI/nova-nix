@@ -7009,6 +7009,8 @@ testSearchPathFetchCLI = do
           prints "a flake ID only the system's registry maps is found there" (readThrough "sysprobe" "sub/data.txt") "\"data2\\n\"",
           expectRunWith "the global registry flake-registry names by a path is read" ("flake-registry = " <> (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
           expectRunWith "the global registry flake-registry names by a URL is downloaded" ("flake-registry = " <> fileUrl (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
+          expectRunWith "fetchTree looks a flake ID up in the global registry" ("flake-registry = " <> (root </> "global.json") <> "\n") [] ["--expr", "builtins.readFile \"${builtins.fetchTree \"flake:gprobe\"}/sub/data.txt\""] (ExitSuccess, ["\"data\\n\""], []),
+          expectRun "fetchTree looks no flake ID up in the user's registry or the system's" ["--expr", "builtins.fetchTree \"flake:probe\""] (ExitFailure 1, [], ["error: cannot find flake 'flake:probe' in the flake registries"]),
           expectRun "a flake ID no registry holds is refused in upstream's words" ["-I", "p=flake:nope", "--expr", "<p>"] (ExitFailure 1, [], ["error: cannot find flake 'flake:nope' in the flake registries"]),
           prints "a flake a registry maps to a tarball is downloaded and unpacked" (readThrough "probe-tar" "f") "\"tarball\\n\"",
           -- The input is named by its URL before it is fetched, and the

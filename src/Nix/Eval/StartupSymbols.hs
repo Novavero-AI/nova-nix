@@ -21,7 +21,8 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Eval.Policy (EvalPolicy (..))
-import Nix.Expr.Resolve (impureOnlyGlobalNames)
+import Nix.ExperimentalFeature (featureEnabled, fetchTreeFeature)
+import Nix.Expr.Resolve (fetchTreeGlobalName, impureOnlyGlobalNames)
 
 -- | Every name upstream's evaluator interns as it starts under a policy,
 -- in order, repeats included: interning a name already in the table
@@ -30,15 +31,18 @@ import Nix.Expr.Resolve (impureOnlyGlobalNames)
 -- The base environment's names are those @createBaseEnv@ installs under
 -- the policy: @addConstant@ installs the two @impureOnly@ constants, and
 -- so interns their names, only outside @pure-eval@ (eval.cc), so under it
--- a program interns them itself, after the rest; with no experimental
--- feature and no native code.
+-- a program interns them itself, after the rest; and @fetchTree@ is there
+-- while its experimental feature is on.  No other feature adds a name here,
+-- and there is no native code.
 startupSymbols :: EvalPolicy -> [Text]
 startupSymbols policy =
   staticSymbols
     ++ concatMap installedNames (filter installed baseEnvNames)
     ++ derivationWrapperNames
   where
-    installed name = not (epPureEval policy && name `Set.member` impureOnlyGlobalNames)
+    installed name
+      | name == fetchTreeGlobalName = featureEnabled fetchTreeFeature (epExperimentalFeatures policy)
+      | otherwise = not (epPureEval policy && name `Set.member` impureOnlyGlobalNames)
 
 -- | The symbols @EvalState@'s constructor interns, in the order its
 -- members are declared (@EvalState@ in eval.hh and eval.cc at 2.24.9;
@@ -122,14 +126,13 @@ installedNames name = name : maybeToList (T.stripPrefix "__" name)
 -- 2.27.0 through 2.34 link them under GCC's link-time optimization, which
 -- runs the files' initializers in the reverse order, primops.cc's last.
 -- An experimental feature leaves out @__outputOf@
--- (dynamic-derivations), @__fetchClosure@ (fetch-closure) and @fetchTree@
--- (fetch-tree, which flakes implies).  fetchTree.cc registers the
--- internal @fetchFinalTree@ with no feature, which interns its name alone,
--- as an internal primop is installed nowhere but under it (@addPrimOp@ in
--- eval.cc at 2.36.0).  After every registered primop come the flake
--- primops @__getFlake@, @__parseFlakeRef@ and @__flakeRefToString@, which
--- 2.36.0's @nix@ adds to every evaluator whatever the features (its
--- @extraPrimOps@, from libflake's settings.cc).
+-- (dynamic-derivations) and @__fetchClosure@ (fetch-closure).  @fetchTree@
+-- is listed here and needs one too ('startupSymbols').  The internal
+-- @fetchFinalTree@ needs none, and its name alone is interned, as an
+-- internal primop is installed nowhere but under it.  After every registered
+-- primop come the flake primops @__getFlake@, @__parseFlakeRef@ and
+-- @__flakeRefToString@, which 2.36.0's @nix@ adds to every evaluator whatever
+-- the features.
 baseEnvNames :: [Text]
 baseEnvNames =
   [ "builtins",
@@ -147,7 +150,7 @@ baseEnvNames =
     ++ primopsCc
     ++ contextCc
     ++ ["fetchMercurial"]
-    ++ ["fetchFinalTree", "__fetchurl", "fetchTarball", "fetchGit"]
+    ++ [fetchTreeGlobalName, "fetchFinalTree", "__fetchurl", "fetchTarball", "fetchGit"]
     ++ ["fromTOML"]
     ++ ["__getFlake", "__parseFlakeRef", "__flakeRefToString"]
     ++ ["derivation"]

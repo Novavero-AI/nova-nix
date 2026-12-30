@@ -42,6 +42,7 @@ module Nix.Expr.Resolve
     -- * The names bound around every expression
     staticGlobalNames,
     impureOnlyGlobalNames,
+    fetchTreeGlobalName,
   )
 where
 
@@ -90,7 +91,8 @@ data UnboundVariable = UnboundVariable !(Maybe SrcPos) !Text
 
 -- | Bind every variable in an expression, given the order of its names'
 -- symbols and the names the base environment binds around it
--- ('staticGlobalNames', less 'impureOnlyGlobalNames' under @pure-eval@).
+-- ('staticGlobalNames', less 'impureOnlyGlobalNames' under @pure-eval@, and
+-- with 'fetchTreeGlobalName' while its feature is on).
 -- Replaces 'EVar' with 'EResolvedVar' where a lambda formal or an
 -- eligible let\/rec binding binds the variable, with 'EWithVar' where only
 -- an enclosing @with@ could, and with a literal where it names one of the
@@ -518,6 +520,11 @@ staticGlobalNames =
 -- them there as an undefined variable.
 impureOnlyGlobalNames :: Set Text
 impureOnlyGlobalNames = Set.fromList ["__currentSystem", "__currentTime"]
+
+-- | The global upstream's base environment holds only while an experimental
+-- feature is on, so binding rejects it otherwise.
+fetchTreeGlobalName :: Text
+fetchTreeGlobalName = "fetchTree"
 
 -- | Build a 'LexicalScope' from lambda formals.
 --
