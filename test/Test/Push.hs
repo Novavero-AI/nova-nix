@@ -62,7 +62,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, chunkReader, collectChunks, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, chunkReader, collectChunks, forceRemoveIfExists, offeredThenFetched, quickCheckPasses, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -581,15 +581,13 @@ testPushMultipart = do
             assertEqual "default" (64 * 1024 * 1024, True) (partSizeBytes defaultPartSize, partSizeBytes defaultPartSize < cloudflareBodyLimit),
           runTest "a part size is at least one byte" $
             assertEqual "sizes" [Nothing, Nothing, Just 1] (map (fmap partSizeBytes . mkPartSize) [-1, 0, 1]),
-          runTestM "splitting a NAR into parts keeps every byte in order, each part full but the last" $ do
-            result <-
-              QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-                QC.forAll ((,) <$> QC.choose (1, 40) <*> QC.resize 200 (QC.listOf QC.arbitrary)) $ \(size, bytes) ->
-                  let input = BS.pack bytes
-                      parts = maybe [] (`splitParts` input) (mkPartSize size)
-                      (full, rest) = length bytes `divMod` size
-                   in (BS.concat parts, map BS.length parts) QC.=== (input, replicate full size ++ [rest | rest > 0])
-            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+          runTestM "splitting a NAR into parts keeps every byte in order, each part full but the last" $
+            quickCheckPasses $
+              QC.forAll ((,) <$> QC.choose (1, 40) <*> QC.resize 200 (QC.listOf QC.arbitrary)) $ \(size, bytes) ->
+                let input = BS.pack bytes
+                    parts = maybe [] (`splitParts` input) (mkPartSize size)
+                    (full, rest) = length bytes `divMod` size
+                 in (BS.concat parts, map BS.length parts) QC.=== (input, replicate full size ++ [rest | rest > 0])
         ]
       where
         key = TE.encodeUtf8 apiKey
@@ -997,13 +995,11 @@ testPushDirectory = withTestShell $ \shell -> do
                       NarInfo.niSigs = [],
                       NarInfo.niCA = Nothing
                     }
-            result <-
-              QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-                QC.forAll (QC.shuffle =<< QC.sublistOf (cpSignatures copiedFile)) $ \existing ->
-                  let alone = signDetached secretKey (narInfoFingerprint unsigned)
-                   in alone QC.=== signDetached secretKey (narInfoFingerprint unsigned {NarInfo.niSigs = existing})
-                        QC..&&. Signing.verify publicKey unsigned (TE.decodeUtf8Lenient (Proto.renderSignature alone))
-            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+            quickCheckPasses $
+              QC.forAll (QC.shuffle =<< QC.sublistOf (cpSignatures copiedFile)) $ \existing ->
+                let alone = signDetached secretKey (narInfoFingerprint unsigned)
+                 in alone QC.=== signDetached secretKey (narInfoFingerprint unsigned {NarInfo.niSigs = existing})
+                      QC..&&. Signing.verify publicKey unsigned (TE.decodeUtf8Lenient (Proto.renderSignature alone)),
           -- Upstream's signer takes a key's second half as its public key,
           -- so a key whose second half is not its seed's signs for no key,
           -- and a key file's bytes before the colon are the key's name.
@@ -1172,9 +1168,7 @@ testPushDirectory = withTestShell $ \shell -> do
       let windows = SI.os == "mingw32"
           foreignStore prefix = Left (CacheUnopenable ("binary cache 'file:///c' is for Nix stores with prefix '" <> prefix <> "', not '/nix/store'"))
           badPriority value = Left (CachePriorityInvalid ("binary cache 'file:///c' gives the Priority '" <> value <> "' in its nix-cache-info, which is not a 32-bit integer"))
-          holds label prop = runTestM label $ do
-            result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+          holds label prop = runTestM label $ quickCheckPasses prop
           segment = QC.listOf1 (QC.elements (['a' .. 'z'] <> ['0' .. '9'] <> "-_.")) `QC.suchThat` (`notElem` [".", ".."])
           directory
             | windows = ("C:\\" <>) . intercalate "\\" <$> QC.listOf1 segment

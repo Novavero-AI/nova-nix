@@ -54,7 +54,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import qualified System.Info as SI
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertRight, bytesText, evalDerivationIO, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, genDrvName, genFixturePath, genJson, genTextOf, runTest, runTestIO, runTestM, simpleTestDrv, spelledDrvPath, testBaseDir, testEvalState, testLogger, testOrigin)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertRight, bytesText, evalDerivationIO, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, genDrvName, genFixturePath, genJson, genTextOf, quickCheckPasses, runTest, runTestIO, runTestM, simpleTestDrv, spelledDrvPath, testBaseDir, testEvalState, testLogger, testOrigin)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -65,13 +65,6 @@ import qualified Test.QuickCheck as QC
 stringBytes :: NixValue -> BS.ByteString
 stringBytes (VStr bytes _) = bytes
 stringBytes _ = BS.empty
-
--- | Whether a property holds for the cases QuickCheck generates, with
--- QuickCheck's report of the case it fails for.
-quickCheckPasses :: (QC.Testable prop) => prop -> IO TestResult
-quickCheckPasses property = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Tests: Derivation (existing)

@@ -23,7 +23,7 @@ import qualified NovaCache.Signing as Signing
 import System.Directory (createDirectoryIfMissing, createFileLink, getTemporaryDirectory)
 import System.FilePath ((</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- | Keys: upstream's own example of a secret key and the public key its
@@ -242,9 +242,7 @@ testKeys = do
     publicTraceReport spelled message = "\n" <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named '' with raw value '" <> spelled <> "'\n\nerror: " <> message
     upstreamPublic = "cache.example.org-0:tVeHVMaFaKi8lieGBErmScEOuxlSJLA7eO6IPrT1VGc="
     keyName = BS8.pack <$> QC.listOf1 (QC.elements (['a' .. 'z'] <> ['0' .. '9'] <> ".-"))
-    holds label prop = runTestM label $ do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    holds label prop = runTestM label $ quickCheckPasses prop
     narInfo =
       NarInfo.NarInfo
         { NarInfo.niStorePath = "/nix/store/" <> T.replicate 32 "a" <> "-signed",

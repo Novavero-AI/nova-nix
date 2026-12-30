@@ -37,7 +37,7 @@ import Nix.Store.Tree (placeFile, removeTree)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError)
-import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, forceRemoveIfExists, runTestM, runTogether, simpleTestDrv, symlinksAvailable, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, forceRemoveIfExists, quickCheckPasses, runTestM, runTogether, simpleTestDrv, symlinksAvailable, testLogger)
 import qualified Test.QuickCheck as QC
 
 -- | How many evaluations write at once, each with a store handle and a
@@ -186,26 +186,24 @@ watchFiles root = do
 
 -- | Place files over what may be at a path, and each again over itself.
 replaceAnything :: FilePath -> Bool -> IO TestResult
-replaceAnything root canLink = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-    QC.forAll genBytes $ \bytes ->
-      QC.forAll (genBefore canLink bytes) $ \before -> QC.ioProperty $ do
-        let path = root </> "placed"
-        traverse_ (uncurry (arrange root path)) before
-        placeFile testLogger path bytes
-        first <- holds bytes path
-        (placed, _) <- fileNames path
-        placeFile testLogger path bytes
-        second <- holds bytes path
-        (again, _) <- fileNames path
-        left <- privateNames root
-        removeTree path
-        pure . asProperty $
-          first
-            `andThen` second
-            `andThen` assertEqual "the file that is kept" placed again
-            `andThen` assertEqual "private names left" [] left
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+replaceAnything root canLink = quickCheckPasses $
+  QC.forAll genBytes $ \bytes ->
+    QC.forAll (genBefore canLink bytes) $ \before -> QC.ioProperty $ do
+      let path = root </> "placed"
+      traverse_ (uncurry (arrange root path)) before
+      placeFile testLogger path bytes
+      first <- holds bytes path
+      (placed, _) <- fileNames path
+      placeFile testLogger path bytes
+      second <- holds bytes path
+      (again, _) <- fileNames path
+      left <- privateNames root
+      removeTree path
+      pure . asProperty $
+        first
+          `andThen` second
+          `andThen` assertEqual "the file that is kept" placed again
+          `andThen` assertEqual "private names left" [] left
 
 -- | What a test puts at a path before it places a file there.
 data Before

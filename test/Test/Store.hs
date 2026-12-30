@@ -128,7 +128,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecVector, offeredSubstitute, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedNar, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecVector, offeredSubstitute, offeredThenFetched, parseErrorTag, posixOnlyEntries, quickCheckPasses, quickCheckPassesOver, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedNar, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -203,27 +203,27 @@ testStorePaths = do
           (if SI.os == "mingw32" then "C:/probe/f.txt" else "/probe/f.txt")
           (storeTextToFilePath platformStoreDir "/probe/f.txt"),
       runTestM "a drive-qualified path opens as written under every store dir" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genStoreDir <*> genDriveQualified) $ \(sd, path) ->
             storeTextToFilePath sd path QC.=== T.unpack path,
       runTestM "a rooted path outside the store gains the store's drive" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,,) <$> genDrive <*> genDriveDirTail <*> genOutsideStore) $ \(drive, dirTail, path) ->
             storeTextToFilePath (StoreDir (T.unpack (drive <> dirTail))) path QC.=== T.unpack (drive <> path),
       runTestM "under a store with no drive every path outside the store opens as written" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genPosixStoreDir <*> QC.oneof [genOutsideStore, genDriveQualified]) $ \(sd, path) ->
             storeTextToFilePath sd path QC.=== T.unpack path,
       runTestM "store text resolves through the store dir under every store dir" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genStoreDir <*> genStoreTail) $ \(sd, rest) ->
             storeTextToFilePath sd (defaultStoreDirText <> rest) QC.=== (unStoreDir sd <> T.unpack rest),
       runTestM "a path outside the store opens as the text the policy checks" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genStoreDir <*> QC.oneof [genOutsideStore, genDriveQualified]) $ \(sd, path) ->
             storeTextToFilePath sd path QC.=== T.unpack (qualifyPathText sd path),
       runTestM "qualifying a path twice is qualifying it once" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genStoreDir <*> QC.oneof [genOutsideStore, genDriveQualified, (defaultStoreDirText <>) <$> genStoreTail]) $ \(sd, path) ->
             qualifyPathText sd (qualifyPathText sd path) QC.=== qualifyPathText sd path,
       -- The reason this takes a store dir at all: a caller given one must
@@ -255,12 +255,10 @@ testStorePaths = do
               isCanonicalStoreText
               ["/nix/store", "/nix/store/x", "/nix/store\\x", "/nix/storefoo", "C:\\nix\\store\\x"]
           ),
-      runTestM "compressHash XORs byte i into position i mod the length" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genCompressCase $ \(len, bytes) ->
-              BS.unpack (compressHash len (BS.pack bytes)) QC.=== compressHashModel len bytes
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "compressHash XORs byte i into position i mod the length" $
+        quickCheckPasses $
+          QC.forAll genCompressCase $ \(len, bytes) ->
+            BS.unpack (compressHash len (BS.pack bytes)) QC.=== compressHashModel len bytes,
       -- Upstream's own fixture (makeNarInfo in libstore-tests/nar-info.cc
       -- and data/nar-info/json-1/impure.json at 2.35.4): foo, the NAR
       -- SHA-256 of "(...)", referencing bar and itself, is n5wkd9...-foo,
@@ -272,12 +270,12 @@ testStorePaths = do
           (Right "n5wkd9frr45pa74if5gpz9j7mifg27fh")
           (spHash <$> Hash.makeStorePath defaultStoreDir "source:/nix/store/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar:self" (sha256Digest "(...)") "foo"),
       runTestM "a source path appends its references in path order, each once" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> QC.resize 4 (QC.listOf (genFixturePath "")) <*> genSourceDigest) $ \(refs, digest) ->
             Hash.makeSourcePath "profile" digest (Set.fromList refs)
               QC.=== Hash.makeStorePath defaultStoreDir ("source" <> T.concat [":" <> storePathToText defaultStoreDir r | r <- sort (nub refs)]) digest "profile",
       runTestM "a NAR SHA-256 fixed output is a source path with no references, its type source alone" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genDrvName <*> genSourceDigest) $ \(name, digest) ->
             makeFixedOutputPath name "sha256" NarIngestion digest
               QC.=== Hash.makeSourcePath name digest Set.empty
@@ -288,7 +286,7 @@ testStorePaths = do
       -- gives, and with some it is their source path under a NAR's
       -- SHA-256 and refused under any other hash.
       runTestM "a fixed output with no references is makeFixedOutputPath's path, and one with references their source path under a NAR SHA-256 and refused otherwise" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,,,,) <$> genDrvName <*> QC.resize 4 (QC.listOf1 (genFixturePath "")) <*> genSourceDigest <*> QC.elements ["md5", "sha1", "sha256", "sha512"] <*> QC.elements [FlatIngestion, NarIngestion]) $ \(name, refs, digest, algo, method) ->
             let made = Hash.makeFixedOutputPathWithReferences name algo method digest
                 pathOrRefusal = either (Left . badStorePathText) Right
@@ -303,10 +301,6 @@ testStorePaths = do
     -- Lengths on both sides of the input's, so the last chunk is short,
     -- whole or absent, and below one, where there is nothing to fold into.
     genCompressCase = (,) <$> QC.choose (-1, 40) <*> QC.resize 70 (QC.listOf QC.arbitrary)
-    property :: (QC.Testable prop) => prop -> IO TestResult
-    property prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     genDrive = QC.elements ["C:", "D:", "z:"]
     -- What follows the drive in a Windows store directory, either spelling.
     genDriveDirTail = QC.elements ["\\nix\\store", "\\s", "/s/store"]
@@ -438,7 +432,7 @@ testStoreDirSpelling = do
         spellings <- traverse (fmap unStoreDir . canonicalStoreDir . StoreDir . fst) cases
         pure (assertEqual "spellings" (map snd cases) spellings),
       runTestM "a Windows root is kept, however its separators are spelled, and the names after it have none above it" $
-        property $
+        quickCheckPasses $
           QC.forAll genWindowsRooted $ \(root, given, names) ->
             let (start, after) = splitAt (length root) (spelling WindowsHost given)
                 keptNames = if null after then [] else map T.unpack (T.splitOn "\\" (T.pack after))
@@ -447,15 +441,15 @@ testStoreDirSpelling = do
                   QC..&&. QC.counterexample ("a forward slash after the root: " <> after) ('/' `notElem` after)
                   QC..&&. QC.counterexample ("names not among those given: " <> show keptNames) (keptNames `isSubsequenceOf` names),
       runTestM "a POSIX path is spelled as the text collapse spells it" $
-        property $
+        quickCheckPasses $
           QC.forAll genPosixRooted $ \given ->
             spelling PosixHost given QC.=== T.unpack (canonPathValueOn PosixHost (T.pack given)),
       runTestM "a path on a Windows drive is spelled as the text collapse spells it, with backslashes" $
-        property $
+        quickCheckPasses $
           QC.forAll genDriveRooted $ \given ->
             spelling WindowsHost given QC.=== map backslashed (T.unpack (canonPathValueOn WindowsHost (T.pack given))),
       runTestM "the spelling of an absolute path is its own spelling, on both hosts" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.oneof [(,) PosixHost <$> genPosixRooted, (,) WindowsHost <$> genWindowsAbsolute, (\(_, given, _) -> (WindowsHost, given)) <$> genWindowsRooted]) $ \(host, given) ->
             spelling host (spelling host given) QC.=== spelling host given
     ]
@@ -463,10 +457,6 @@ testStoreDirSpelling = do
     spelling host given = unStoreDir (canonicalStoreDirOn host (StoreDir given))
     spelled host cases =
       allFailures [assertEqual (T.pack (show given)) expected (spelling host given) | (given, expected) <- cases]
-    property :: (QC.Testable prop) => prop -> IO TestResult
-    property prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     backslashed c = if c == '/' then '\\' else c
     -- What stands between two names, or two parts of a root, where
     -- Windows reads either separator, once or repeated.
@@ -1691,17 +1681,14 @@ testPathInfo = withTestShell $ \shell -> do
           pure (assertEqual "outcome" (Right RowUnregistered) outcome),
       runTestM "registration round-trips whether this store built a path, its signatures and its content address" $ do
         counter <- newIORef (0 :: Int)
-        inFreshStore $ \db -> do
-          result <-
-            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll ((,,) <$> QC.elements [Ultimate, NotUltimate] <*> genSignatures <*> QC.oneof [pure Nothing, Just <$> genContentAddress]) $ \trust@(ultimate, sigs, ca) ->
-                QC.ioProperty $ do
-                  number <- atomicModifyIORef' counter (\n -> (n + 1, n))
-                  let sp = StorePath (T.justifyRight 32 '0' (T.pack (show number))) "trust"
-                  registerPath db (registration sp []) {prUltimate = ultimate, prSignatures = sigs, prContentAddress = ca}
-                  info <- queryPathInfo db sp
-                  pure (fmap trustOf info QC.=== Just trust)
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        inFreshStore $ \db -> quickCheckPasses $
+          QC.forAll ((,,) <$> QC.elements [Ultimate, NotUltimate] <*> genSignatures <*> QC.oneof [pure Nothing, Just <$> genContentAddress]) $ \trust@(ultimate, sigs, ca) ->
+            QC.ioProperty $ do
+              number <- atomicModifyIORef' counter (\n -> (n + 1, n))
+              let sp = StorePath (T.justifyRight 32 '0' (T.pack (show number))) "trust"
+              registerPath db (registration sp []) {prUltimate = ultimate, prSignatures = sigs, prContentAddress = ca}
+              info <- queryPathInfo db sp
+              pure (fmap trustOf info QC.=== Just trust),
       -- What upstream's nix store sign wrote, at 2.36.0, 2.34.9 and
       -- 2.24.9 alike, for a path nix store add-file made of "hello\n",
       -- with a key nix key generate-secret made and with one holding that
@@ -2512,8 +2499,7 @@ testStoreImports = withTestShell $ \shell -> do
               pure $ case outcome of
                 Pass -> QC.property True
                 Fail reason -> QC.counterexample (T.unpack reason) False
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 50} (QC.forAll genPlantedStore agrees)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        quickCheckPassesOver 50 (QC.forAll genPlantedStore agrees),
       -- Each planted tree holds as many bytes as its name has characters.
       runTestM "a collection stops after the path that takes the bytes freed above its limit, leaving the paths past it valid and on disk" $
         inStore $ \store -> do
@@ -2648,8 +2634,7 @@ testStoreImports = withTestShell $ \shell -> do
                   order = fromRight [] (referrersFirst references paths)
                   position path = length (takeWhile (/= path) order)
                in sort order == Set.toAscList paths && and [position a < position b | (a, b) <- edges, a /= b]
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genEdges ordered)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        quickCheckPasses (QC.forAll genEdges ordered),
       -- A cycle has no such order: the reference that closes it is
       -- reported, as upstream's walk finds it, and a self-reference is
       -- none.
@@ -2673,8 +2658,7 @@ testStoreImports = withTestShell $ \shell -> do
                   order = deletionOrder referrers dead (map T.unpack (Set.toAscList paths))
                   position path = length (takeWhile (/= T.unpack path) order)
                in sort order == map T.unpack (Set.toAscList paths) && and [position a < position b | (a, b) <- edges, a /= b, Set.member a dead, Set.member b dead]
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genEdges ordered)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        quickCheckPasses (QC.forAll genEdges ordered),
       -- One collector serves a store: the daemon, when one serves it.  A
       -- command's own collection or delete is refused beside it, and the
       -- lock the daemon held is free again once its handle is closed.
@@ -2917,9 +2901,6 @@ testStoreMoved = withTestShell $ \shell -> do
         outcome <- attempt open dir
         after <- BS.readFile (databaseOf dir)
         pure (assertEqual "outcome" expected outcome `andThen` assertEqual "database bytes" before after)
-      property prop = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
       -- A store whose only row is the one given, refused for both opens in
       -- the words that quote the row.
       refusedQuoting row =
@@ -2942,19 +2923,19 @@ testStoreMoved = withTestShell $ \shell -> do
       within (from, before) row = from <= row && maybe True (row <) before
   sequence
     [ runTestM "a row under the directory a store is opened at is not foreign, however the directory ends" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genWithTrailingSeparator <*> genFixturePath "") $ \(dir, sp) ->
             foreignStoreDir dir (rowUnder dir sp) QC.=== Nothing,
       runTestM "a row under another directory is foreign, and its directory is the one reported" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> ((,) <$> genHostStoreDir <*> genHostStoreDir) `QC.suchThat` uncurry (/=) <*> genFixturePath "") $ \((opened, other), sp) ->
             foreignStoreDir opened (rowUnder other sp) QC.=== Just other,
       runTestM "every row under a directory lies in its range, however the directory ends" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> genWithTrailingSeparator <*> genFixturePath "") $ \(dir, sp) ->
             QC.counterexample (show (storeRowRange dir)) (within (storeRowRange dir) (rowUnder dir sp)),
       runTestM "a row under a directory whose name extends the store directory's lies outside its range" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,,) <$> genHostStoreDir `QC.suchThat` (/= StoreDir driveRoot) <*> QC.elements ["2", "0", "-b", ".a", "x"] <*> genFixturePath "") $ \(StoreDir dir, extension, sp) ->
             QC.counterexample (show (storeRowRange (StoreDir dir))) (not (within (storeRowRange (StoreDir dir)) (rowUnder (StoreDir (dir <> extension)) sp))),
       runTest "a directory's range runs from its separator-ended text to the next character, and the empty directory's is every row" $
@@ -3177,9 +3158,6 @@ testStoreAccessIO = do
         position <- QC.choose (0, T.length sid)
         inserted <- QC.elements [")(A;OICI;FA;;;WD", ")", "(", ";", "-", "0", "7", "x", "S", " ", "a"]
         pure (T.take position sid <> inserted <> T.drop position sid)
-      property prop = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
       -- FILE_ALL_ACCESS, and FILE_GENERIC_READ | FILE_GENERIC_EXECUTE.
       fullControl = 0x1F01FF
       readAndExecute = 0x1200A9
@@ -3519,7 +3497,7 @@ testStoreAccessIO = do
               subauthorities <- QC.vectorOf 4 (QC.arbitrary :: QC.Gen Word32)
               pure (T.intercalate "-" ("S-1-5-21" : map (T.pack . show) subauthorities))
             nameChars = ['A' .. 'Z'] <> ['a' .. 'z'] <> ['0' .. '9'] <> "-_"
-         in property $
+         in quickCheckPasses $
               QC.forAll ((,) <$> userSid <*> QC.listOf1 (QC.elements nameChars)) $ \(userText, serviceName) ->
                 case (sidFromText userText, traverse sidFromText [buildersGroup, fixedOutputGroup]) of
                   (Just user, Just groups) ->
@@ -3559,7 +3537,7 @@ testStoreAccessIO = do
                in if protected then setByte 3 (fromMaybe 0 (BS.indexMaybe bytes 3) .|. 0x10) bytes else bytes
             listing = AllowEntry 0 0x100081 storeCapability
             protectedIn bytes = maybe False (\control -> control .&. 0x10 /= 0) (BS.indexMaybe bytes 3)
-         in property $
+         in quickCheckPasses $
               QC.forAll ((,) <$> QC.resize 6 (QC.listOf genEntry) <*> QC.arbitrary) $ \(specs, protected) -> case traverse encodedEntry specs of
                 Nothing -> QC.counterexample "an entry is not encodable" False
                 Just encoded ->
@@ -3611,7 +3589,7 @@ testStoreAccessIO = do
               `andThen` assertEqual "no bytes" True (refused (addContainerListing BS.empty))
               `andThen` assertEqual "a header alone" True (refused (addContainerListing (BS.take 12 fixture))),
       runTestM "whatever bytes it is given, the right to list is given or refused and never fails" $
-        property $
+        quickCheckPasses $
           QC.forAll (BS.pack <$> QC.resize 120 (QC.listOf QC.arbitrary)) $ \bytes ->
             QC.conjoin
               [ QC.property (either (const True) (const True) (addContainerListing bytes)),
@@ -3698,11 +3676,11 @@ testStoreAccessIO = do
               ]
           ),
       runTestM "every SID of the form S-1-I-S... is accepted and is the trustee of exactly the entries each access intends" $
-        property $
+        quickCheckPasses $
           QC.forAll genSid $ \user ->
             maybe (QC.counterexample ("refused " <> T.unpack user) False) (rendersIntended user) (sidFromText user),
       runTestM "whatever is accepted as a SID, altered or arbitrary, is the trustee of exactly the entries each access intends" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.oneof [genAltered, T.pack <$> QC.arbitrary]) $ \text ->
             maybe (QC.property True) (rendersIntended text) (sidFromText text),
       -- Two parents are missing, as C:\nix is at a drive root before
@@ -3940,7 +3918,7 @@ testStoreAccessIO = do
               "OICI" -> Just passedDownFlags
               "" -> Just 0x0
               _ -> Nothing
-         in property $
+         in quickCheckPasses $
               QC.forAll ((,) <$> genSid <*> genSid) $ \(text, groupText) -> case (sidFromText text, sidFromText groupText) of
                 (Just user, Just builders) ->
                   QC.conjoin
@@ -4053,7 +4031,7 @@ testStoreAccessIO = do
                 ]
           pure (foldr (\(name, bytes) rest -> assertEqual name (Just UnreadableDescriptor) (descriptorDistrust (singleUser user) RootAccess bytes) `andThen` rest) Pass malformed),
       runTestM "a descriptor is read back as it was laid out, and no part of it cut short is read" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> QC.oneof [pure Nothing, Just <$> genSid] <*> genDacl) $ \spec -> case encodedDescriptor spec of
             Nothing -> QC.counterexample "a generated SID does not encode" False
             Just (bytes, expected) ->
@@ -5065,13 +5043,11 @@ testNarKnownAnswer = do
               "reported refusals"
               (replicate 2 "bad archive: NAR contains invalid symlink target")
               (refusal <$> [NAR.NarSymlink "", NAR.NarSymlink "a\NULb"]),
-      runTestM "a malformed archive is reported in the parser's description after the place's words, whatever they say" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \place ->
-              QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \description ->
-                narParseRefusal (T.pack place) (NAR.NarMalformed description) QC.=== T.pack place <> T.pack description
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a malformed archive is reported in the parser's description after the place's words, whatever they say" $
+        quickCheckPasses $
+          QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \place ->
+            QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \description ->
+              narParseRefusal (T.pack place) (NAR.NarMalformed description) QC.=== T.pack place <> T.pack description,
       -- The empty-input SHA-256 in nix-base32: pins digest, alphabet, and
       -- bit order against the value real Nix computes.
       runTest "sha256 empty formats to the known nix-base32 vector" $
@@ -5115,9 +5091,6 @@ testStoreDelete = do
         logicalOf sp = defaultStoreDirText <> "/" <> basenameOf sp
         dep = StorePath (T.replicate 32 "a") "del-dep"
         user = StorePath (T.replicate 32 "b") "del-user"
-        quickCheckPasses property = do
-          result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
         -- Store directories in either host's spelling, the root among
         -- them, and no other with a trailing separator, as an opened
         -- store's has none.
@@ -5908,7 +5881,7 @@ testStoreSize = do
           ["1.8 EiB", "1.1 EiB", "8.0 EiB"]
           (map renderSize [7 * 2 ^ (58 :: Int) - 1, 4728779608739021 * 256, 2 ^ (63 :: Int) - 1]),
       runTestM "renderSize writes a size to within a twentieth of its unit, in the first unit that holds it in 1024 whole units or fewer" $
-        property $
+        quickCheckPasses $
           QC.forAll genSize $ \bytes ->
             let rendered = renderSize bytes
              in QC.counterexample (show bytes <> " is " <> T.unpack rendered) $ case readSize rendered of
@@ -5918,7 +5891,7 @@ testStoreSize = do
                       && bytes `div` unit <= 1024
                       && (unit == 1024 || bytes `div` (unit `div` 1024) > 1024),
       runTestM "renderSize of a negative size is its magnitude's with a minus sign" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.suchThat genSize (> 0)) $ \bytes ->
             renderSize (negate bytes) QC.=== "-" <> renderSize bytes
     ]
@@ -5939,10 +5912,6 @@ testStoreSize = do
             (\w t -> (fromInteger w + fromInteger t / 10, unit)) <$> readMaybe (T.unpack whole) <*> readMaybe (T.unpack tenth)
       _ -> Nothing
     sizeUnitNames = zip ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"] (iterate (* 1024) (1024 :: Integer))
-    property :: (QC.Testable prop) => prop -> IO TestResult
-    property prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | Garbage collection end to end against a temp store: a rooted closure
 -- survives and the orphan goes, the rooted path and what it reaches
@@ -7201,13 +7170,13 @@ testStoreMetadata = do
       -- walk is idempotent and a second registration of a path leaves it
       -- as the first did.
       runTestM "once a node's changes are made it needs no more" $
-        property $
+        quickCheckPasses $
           QC.forAll genNode $ \before ->
             metadataChanges (foldl' (flip applyChange) before (metadataChanges before)) QC.=== [],
       -- A NAR records a file as executable by its owner's execute bit, so
       -- keeping that bit keeps the path's NAR hash.
       runTestM "a canonical mode is 0444 or 0555 and keeps the owner's execute bit" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.choose (0, 0o7777)) $ \perms ->
             let canonical = canonicalPermissions perms
              in QC.counterexample (show canonical) (canonical `elem` [readOnlyPermissions, executablePermissions])
@@ -7334,10 +7303,6 @@ testStoreMetadata = do
       SetModificationTime -> meta {nmModificationTime = storeModificationTime}
       TakeOwnership -> meta {nmOwnership = OwnedByProcess}
     ownerExecutes perms = perms .&. 0o100 /= 0
-    property :: (QC.Testable prop) => prop -> IO TestResult
-    property prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | The hash parts the scan's tests look for: two that share all but one
 -- character, and one whose characters are all the same.
@@ -7634,13 +7599,11 @@ testStoreOps = do
               cutInto sizes bytes = case sizes of
                 size : more | not (BS.null bytes) -> BS.take size bytes : cutInto more (BS.drop size bytes)
                 _ -> [bytes]
-          result <-
-            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll (BS.concat <$> QC.resize 8 (QC.listOf (QC.elements hashPartPieces))) $ \bytes ->
-                QC.forAll (QC.vectorOf (BS.length bytes) (QC.choose (1, storePathHashLen))) $ \sizes ->
-                  Set.fromList (map searchedChunks (cutInto sizes bytes : [[BS.take cut bytes, BS.drop cut bytes] | cut <- [0 .. BS.length bytes]]))
-                    QC.=== Set.singleton (wanted bytes)
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+          quickCheckPasses $
+            QC.forAll (BS.concat <$> QC.resize 8 (QC.listOf (QC.elements hashPartPieces))) $ \bytes ->
+              QC.forAll (QC.vectorOf (BS.length bytes) (QC.choose (1, storePathHashLen))) $ \sizes ->
+                Set.fromList (map searchedChunks (cutInto sizes bytes : [[BS.take cut bytes, BS.drop cut bytes] | cut <- [0 .. BS.length bytes]]))
+                  QC.=== Set.singleton (wanted bytes),
         -- Every pair of cuts, so each hash part lies in one chunk, two and
         -- three.  The first two overlap in all but one character.
         runTest "hash parts at the start, at the end and over one another are found wherever two cuts fall" $
@@ -7667,9 +7630,9 @@ testStoreOps = do
                 pure $
                   (unpacked, narHash, narSize, refs)
                     QC.=== (Right (), CHash.hashBytes whole, BS.length whole, [candidate | candidate <- candidates, any (TE.encodeUtf8 (spHash candidate) `BS.isInfixOf`) units])
-          result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 50} (QC.forAll (genNamingTree (if canLink then namedByHashPart else [])) readOnce)
+          result <- quickCheckPassesOver 50 (QC.forAll (genNamingTree (if canLink then namedByHashPart else [])) readOnce)
           forceRemoveIfExists base
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+          pure result,
         -- The runtime keeps one peak for the life of a process, so a child that
         -- does nothing else reads the file.
         runTestM "a file is hashed and searched in less memory than it has bytes" $ do
@@ -7682,14 +7645,12 @@ testStoreOps = do
           BL.writeFile file (BL.fromChunks (zeros <> [TE.encodeUtf8 (spHash scanMemoryDependency)]))
           (code, out, err) <- Proc.readCreateProcessWithExitCode (Proc.proc self [scanMemoryChildFlag, file]) "" `finally` Dir.removePathForcibly file
           pure (assertEqual "what the child did" (ExitSuccess, unlines ["read to its end: True", "references found: True", "memory held: less than the file's size"], "") (code, out, err)),
-        runTestM "rewriteBytes agrees with a substring replacement model" $ do
-          result <-
-            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll (QC.listOf (QC.elements [97, 98, 99])) $ \bytes ->
-                let input = BS.pack bytes
-                    model = T.replace "bc" "aa" (T.replace "ab" "cc" (TE.decodeUtf8 input))
-                 in TE.decodeUtf8 (rewriteBytes [("ab", "cc"), ("bc", "aa")] input) QC.=== model
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        runTestM "rewriteBytes agrees with a substring replacement model" $
+          quickCheckPasses $
+            QC.forAll (QC.listOf (QC.elements [97, 98, 99])) $ \bytes ->
+              let input = BS.pack bytes
+                  model = T.replace "bc" "aa" (T.replace "ab" "cc" (TE.decodeUtf8 input))
+               in TE.decodeUtf8 (rewriteBytes [("ab", "cc"), ("bc", "aa")] input) QC.=== model,
         runTest "rewriteBytes leaves bytes alone when nothing matches" $
           assertEqual "no match" "clean bytes" (rewriteBytes [("zz", "yy")] "clean bytes"),
         runTest "rewriteBytes ignores an empty needle" $
@@ -8319,13 +8280,11 @@ testNarNameSafety = do
       -- 'legacyTextNameSafety' reads it as text; on every name both can
       -- judge (UTF-8 without a character the text check lets through and
       -- Windows refuses at the create) they must agree.
-      runTestM "the Windows rules refuse what the text check they replace refused" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 5000} $
-            QC.forAll genDeviceLikeName $ \name ->
-              either (const False) (const True) (checkEntryName WindowsNames (TE.encodeUtf8 name))
-                QC.=== legacyTextNameSafety name
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "the Windows rules refuse what the text check they replace refused" $
+        quickCheckPassesOver 5000 $
+          QC.forAll genDeviceLikeName $ \name ->
+            either (const False) (const True) (checkEntryName WindowsNames (TE.encodeUtf8 name))
+              QC.=== legacyTextNameSafety name
     ]
   where
     keepFirstFail Pass acc = acc

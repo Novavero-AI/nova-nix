@@ -28,7 +28,7 @@ import Nix.Host (Host (..))
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNix)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
-import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, positionsFile, runTestM, testEvalState, testOrigin)
+import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, positionsFile, quickCheckPassesOver, runTestM, testEvalState, testOrigin)
 import qualified Test.QuickCheck as QC
 
 -- | What a writer makes of the value a source evaluates to, as the @eval@
@@ -189,7 +189,7 @@ testEvalOutput = do
           pure $
             refusing "cannot convert a function application to JSON" lazy
               `andThen` expecting (positionWritten 3 2) forced,
-        runTestM "the line and column of a position are those its source puts it at, wherever that is" . quickCheckPasses $
+        runTestM "the line and column of a position are those its source puts it at, wherever that is" . quickCheckPassesOver evaluatedCases $
           QC.forAll ((,) <$> QC.chooseInt (0, maxPadding) <*> QC.chooseInt (0, maxPadding)) $ \(newlines, indent) -> QC.ioProperty $ do
             let source = T.replicate newlines "\n" <> T.replicate indent " " <> attributePositionText
                 column = indent + T.length attributePrefix + 1
@@ -351,7 +351,7 @@ testEvalOutput = do
             assertEqual "joined" (Right "a 1") (fmap fst joined)
               `andThen` assertEqual "refusal" (Just "cannot coerce a set to a string: { a = 1; }", Just ["outer", "while evaluating one element of the list"]) (failureOf refused, traceOf refused)
               `andThen` assertEqual "evaluation" (Just "x", Just ["outer"]) (failureOf failed, traceOf failed),
-        runTestM "--json --strict writes what builtins.toJSON does, then a newline, for any value with no function in it" . quickCheckPasses $
+        runTestM "--json --strict writes what builtins.toJSON does, then a newline, for any value with no function in it" . quickCheckPassesOver evaluatedCases $
           QC.forAll (genSource 3) $ \source -> QC.ioProperty $ do
             flagged <- json ForceValues source
             builtin <- evalNixIO root ("builtins.toJSON (" <> source <> ")")
@@ -360,9 +360,8 @@ testEvalOutput = do
               other -> QC.counterexample (T.unpack source <> ": " <> show other) False
       ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 50} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    -- Fewer than a pure property's, since each case evaluates a source.
+    evaluatedCases = 50
 
 -- | Nix source for a value of data alone, of at most the depth given:
 -- integers, floats, strings, Booleans, null, lists and sets.

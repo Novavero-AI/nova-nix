@@ -36,7 +36,7 @@ import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import Test.Archive (archiveOf, directory, executable, file, hardLink, narEntryOf)
-import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, bytesText, exitedMessage, forceRemoveIfExists, hashMismatchMessage, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, bytesText, exitedMessage, forceRemoveIfExists, hashMismatchMessage, quickCheckPasses, runTest, runTestM, testDrvPath, testLogger)
 import qualified Test.QuickCheck as QC
 import Test.Zip (Ending (..), Member (..), OffsetField (..), deflated, directoryMember, gitArchive, stored, withCentralMode, withMode, zipEnding, zipOf)
 
@@ -107,18 +107,14 @@ testFetchzipRoot = do
          in assertEqual "empty" refusal (rootedTree StripRoot (dir []))
               `andThen` assertEqual "two" refusal (rootedTree StripRoot (dir [("a", TreeFile False "a"), ("b", TreeFile False "b")])),
       runTestM "keeping the root leaves any tree as it is" $
-        propertyResult $
+        quickCheckPasses $
           QC.forAll (TreeDirectory <$> genEntries 3) $
             \top -> rootedTree KeepRoot top == Right top,
       runTestM "stripping the root of a directory of one directory gives that directory" $
-        propertyResult $
+        quickCheckPasses $
           QC.forAll ((,) <$> genName <*> genEntries 3) $ \(name, entries) ->
             rootedTree StripRoot (dir [(name, TreeDirectory entries)]) == Right (TreeDirectory entries)
     ]
-  where
-    propertyResult prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Tests: builds

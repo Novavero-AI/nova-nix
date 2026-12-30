@@ -34,22 +34,12 @@ import Nix.Builder.SlotWait
 import Nix.Store.Access (Sid, sidFromText, sidText)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, quickCheckPasses, quickCheckPassesOver, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- | The account whose slot the tests settle.
 account :: Maybe Sid
 account = sidFromText "S-1-5-21-1-2-3-1001"
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property = propertyOver (QC.maxSuccess QC.stdArgs)
-
--- | Run a property over the given number of generated cases.
-propertyOver :: (QC.Testable prop) => Int -> prop -> IO TestResult
-propertyOver cases prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = cases} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | The cases of a property that makes and removes files for each: fewer than
 -- a pure property's, since each costs file system calls.
@@ -112,7 +102,7 @@ testSlotWait = do
               `andThen` assertEqual "apart from the one that sets the slot aside" True (waitFileName sid /= quarantineFileName sid)
           Nothing -> Fail "the tests' SID does not read as a SID",
       runTestM "a record reads back as it was written, whatever the session and the time" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,,) <$> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary) $ \(session, since, boot) ->
             let wait = SlotWait (LogonSession session) since boot
              in parseWait (renderWait wait) QC.=== Just wait,
@@ -130,7 +120,7 @@ testSlotWait = do
           `andThen` assertEqual "a start past 63 bits" Nothing (parseWait "1 2 9223372036854775808")
           `andThen` assertEqual "a record" (Just (SlotWait (LogonSession 1) 2 3)) (parseWait "1 2 3\n"),
       runTestM "a slot waits only while the system lists the session it recorded, and the wait ends at the limit and stays ended as time goes on, whatever the session and the times" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,,) <$> QC.arbitrary <*> QC.choose (-100, 2 * fromIntegral lingeringSessionLimitSeconds) <*> QC.choose (0, 1000)) $ \(session, elapsed, later) ->
             let since = 1000000
                 wait = SlotWait (LogonSession session) since bootedAt
@@ -143,7 +133,7 @@ testSlotWait = do
                     QC.counterexample "too long stays too long" (at elapsed /= WaitedTooLong || at (elapsed + later) == WaitedTooLong)
                   ],
       runTestM "a record of a machine that has started since is over, whatever the session and the times, since the identifier is another session's: one whose start a clock that was set moved back, or on by the drift at most, waits for the limit in uptime" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,,) <$> QC.arbitrary <*> QC.choose (1, 100000) <*> QC.choose (-100, 2 * fromIntegral lingeringSessionLimitSeconds)) $ \(session, extra, elapsed) ->
             let since = 1000000
                 wait = SlotWait (LogonSession session) since bootedAt
@@ -298,7 +288,7 @@ testSlotWait = do
       runTestM "what taking a slot finds follows the verdict for every session, time and answer: the record stays only while the slot waits, and a slot is set aside only at the limit" $
         case account of
           Just sid ->
-            propertyOver fileCases $
+            quickCheckPassesOver fileCases $
               QC.forAll ((,,,) <$> QC.arbitrary <*> QC.choose (-50, 2 * fromIntegral lingeringSessionLimitSeconds) <*> QC.choose (negate (2 * bootDriftSeconds), 2 * bootDriftSeconds) <*> QC.arbitrary) $ \(session, elapsed, bootOffset, isListed) -> QC.ioProperty $
                 withPool $ \pool -> do
                   let wait = SlotWait (LogonSession session) 10000 bootedAt

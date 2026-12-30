@@ -76,7 +76,7 @@ import System.IO (hClose)
 import System.Info (os)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, testLogger, withTempStore)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, testLogger, withTempStore)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
 import qualified System.Posix.Env.ByteString as PosixEnv
@@ -251,15 +251,15 @@ testProxyRules = do
             proxyRoute broken PlainScheme "other.test"
           ],
       runTestM "removing a path's dot segments a second time changes nothing" $
-        property $
+        quickCheckPasses $
           QC.forAll dottedPath $ \path ->
             let once = removeDotSegments path in removeDotSegments once QC.=== once,
       runTestM "a dotted quad of decimal numbers is its own normal form" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.vectorOf 4 (QC.arbitrary :: QC.Gen Word8)) $ \octets ->
             let quad = BS8.intercalate "." (map (BS8.pack . show) octets) in ipv4Normalize quad QC.=== Just quad,
       runTestM "an IPv6 address written in full, or with a run of zero groups as ::, reads back as its bytes" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.vectorOf 8 group) $ \groups ->
             let bytes = Just (BS.pack (concatMap (\g -> [fromIntegral (g `div` 256), fromIntegral g]) groups))
              in inetPton6 (BS8.pack (intercalate ":" (map hex groups))) QC.=== bytes QC..&&. inetPton6 (BS8.pack (compressed groups)) QC.=== bytes
@@ -543,12 +543,6 @@ rawProxyVariable name value action = withProxyVariables [] $ do
   PosixEnv.setEnv (BS.pack (map (fromIntegral . fromEnum) name)) value True
   action True
 #endif
-
--- | A property's QuickCheck result as a test's.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | A test this platform does not run, passed and reported as skipped.
 skipping :: String -> IO TestResult

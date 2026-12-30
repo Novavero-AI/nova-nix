@@ -45,7 +45,7 @@ import Control.Exception (IOException, try)
 import System.Directory (doesDirectoryExist, getTemporaryDirectory, removePathForcibly)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
-import Test.Harness (TestResult (..), andThen, assertEqual, giveSlotsBack, runTest, runTestM, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, giveSlotsBack, quickCheckPasses, runTest, runTestM, testLogger)
 
 #else
 
@@ -78,7 +78,7 @@ import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, setFileMo
 import qualified System.Posix.User.ByteString as User
 import qualified System.Process as Proc
 import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog, pastaChecks, pastaFailureChecks, pastaRunsHere, sandboxPastaVar, withHostPython)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, giveSlotsBack, mkTestBuildDrv, quickCheckPasses, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
 #endif
@@ -114,21 +114,19 @@ testBuildUsersPure = do
           `andThen` assertEqual "both, with the one that creates a symbolic link, which the install grants beside them" CanStartAsAccount (classifyPrivileges [changeNotifyPrivilege, assignPrimaryToken, increaseQuota, createSymbolicLink])
           `andThen` assertEqual "one of the two and the one that creates a link is no more than the one" HoldsOneStartPrivilege (classifyPrivileges [increaseQuota, createSymbolicLink])
           `andThen` assertEqual "the one that creates a link alone starts nothing" RunsUnprivileged (classifyPrivileges [changeNotifyPrivilege, createSymbolicLink]),
-      runTestM "a token's class is set by how many of the two privileges that start a process as another account it holds, in any order and with any others, and the privileges beyond SeChangeNotifyPrivilege are the ones held but it" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.listOf (QC.elements (changeNotifyPrivilege : assignPrimaryToken : increaseQuota : createSymbolicLink : otherPrivileges))) $ \privileges ->
-              let startsHeld = length (filter (`elem` privileges) [assignPrimaryToken, increaseQuota])
-                  expected = case startsHeld of
-                    2 -> CanStartAsAccount
-                    0 -> RunsUnprivileged
-                    _ -> HoldsOneStartPrivilege
-                  beyond = privilegesBeyondChangeNotify privileges
-               in classifyPrivileges privileges QC.=== expected
-                    QC..&&. classifyPrivileges (reverse privileges) QC.=== expected
-                    QC..&&. QC.counterexample "SeChangeNotifyPrivilege is left out" (changeNotifyPrivilege `notElem` beyond)
-                    QC..&&. QC.counterexample "nothing else is" (length beyond + length (filter (== changeNotifyPrivilege) privileges) == length privileges)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a token's class is set by how many of the two privileges that start a process as another account it holds, in any order and with any others, and the privileges beyond SeChangeNotifyPrivilege are the ones held but it" $
+        quickCheckPasses $
+          QC.forAll (QC.listOf (QC.elements (changeNotifyPrivilege : assignPrimaryToken : increaseQuota : createSymbolicLink : otherPrivileges))) $ \privileges ->
+            let startsHeld = length (filter (`elem` privileges) [assignPrimaryToken, increaseQuota])
+                expected = case startsHeld of
+                  2 -> CanStartAsAccount
+                  0 -> RunsUnprivileged
+                  _ -> HoldsOneStartPrivilege
+                beyond = privilegesBeyondChangeNotify privileges
+             in classifyPrivileges privileges QC.=== expected
+                  QC..&&. classifyPrivileges (reverse privileges) QC.=== expected
+                  QC..&&. QC.counterexample "SeChangeNotifyPrivilege is left out" (changeNotifyPrivilege `notElem` beyond)
+                  QC..&&. QC.counterexample "nothing else is" (length beyond + length (filter (== changeNotifyPrivilege) privileges) == length privileges),
       runTest "the user pool is the userpool directory of the state directory it is given" $
         assertEqual "named" ("/s" </> "userpool") (userPoolDir "/s"),
       runTest "the file that sets a slot aside is its SID and a suffix, which the file of its lock never has, so the lock file is never taken for one" $
@@ -184,18 +182,16 @@ testBuildUsersPure = do
               `andThen` assertEqual "locks" Set.empty (modelLocked model),
       runTest "a lock file that cannot be opened refuses the build with the reason" $
         assertEqual "refused" (Left unopenableReason) (evalState (acquireBuildUser (modelDatabase (groupOf (memberNames 2)) (Set.singleton (uidOf 1))) [] "nixbld") (Model Set.empty [])),
-      runTestM "the member taken is the first in the group's order whose lock is free, and the only lock taken is its own" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) <$> QC.choose (1, 6) <*> QC.sublistOf (map uidOf [1 .. 6])) $ \(count, lockedList) ->
-              let locked = Set.fromList lockedList
-                  (outcome, model) = acquired (groupOf (memberNames count)) locked []
-                  firstFree = take 1 [uid | n <- [1 .. count], let uid = uidOf n, Set.notMember uid locked]
-               in case (outcome, firstFree) of
-                    (Right (Just (member, lock)), [uid]) -> memberUid member QC.=== uid QC..&&. lock QC.=== uid QC..&&. modelLocked model QC.=== Set.insert uid locked
-                    (Right Nothing, []) -> modelLocked model QC.=== locked
-                    _ -> QC.counterexample (show outcome) False
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "the member taken is the first in the group's order whose lock is free, and the only lock taken is its own" $
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.choose (1, 6) <*> QC.sublistOf (map uidOf [1 .. 6])) $ \(count, lockedList) ->
+            let locked = Set.fromList lockedList
+                (outcome, model) = acquired (groupOf (memberNames count)) locked []
+                firstFree = take 1 [uid | n <- [1 .. count], let uid = uidOf n, Set.notMember uid locked]
+             in case (outcome, firstFree) of
+                  (Right (Just (member, lock)), [uid]) -> memberUid member QC.=== uid QC..&&. lock QC.=== uid QC..&&. modelLocked model QC.=== Set.insert uid locked
+                  (Right Nothing, []) -> modelLocked model QC.=== locked
+                  _ -> QC.counterexample (show outcome) False,
       runTest "a build slot is the first member, in the group's order, whose lock is free, as a user is, and the account the service runs as is refused" $
         case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1003", "S-1-5-21-1-2-3-1200"] of
           Just [first, second, third, builders] ->
@@ -245,17 +241,15 @@ testBuildUsersPure = do
         let users = buildUsersFor CanStartAsAccount pool "nixbld"
          in assertEqual "no build users" NoBuildUsers (fixedOutputUsers NoBuildUsers)
               `andThen` assertEqual "another group on Windows alone" (System.Info.os == "mingw32") (fixedOutputUsers users /= users),
-      runTestM "a member is a slot or not whatever the others are: the slots are what each member alone is, in the group's order, each with a password in the file, and choosing again changes nothing" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) <$> QC.listOf (QC.choose (1, 40)) <*> QC.listOf (QC.oneof [(\n -> "nixbld" <> BS8.pack (show (n :: Int))) <$> QC.choose (1, 40), BS.pack <$> QC.listOf QC.arbitrary])) $ \(numbers, members) ->
-              let accounts = ordinary numbers
-                  slots = poolMembers OrdinaryPool accounts members
-                  slotOf name = either (const Nothing) Just (TE.decodeUtf8' name) >>= parseSlotName
-               in QC.counterexample "each has a password" (all (maybe False (`elem` accounts) . slotOf) slots)
-                    QC..&&. (slots QC.=== concatMap (poolMembers OrdinaryPool accounts . pure) members)
-                    QC..&&. (poolMembers OrdinaryPool accounts slots QC.=== slots)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a member is a slot or not whatever the others are: the slots are what each member alone is, in the group's order, each with a password in the file, and choosing again changes nothing" $
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.listOf (QC.choose (1, 40)) <*> QC.listOf (QC.oneof [(\n -> "nixbld" <> BS8.pack (show (n :: Int))) <$> QC.choose (1, 40), BS.pack <$> QC.listOf QC.arbitrary])) $ \(numbers, members) ->
+            let accounts = ordinary numbers
+                slots = poolMembers OrdinaryPool accounts members
+                slotOf name = either (const Nothing) Just (TE.decodeUtf8' name) >>= parseSlotName
+             in QC.counterexample "each has a password" (all (maybe False (`elem` accounts) . slotOf) slots)
+                  QC..&&. (slots QC.=== concatMap (poolMembers OrdinaryPool accounts . pure) members)
+                  QC..&&. (poolMembers OrdinaryPool accounts slots QC.=== slots),
       runTest "a logon that gives another account than the one whose slot was taken is refused, naming both, and one that gives the same is not" $
         case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"] of
           Just [locked, other] ->

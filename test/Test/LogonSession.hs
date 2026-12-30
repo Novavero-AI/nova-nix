@@ -24,14 +24,8 @@ import Nix.Builder.LogonSession
     slotWaitsMessage,
   )
 import Nix.Store.Access (sidFromText)
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | What waiting for a thing that is found for the given number of askings
 -- and gone after answers: the wait's answer, how many times it asked and
@@ -77,7 +71,7 @@ testLogonSession = do
           `andThen` assertEqual "a high part" "0x1:0xabcdef01" (sessionText (LogonSession 0x1abcdef01))
           `andThen` assertEqual "the largest" "0xffffffff:0xffffffff" (sessionText (LogonSession maxBound)),
       runTestM "a session's name holds both of its parts, whatever its identifier" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.arbitrary :: QC.Gen Word64) $ \identifier ->
             let named = sessionText (LogonSession identifier)
              in QC.counterexample (T.unpack named) (T.isPrefixOf "0x" named && T.count ":0x" named == 1),
@@ -106,18 +100,18 @@ testLogonSession = do
               `andThen` assertEqual "the question about other sessions could not be answered" (Unanswered "access denied") (checked (Just ours) (Left "access denied") nothing)
               `andThen` assertEqual "the question about the second logon's session could not be answered" (Unanswered "access denied") (checked Nothing nothing (Left "access denied")),
       runTestM "a process of the account always fails the build, whichever session is listed and whatever else was found" $
-        property $
+        quickCheckPasses $
           QC.forAll findings $ \found -> case found of
             BuildHeld session reason -> decideEnding found QC.=== HeldByProcess session reason
             _ -> QC.property True,
       runTestM "a slot waits only while the build's own session is listed and nothing else is found: the session it waits for is that one, and any other finding fails the build" $
-        property $
+        quickCheckPasses $
           QC.forAll findings $ \found -> case decideEnding found of
             BuildSessionRemains session -> found QC.=== BuildChecked (Sessions (Just session) (Right Nothing) (Right Nothing))
             NothingLeft -> found QC.=== BuildChecked (Sessions Nothing (Right Nothing) (Right Nothing))
             _ -> QC.property True,
       runTestM "another session of the account sets the slot aside whatever the build's own session did, and a question that cannot be answered never leaves a build standing" $
-        property $
+        quickCheckPasses $
           QC.forAll findings $ \found -> case found of
             BuildChecked (Sessions _ (Right (Just session)) _) -> decideEnding found QC.=== AnotherSession session
             BuildChecked (Sessions _ (Left reason) _) -> decideEnding found QC.=== Unanswered reason
@@ -131,7 +125,7 @@ testLogonSession = do
         outcome <- foundFor 0
         pure (assertEqual "answer, askings, pauses" (Right Nothing, 1, 0) outcome),
       runTestM "a thing found for some askings is waited out with a pause between askings if it goes within the askings, and is still found if it does not" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.choose (0, 2 * sessionAttempts)) $ \count -> QC.ioProperty $ do
             (result, asked, paused) <- foundFor count
             let goes = count < sessionAttempts

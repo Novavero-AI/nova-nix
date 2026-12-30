@@ -39,14 +39,8 @@ import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, remove
 import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
 import qualified System.Info as Info
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | The tests, over no machine state.
 testDaemonServiceInstall :: IO [Bool]
@@ -79,7 +73,7 @@ pureTests =
         `andThen` assertEqual "an empty argument" ["prog", "", "x"] (splitCommandLine "prog \"\" x")
         `andThen` assertEqual "nothing" [] (splitCommandLine "   "),
     runTestM "what quoteArgument writes, splitCommandLine reads back" $
-      property $
+      quickCheckPasses $
         QC.forAll (QC.listOf (stringOf commandCharacters)) $ \arguments ->
           splitCommandLine ("prog " <> unwords (map quoteArgument arguments)) QC.=== "prog" : arguments,
     runTest "the service's command line names the executable quoted, the daemon and the store" $
@@ -99,7 +93,7 @@ pureTests =
         `andThen` assertEqual "no arguments" Nothing (installedStore "x.exe")
         `andThen` assertEqual "nothing" Nothing (installedStore ""),
     runTestM "the store a service is installed with is the store it reads back" $
-      property $
+      quickCheckPasses $
         QC.forAll (stringOf pathCharacters `QC.suchThat` (not . null)) $ \store ->
           QC.forAll (stringOf pathCharacters) $ \executable ->
             installedStore (serviceCommandLine executable store) QC.=== Just store,
@@ -109,7 +103,7 @@ pureTests =
         `andThen` assertEqual "another directory" False (sameDirectory "C:\\nix\\store" "C:\\nix\\store2")
         `andThen` assertEqual "another drive" False (sameDirectory "C:\\nix\\store" "D:\\nix\\store"),
     runTestM "a directory is the same as itself in other case and with other separators" $
-      property $
+      quickCheckPasses $
         QC.forAll (QC.listOf1 (QC.listOf1 (QC.elements ['a' .. 'z']))) $ \names ->
           let path = "C:\\" <> intercalate "\\" names
            in QC.conjoin
@@ -359,7 +353,7 @@ pureTests =
         case sidFromText "S-1-5-32-545" of
           Nothing -> pure (Fail "the SID the test names is not a SID")
           Just users ->
-            property $
+            quickCheckPasses $
               QC.forAllShow (securityOf (novaNixServiceSid : accounts) [localSystemSid, administratorsSid]) show $ \security ->
                 let toService = handoverFor ToService user
                     startsWith kept node = case (dsDacl kept, dsDacl node) of
@@ -497,7 +491,7 @@ pureTests =
             `andThen` assertEqual "the drive's root is not asked" "C:\\" (everyOne "C:\\")
             `andThen` assertEqual "a part that is . or .. is kept" "C:\\x\\..\\x\\.\\x" (everyOne "C:\\a\\..\\b\\.\\c"),
     runTestM "a path whose directories each have the name it gives them is spelled as it is, and the names that are asked are the paths of its parts" $
-      property $
+      quickCheckPasses $
         QC.forAll (QC.listOf1 (stringOf nameCharacters `QC.suchThat` (not . null))) $ \parts ->
           let path = intercalate "\\" ("C:" : parts)
               (spelling, asked) = runState (spelledAs (\candidate -> Just (Windows.takeFileName candidate) <$ modify' (candidate :)) path) []
@@ -572,7 +566,7 @@ pureTests =
             `andThen` assertEqual "a record reused since is another directory" False (linkedInside directories [0x0002000000000005])
             `andThen` assertEqual "another record is another directory" False (linkedInside directories [0x0001000000000006]),
     runTestM "a name is inside the root only in a directory the walk entered, reuse count and all" $
-      property $
+      quickCheckPasses $
         QC.forAll (QC.arbitrary :: QC.Gen Word64) $ \entered ->
           QC.forAll (QC.arbitrary :: QC.Gen Word64) $ \other ->
             linkedInside (Set.singleton entered) [other] QC.=== (other == entered),
@@ -771,7 +765,7 @@ pureTests =
         `andThen` assertEqual "a drive under the prefix for a device" Nothing (configWay Nothing "\\\\.\\C:\\x\\nix.conf")
         `andThen` assertEqual "a drive's current folder" Nothing (configWay Nothing "C:nix.conf"),
     runTestM "each node on the way is inside the one before it, and the last is the file" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.elements ["C:\\", "D:\\"] <*> QC.listOf1 (QC.elements ["nix", "ProgramData", "a b", "conf.d"])) $ \(root, names) ->
           let file = foldl (Windows.</>) root names
               paths = maybe [] (map wayPath) (configWay Nothing file)
@@ -822,7 +816,7 @@ pureTests =
         `andThen` assertEqual "a part with a colon, which names a stream" True (isLeft (walkableConfigPath "C:\\a\\nix.conf:stream"))
         `andThen` assertEqual "a part with a wildcard" True (isLeft (walkableConfigPath "C:\\a*\\nix.conf")),
     runTestM "a path that is walkable is its own walkable form" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.elements ["C:\\", "d:/", "\\\\?\\E:\\"] <*> QC.listOf1 (QC.elements ["nix", "ProgramData", "a b", "..", ".", "", "conf.d"])) $ \(root, parts) ->
           case walkableConfigPath (root <> intercalate "\\" parts) of
             Left _ -> QC.property True
@@ -1056,7 +1050,7 @@ pureTests =
         assertEqual "the flag of each kind of entry" [True, True, True, True, False, False, False] (map entryInherited [AllowEntry inheritedEntry fullControl user, SpecialAllowEntry 0x9 inheritedEntry fullControl user Nothing, OtherEntry inheritedEntry user, UnknownEntry 0x11 inheritedEntry, UnknownEntry 0x11 0, AllowEntry 0 fullControl user, OtherEntry 0 user]),
     runTestM "a handover leaves no entry for the account it replaces, changes nothing when repeated, and keeps the other entries" $
       withAccountList $ \user accounts ->
-        property $
+        quickCheckPasses $
           QC.forAll (entriesOf accounts) $ \entries ->
             let toService = handoverEntries (handoverFor ToService user) OutsideStorePaths
                 names sid entry = case entry of
@@ -1112,7 +1106,7 @@ pureTests =
             `andThen` assertEqual "the root" False (inStorePath layout "C:\\nix"),
     runTestM "a node of a path in the store handed to the service and back is as it was" $
       withAccountList $ \user accounts ->
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> entriesOf accounts <*> QC.elements [ValidDirectory, ValidLeaf]) $ \(entries, node) ->
             (handoverEntries (handoverFor ToService user) (InStorePath node) entries >>= handoverEntries (handoverFor (FromService endedNothing) user) (InStorePath node)) QC.=== Just entries,
     runTest "a store's directory with the owner and list an install gives it, with or without the entry of the builds' containers' capability, is one an uninstall hands back, and one with any other is not" $
@@ -1130,12 +1124,12 @@ pureTests =
               `andThen` assertEqual "the list of a store with no group" False (installedStoreDirectory [group] (storeDirectorySecurity [])),
     runTestM "a store handed to the service and back is as it was" $
       withAccountList $ \user accounts ->
-        property $
+        quickCheckPasses $
           QC.forAll (entriesOf accounts) $ \entries ->
             (handoverEntries (handoverFor ToService user) OutsideStorePaths entries >>= handoverEntries (handoverFor (FromService endedNothing) user) OutsideStorePaths) QC.=== Just entries,
     runTestM "a store handed to the service and back with the build groups dropped is as it was without the entries of the groups, and handing it back again changes nothing" $
       withGroupAccountList $ \user groups accounts ->
-        property $
+        quickCheckPasses $
           QC.forAll (entriesOf (accounts <> groups)) $ \entries ->
             let dropping = handoverEntries (handoverFor (FromService endedNothing {endedGroups = zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups}) user) OutsideStorePaths
                 allowsGroup entry = case entry of
@@ -1148,7 +1142,7 @@ pureTests =
                   ],
     runTestM "a hand back that drops groups refuses a node or leaves no entry that may name one of them, whatever kinds of entries the node holds and whoever owns it, and handing the result back again changes nothing" $
       withGroupAccountList $ \user groups accounts ->
-        property $
+        quickCheckPasses $
           QC.checkCoverage $
             QC.forAllShow (securityOf (novaNixServiceSid : accounts <> groups) [localSystemSid, administratorsSid]) show $ \security ->
               let handover = handoverFor (FromService endedNothing {endedGroups = zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups}) user
@@ -1217,7 +1211,7 @@ pureTests =
                 `andThen` assertEqual "a build account's file" (Right ownStores, Right ownStores) (bothOrders built),
     runTestM "whatever the list of a node that a build left holds, the node handed back passes the user's check of a store, and a second hand back changes nothing" $
       withAccountList $ \user accounts ->
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> securityOf (novaNixServiceSid : accounts) accounts <*> QC.elements [ValidDirectory, ValidLeaf]) $ \(security, node) ->
             let back = handoverFor (FromService builtInBuilds) user
                 passes = securityDistrust (StoreAccounts user [])

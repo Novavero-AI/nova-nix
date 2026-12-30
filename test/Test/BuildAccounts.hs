@@ -189,7 +189,7 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO.Error (doesNotExistErrorType, mkIOError)
 import qualified System.Info as Info
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket_, finally, onException, try)
@@ -217,12 +217,6 @@ import System.IO (IOMode (ReadMode), hPutStrLn, stderr, withFile)
 import qualified System.Process as Proc
 import Text.Read (readMaybe)
 #endif
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | The tests, over no machine state.
 testBuildAccounts :: IO [Bool]
@@ -864,7 +858,7 @@ nameTests =
         `andThen` assertEqual "another name" Nothing (parseSlotName "builder7")
         `andThen` assertEqual "a number too long to be an account's" [Nothing, Nothing] [parseSlotName "nixbld1234567890", parseSlotName "nixfod1234567890"],
     runTestM "an account's name reads back as the account, for every pool and every number that is one" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.elements allPools <*> QC.choose (1, 999999999)) $ \(pool, number) ->
           parseSlotName (slotName (Slot pool number)) QC.=== Just (Slot pool number),
     runTest "a count is a whole number from 1 to the most there may be, as --build-accounts and --fixed-output-accounts give it" $
@@ -922,7 +916,7 @@ passwordTests =
             `andThen` assertEqual "in a step" False (T.isInfixOf text (T.pack (show (MakeAccount (ordinarySlot 9) (passwordOf 9)))))
             `andThen` assertEqual "in a plan" False (T.isInfixOf text (T.pack (show (installPlan passwordFile (passwordsFor 9) emptySurvey)))),
     runTestM "a password from bytes is one the password file holds, with the four kinds of character a complexity policy counts, and bytes that differ give passwords that do" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> bytesOf passwordRandomBytes <*> bytesOf passwordRandomBytes) $ \(first, second) ->
           let password = passwordText (passwordFromBytes first)
            in QC.conjoin
@@ -973,7 +967,7 @@ fileTests =
         `andThen` assertEqual "a status that is none of them" (Left "nn_build_file_state answered a status it does not have: 9") (fileStateOf 9 0 Unread)
         `andThen` assertEqual "a negative one" (Left "nn_build_file_state answered a status it does not have: -1") (fileStateOf (-1) 0 Unread),
     runTestM "a status is a state exactly when it is one of the nine the check has" $
-      property $
+      quickCheckPasses $
         QC.forAll (QC.choose (-4, 16)) $ \status ->
           isRight (fileStateOf status 0 Unread) QC.=== (status >= 0 && status <= 8),
     runTest "a file is a password file only where Administrators own it, the owner the file's descriptor gives it" $
@@ -988,7 +982,7 @@ fileTests =
             `andThen` assertEqual "Users" True (T.isInfixOf "it is owned by S-1-5-32-545" (refusedFor (sidFromText "S-1-5-32-545")))
             `andThen` assertEqual "no owner" "it has no owner, and Administrators own the file an install writes" (refusedFor Nothing),
     runTestM "a file another account owns is no password file, whatever it holds, and its passwords are not looked at" $
-      property $
+      quickCheckPasses $
         QC.forAllShow ((,) <$> otherOwnerGen <*> entriesGen) (\(owner, entries) -> show (owner, map (fmap passwordText) entries)) $ \(owner, entries) ->
           let state = fileStateOf 3 0 (Contents owner (renderPasswordFile entries))
            in QC.conjoin
@@ -1021,7 +1015,7 @@ fileTests =
             `andThen` assertEqual "it names this build" True (T.isInfixOf "this is build 17762" refusal)
             `andThen` assertEqual "a later build" Nothing (windowsBuildRefusal 26100),
     runTestM "a Windows build is refused exactly when it is below the minimum" $
-      property $
+      quickCheckPasses $
         QC.forAll (QC.oneof [QC.choose (0, 2 * minimumWindowsBuild), QC.elements [minimumWindowsBuild - 1, minimumWindowsBuild, minimumWindowsBuild + 1]]) $ \build ->
           isJust (windowsBuildRefusal build) QC.=== (build < minimumWindowsBuild),
     runTest "the password file has a line for each account, its name, a tab and its password" $
@@ -1036,7 +1030,7 @@ fileTests =
             `andThen` assertEqual "an empty file" (Right []) (parsePasswordFile "")
             `andThen` assertEqual "no line feed at the end" (Right [(ordinarySlot 3, passwordOf 3)]) (parsePasswordFile (TE.encodeUtf8 ("nixbld3\t" <> passwordText (passwordOf 3)))),
     runTestM "a password file reads back as the accounts it was written for" $
-      property $
+      quickCheckPasses $
         QC.forAllShow entriesGen (show . map (fmap passwordText)) $ \entries ->
           parsePasswordFile (renderPasswordFile entries) QC.=== Right entries,
     runTest "a file that is not accounts and their passwords is refused, and the refusal does not say what was in it" $
@@ -1185,7 +1179,7 @@ planTests =
             `andThen` assertEqual "a link or a file in its place, whatever is made" True (all (\making -> mentions "/state is a file or a link" (refusalWith making StateNotADirectory)) (MakesNone : makes))
             `andThen` assertEqual "the plan of an install that makes the state directory is a plan" True (all (\making -> isRight (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = StateMissing, svMaking = making})) makes),
     runTestM "no refusal of an install says to use the store once, whatever the store lacks and whatever is at the password file" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,,) <$> anySurveyGen <*> QC.elements [MakesNone, MakesState, MakesStore, MakesRoot] <*> QC.elements fileStates) $ \(survey, making, state) ->
           QC.counterexample "a refusal says to use the store once" (not (mentions "use the store once" (refusalsFor survey {svFile = state, svMaking = making}))),
     runTest "a store's directory the install makes is given the owner, list and label of a service's store after the groups and before the password file, and one it does not make is not" $
@@ -1208,7 +1202,7 @@ planTests =
             `andThen` assertEqual "the directory it gave" (Right (StoreAt storeDirectory (Just (storeDirectorySecurity [groupSid], True)))) (svStore <$> after)
             `andThen` assertEqual "the next install plans, and resets nothing" (Right (Right [])) (fmap (fmap storeResets . installPlanFor) after),
     runTestM "an install that is asked for no count keeps every account there is, in each pool" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.sublistOf [1 .. keptRange] <*> QC.sublistOf [1 .. keptRange]) $ \(ordinary, fixedOutput) ->
           let made = map ordinarySlot ordinary <> map fixedOutputSlot fixedOutput
               passwords = passwordsForPools [(pool, unSlotCount (poolSize defaultPoolSizes made pool)) | pool <- allPools]
@@ -1220,12 +1214,12 @@ planTests =
        in assertEqual "five" 5 (length (refusalsOf (installPlan passwordFile (passwordsFor 2) everything)))
             `andThen` assertEqual "no steps" True (isLeft (installPlan passwordFile (passwordsFor 2) everything)),
     runTestM "an install is refused exactly when an account it would make is another's" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> anySurveyGen) $ \(count, survey) ->
           let blocked = or [not (isOwnAccount occupant) | (number, occupant) <- Map.toList (psAccounts (poolSurvey OrdinaryPool survey)), number <= count]
            in isLeft (installPlan passwordFile (passwordsFor count) survey) QC.=== blocked,
     runTestM "an install again changes nothing but the passwords, which it gives back from the file" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
           case installPlan passwordFile (passwordsFor count) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1233,14 +1227,14 @@ planTests =
               let after = applySteps steps survey
                in installPlan passwordFile (passwordsFor count) after QC.=== Right (againSteps (passwordsFor count)),
     runTestM "an install again of both pools changes nothing but the passwords, which it gives back from the file, in each pool" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange) <*> installedBothGen) $ \(ordinary, fixedOutput, survey) ->
           let passwords = passwordsForPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]
            in case installPlan passwordFile passwords survey of
                 Left refusals -> QC.counterexample (show refusals) False
                 Right steps -> installPlan passwordFile passwords (applySteps steps survey) QC.=== Right (againSteps passwords),
     runTestM "an install and then an uninstall leaves the machine as it was, but for the accounts that were nova-nix's, which are gone" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
           case installPlan passwordFile (passwordsFor count) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1258,7 +1252,7 @@ planTests =
                           svServiceRights = 0
                         },
     runTestM "the undoing of an install on a machine with none of it leaves the machine as it was" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> foreignGen) $ \(count, survey) ->
           case installPlan passwordFile (passwordsFor count) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1267,7 +1261,7 @@ planTests =
                   undone = foldl' (flip applyUndo) installed (undosOf Nothing steps)
                in undone QC.=== survey,
     runTestM "an install of both pools and then an uninstall leaves the machine as it was, but for the accounts that were nova-nix's, which are gone" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange) <*> installedBothGen) $ \(ordinary, fixedOutput, survey) ->
           case installPlan passwordFile (passwordsForPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1288,7 +1282,7 @@ planTests =
                             }
                       ),
     runTestM "the undoing of an install of both pools on a machine with none of it leaves the machine as it was" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange) <*> foreignGen) $ \(ordinary, fixedOutput, survey) ->
           case installPlan passwordFile (passwordsForPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1371,7 +1365,7 @@ planTests =
             `andThen` never "fix its owner and access list" (concatMap refused [(handMadeFolder foreignSid, handMadeFile foreignSid), (exactFolder, handMadeFile foreignSid)])
             `andThen` assertEqual "the other refusals stand beside" 2 (length (refusalsFor (withConfig exactFolder (handMadeFile foreignSid)) {svDomain = DomainController})),
     runTestM "an install leaves the system folder as an install gives it and the file as it was, which a second install leaves as it is, whatever the machine had" $
-      property $
+      quickCheckPasses $
         QC.forAll configGen $ \survey ->
           case installPlan passwordFile (passwordsFor 1) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1404,7 +1398,7 @@ planTests =
             `andThen` assertEqual "a folder that was made is kept, and no action removes it" [Irreversible (T.pack ("the folder " <> configFolder <> ", which this install made, was kept, empty and protected, so that no other account can make it"))] (undoStep Nothing ConfigMade (MakeConfigFolder configFolder))
             `andThen` assertEqual "a list that was given is put back, by the descriptor read before" [Reverse restoring] (undoStep Nothing (ConfigProtected oldFolderSecurity) (ProtectConfigFolder configFolder)),
     runTestM "the undoing of an install on a machine with a system configuration leaves the folder as it was, but for a folder the install made, which is kept protected" $
-      property $
+      quickCheckPasses $
         QC.forAll configGen $ \survey ->
           case installPlan passwordFile (passwordsFor 1) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -1530,7 +1524,7 @@ planTests =
             `andThen` assertEqual "and of one that names none" Nothing (uninstallStoreDirectory (uninstallKept [] []))
             `andThen` assertEqual "a preview is made once, of the one store" 1 (length (execState (previewing (\store -> modify' (store :)) plan) [])),
     runTestM "an uninstall deletes a group wherever a store is named and keeps it where none is, takes every account, right and entry of the pool either way, removes the files and then hands the store back before anything of a pool goes, and leaves no allow entry of a deleted group in the store's directory" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> storeDirectoryGen <*> QC.sublistOf allPools) $ \(store, pools) ->
           let survey = (installedPools [(pool, [1, 2]) | pool <- pools]) {svStore = store}
               isNamed = store /= StoreUnplaced
@@ -1567,7 +1561,7 @@ planTests =
                           QC..&&. QC.counterexample "a group is deleted before the hand back" (all (\(index, _) -> all (< index) handBacks) deletions)
                           QC..&&. QC.counterexample "an allow entry of a deleted group is left" (allowedAfter QC.=== []),
     runTestM "an uninstall that names no store, and one that names it after, remove the accounts, hand the store back and delete the groups, each group being kept in between with nothing of its own" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange)) $ \(ordinary, fixedOutput) ->
           let installed = installedBothSurvey [1 .. ordinary] [1 .. fixedOutput]
               first = afterUninstall (uninstallPlan installed) installed
@@ -1714,7 +1708,7 @@ planTests =
        in assertEqual "a staged file, a staged link or directory, and the password file" [staged, staged, storedPasswordFile] (handBackRemoved (handBackOf [DeleteStagedFile storedPasswordFile stagedIdentity, DeleteStagedEntry storedPasswordFile, DeletePasswordFile storedPasswordFile]))
             `andThen` assertEqual "a hand back that removes none" [] (handBackRemoved (handBackOf [])),
     runTestM "what an uninstall is described as doing is what the run does, in its order, the hand back of the store after the files, the service's rights and the store's directory, and a group is kept as often as it is described as kept" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> storeDirectoryGen <*> QC.sublistOf allPools) $ \(store, pools) ->
           case uninstallPlan ((installedPools [(pool, [1, 2]) | pool <- pools]) {svStore = store}) of
             Left reason -> QC.counterexample ("refused: " <> T.unpack reason) False
@@ -1740,7 +1734,7 @@ planTests =
         `andThen` assertEqual "one" "1 entry" (describeEntries 1)
         `andThen` assertEqual "many" "12 entries" (describeEntries 12),
     runTestM "the steps of an install are described one to a line, and no line shows a password" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
           case installPlan passwordFile (passwordsFor count) survey of
             Left refusals -> QC.counterexample (show refusals) False
@@ -2648,7 +2642,7 @@ networkTests =
             `andThen` assertEqual "it names the key" True (T.isInfixOf "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa" refusal)
             `andThen` assertEqual "it says what to do" True (T.isInfixOf "set it to 0" refusal),
     runTestM "a part is missing or is there, and never both: the engine's survey is told apart by the parts, whatever state each is in" $
-      property $
+      quickCheckPasses $
         QC.forAll anyRuleGen $ \rule ->
           let missing = missingParts rule
               there = presentParts rule
@@ -2660,7 +2654,7 @@ networkTests =
                   QC.counterexample "a rule has no gap exactly where nothing is missing, nothing is at fault and every filter is what an install adds for the driver's principals" (isNothing (ruleGap groupSid driverPrincipals rule) == (isNoParts missing && Set.null (rsFaults rule) && standsFor driverPrincipals rule))
                 ],
     runTestM "a filter is stale exactly where it stands with principals other than the driver's, whatever their order, and a filter that does not stand is never stale" $
-      property $
+      quickCheckPasses $
         QC.forAll ((,) <$> anyRuleGen <*> QC.shuffle driverPrincipals) $ \(rule, reordered) ->
           let wanted = Set.fromList [filt | (filt, state) <- Map.toList (rsFilters rule), isStandingWith otherPrincipals state]
            in QC.conjoin
@@ -2669,7 +2663,7 @@ networkTests =
                   QC.counterexample "a rule is not stale for the principals it holds" (staleFilters otherPrincipals rule QC.=== Set.fromList [filt | (filt, state) <- Map.toList (rsFilters rule), isStandingWith driverPrincipals state])
                 ],
     runTestM "an install over any state of the rule that is not refused leaves it whole for the group, and installing again adds none" $
-      property $
+      quickCheckPasses $
         QC.forAll installedGen $ \survey ->
           case installPlan passwordFile (passwordsFor 1) survey of
             Left refusals -> QC.counterexample (show refusals) False

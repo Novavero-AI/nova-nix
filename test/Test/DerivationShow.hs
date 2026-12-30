@@ -36,7 +36,7 @@ import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Info (os)
-import Test.Harness (DerivationFixtures (..), TestResult (..), andThen, assertEqual, derivationFixtureFiles, derivationFixtures, derivationFixturesVar, fixturesIncomplete, fixturesNamed, forceRemoveIfExists, genDrvName, genFixturePath, runTest, runTestM, withDerivationFixtures)
+import Test.Harness (DerivationFixtures (..), TestResult (..), andThen, assertEqual, derivationFixtureFiles, derivationFixtures, derivationFixturesVar, fixturesIncomplete, fixturesNamed, forceRemoveIfExists, genDrvName, genFixturePath, quickCheckPasses, runTest, runTestM, withDerivationFixtures)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -306,15 +306,12 @@ testDerivationJson = do
           `andThen` assertEqual "builder" (Just "[json.exception.type_error.316] invalid UTF-8 byte at index 0: 0xFF") (refusal bare {drvBuilder = "\255"})
           `andThen` assertEqual "argument" (Just "[json.exception.type_error.316] invalid UTF-8 byte at index 0: 0xFE") (refusal bare {drvArgs = ["ok", "\254"]})
           `andThen` assertEqual "valid four-byte sequences and the edges of each range pass" Nothing (refusal bare {drvEnv = Map.fromList [("k", "\240\159\152\128\244\143\191\191\237\159\191\238\128\128\194\128\223\191\224\160\128")]}),
-      runTestM "a string is refused exactly when it is not UTF-8, and then in nlohmann's words" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genBytes agreesWithDecoder)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "inputs listed in another order, or twice, encode alike, and their members ascend" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genInputs inputsAreSets)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "the environment encodes as the strings it holds, and the document parses back to itself" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genEnvironment environmentRoundTrips)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "a string is refused exactly when it is not UTF-8, and then in nlohmann's words" $
+        quickCheckPasses (QC.forAll genBytes agreesWithDecoder),
+      runTestM "inputs listed in another order, or twice, encode alike, and their members ascend" $
+        quickCheckPasses (QC.forAll genInputs inputsAreSets),
+      runTestM "the environment encodes as the strings it holds, and the document parses back to itself" $
+        quickCheckPasses (QC.forAll genEnvironment environmentRoundTrips)
     ]
   where
     hashed spelling = withOutput (outputAt sourcePath "sha256" spelling)
@@ -713,9 +710,8 @@ refusalsAgainst goldens = do
           (_, Left err) -> Fail err,
       -- Upstream reads a hash without a prefix by its length, and hashes
       -- and writes it in base 16.
-      runTestM "a fixed output's hash reads as the same output in base 16, nix32 and base64, whatever its algorithm and method" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genFixedFile readsInAnySpelling)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a fixed output's hash reads as the same output in base 16, nix32 and base64, whatever its algorithm and method" $
+        quickCheckPasses (QC.forAll genFixedFile readsInAnySpelling),
       -- The path is made from the digest, in whatever spelling it is read.
       runTest "a fixed output's hash is read in each spelling a hash takes and held in base 16, and the path is checked against it" $
         case madePath FlatIngestion of

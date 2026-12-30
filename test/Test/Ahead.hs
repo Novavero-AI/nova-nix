@@ -23,7 +23,7 @@ import GHC.Conc (STM, TVar, ThreadStatus (ThreadRunning), atomically, newTVarIO,
 import qualified Nix.Realise as Realise
 import Nix.Realise.Ahead (Attempt (..), fetchAhead, fetchesOf, sideBySide)
 import Nix.Store.Path.Internal (StorePath (..))
-import Test.Harness (TestResult (..), assertEqual, runTest, runTestM)
+import Test.Harness (assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- | What a fake cache answers about each path, and how a fetch of it ends.
@@ -83,7 +83,7 @@ testAhead :: IO [Bool]
 testAhead = do
   putStrLn "realise/ahead"
   unchanged <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll ((,,) <$> genCache <*> (Set.fromList <$> paths) <*> paths) $ \(cache, locked, wanted) -> QC.ioProperty $ do
         (outcome, valid, _, _) <- substituted cache locked wanted 0
         together <- traverse (substituted cache locked wanted) [1, 2, 16]
@@ -92,7 +92,7 @@ testAhead = do
   -- Each question yields so many times before its answer, a 'Left' for one
   -- that fails.
   answered <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll ((,) <$> QC.chooseInt (1, 6) <*> QC.listOf ((,) <$> QC.chooseInt (0, 5) <*> QC.frequency [(8, Right <$> anyLetter), (1, Left <$> anyLetter)])) $ \(limit, questions) -> QC.ioProperty $ do
         answers <- sideBySide limit isLeft (\(pauses, answer) -> answer <$ replicateM_ pauses yield) questions
         let expected = map snd questions
@@ -100,14 +100,12 @@ testAhead = do
               (before, rest) -> before ++ take 1 rest
         pure (QC.counterexample (show answers) (answers `isPrefixOf` expected && needed `isPrefixOf` answers))
   sequence
-    [ runTest "a realisation after fetches side by side ends as it does alone, with the same paths valid where it succeeds and no fewer where it fails, and no fetch begins before what its path references is valid" $
-        if QC.isSuccess unchanged then Pass else Fail (T.pack (QC.output unchanged)),
+    [ runTest "a realisation after fetches side by side ends as it does alone, with the same paths valid where it succeeds and no fewer where it fails, and no fetch begins before what its path references is valid" unchanged,
       runTest "an output of a derivation the plan builds is not fetched, and holds back what references it" $
         let offers = Map.fromList [(lettered path, Realise.Offered path (map lettered references)) | (path, references) <- [('b', ""), ('c', "bc"), ('d', "")]]
             plan = Realise.MissingPaths {Realise.mpBuild = Set.singleton (lettered 'a'), Realise.mpSubstitute = Map.keysSet offers, Realise.mpUnknown = Set.empty, Realise.mpDownloadSize = 0, Realise.mpNarSize = 0}
          in assertEqual "fetches" (Map.fromList [(lettered 'c', ('c', Set.singleton (lettered 'b'))), (lettered 'd', ('d', Set.empty))]) (fetchesOf (const [lettered 'b']) offers plan),
-      runTest "what is asked side by side is answered in the order asked, whichever answer comes first, and up to the first that fails at least" $
-        if QC.isSuccess answered then Pass else Fail (T.pack (QC.output answered)),
+      runTest "what is asked side by side is answered in the order asked, whichever answer comes first, and up to the first that fails at least" answered,
       runTestM "no more fetches, or questions, run at once than the limit, and as many as it allows do" $
         assertEqual "the most at once" [3, 3] <$> traverse mostAtOnce [fetching, asking],
       runTestM "an exception of a fetch, or of a question, and an interrupt followed by another, go up once none runs" $

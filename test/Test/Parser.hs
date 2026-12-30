@@ -53,7 +53,7 @@ import Nix.Parser.ParseError (renderParseError)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixBytesOn, evalNixIO, evalNixIOIn, evalNixIOStoreDir, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testSessionStore, testVar, textLogger, upstreamBaseEnvNames, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixBytesOn, evalNixIO, evalNixIOIn, evalNixIOStoreDir, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, quickCheckPasses, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testSessionStore, testVar, textLogger, upstreamBaseEnvNames, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -451,10 +451,7 @@ testLexer = do
 testLineEndings :: IO [Bool]
 testLineEndings = do
   putStrLn "parser/line-endings"
-  let quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      positionsIn label source expected =
+  let positionsIn label source expected =
         assertRight label (tokenize "<test>" source) $ \toks ->
           assertEqual label expected [(locLine tok, locCol tok) | tok <- toks, locToken tok /= TokEOF]
       xAt label source expected =
@@ -691,9 +688,6 @@ genLineEndingSource = concat <$> QC.listOf (QC.oneof (map sequence fragments))
 testPathTokens :: IO [Bool]
 testPathTokens = do
   putStrLn "parser/path-tokens"
-  let quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
   sequence
     [ cut "a slash after the head's own is a token" "./a//${b}" [start "./a/", text "/", interpolated "b"],
       cut "text is cut at a slash that no name follows" "./a/${b}//c" [start "./a/", interpolated "b", text "/", text "/c"],
@@ -1640,12 +1634,9 @@ testParseWarningsIO = do
 testSourceBytes :: IO [Bool]
 testSourceBytes = do
   putStrLn "parser/source-bytes"
-  let quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      -- NUL is left out: upstream refuses a literal that holds one
-      -- (unescapeStr, lexer.l at 2.36.0).
-      literalBytes = BS.pack <$> QC.listOf (QC.choose (1, maxBound :: Word8))
+  -- NUL is left out: upstream refuses a literal that holds one
+  -- (unescapeStr, lexer.l at 2.36.0).
+  let literalBytes = BS.pack <$> QC.listOf (QC.choose (1, maxBound :: Word8))
       literalText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (/= '\NUL'))
       -- An LF would end the line, and a NUL is refused as literalText's
       -- is; 'stringLiteralText' escapes a CR.
@@ -1770,10 +1761,7 @@ literalEscape _ = Nothing
 testStringAttrKeys :: IO [Bool]
 testStringAttrKeys = do
   putStrLn "parser/string-attr-keys"
-  let quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      parsedAs source = (\parsed -> (parsedNames parsed, parsedExpr parsed)) <$> parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source))
+  let parsedAs source = (\parsed -> (parsedNames parsed, parsedExpr parsed)) <$> parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source))
       keyText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (/= '\NUL'))
       errorAt err = (peLine err, peCol err, peMessage err)
       boundAt name = EAttrs False [NamedBinding (testPos 1 3) (StaticKey name) (ELit (NixInt 1))] NoCaptureInfo

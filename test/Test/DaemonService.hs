@@ -26,7 +26,7 @@ import System.Exit (ExitCode (..))
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
 import Control.Exception (AsyncException (ThreadKilled), IOException, toException, try)
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 #else
 import Control.Exception (AsyncException (ThreadKilled), IOException, bracket, toException, try)
 import Data.Traversable (for)
@@ -36,14 +36,8 @@ import System.FilePath ((</>))
 import System.Info (os)
 import System.Timeout (timeout)
 import Test.DaemonTree (onFolder)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM, withEnvVar)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickCheckPasses, runTest, runTestM, withEnvVar)
 #endif
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | A logger that writes nothing.
 silent :: Logger
@@ -71,7 +65,7 @@ testDaemonService = do
         assertEqual "the sum" (fromIntegral helperEndSeconds + heldNodeWaitSeconds + slotReleaseSeconds + slotLogonSeconds) stopWaitSeconds
           `andThen` assertEqual "more than any part alone" True (all (< stopWaitSeconds) [fromIntegral helperEndSeconds, heldNodeWaitSeconds, slotReleaseSeconds, slotLogonSeconds]),
       runTestM "an exit status a code can hold is that code, and any other status is 1"
-        $ property
+        $ quickCheckPasses
         $ QC.conjoin
           [ QC.forAll (QC.choose (1, fromIntegral maxCode)) (\status -> codeOf (ExitFailure status) == fromIntegral status),
             QC.forAll (QC.oneof [QC.choose (minBound, 0), QC.choose (fromIntegral maxCode + 1, maxBound)]) (\status -> codeOf (ExitFailure status) == 1)
@@ -91,7 +85,7 @@ testDaemonService = do
           `andThen` assertEqual "none" "" (takeUtf16 0 astral)
           `andThen` assertEqual "less than none" "" (takeUtf16 (-1) astral),
       runTestM "a text cut to a number of UTF-16 units is the longest prefix that fits in them" $
-        property $
+        quickCheckPasses $
           QC.forAll ((,) <$> QC.choose (0, 12) <*> QC.listOf (QC.elements ['a', '\xFFFF', pair])) $ \(limit, chars) ->
             let text = T.pack chars
                 cut = takeUtf16 limit text

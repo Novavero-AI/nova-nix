@@ -38,7 +38,7 @@ import Nix.Store.Path (StoreDir (..), storePathBasename, storePathToFilePath, wi
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, forceRemoveIfExists, runTest, runTestM, unexpectedOps)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, unexpectedOps)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -254,7 +254,7 @@ testPcPlan = do
           ( [refusal (pathEntry entry) [entry] | entry <- ["", "bin", "C:bin", "a;C:\\b", "\"C:\\b\"", "\\", "\\\\", "%USERPROFILE%bin", "%USERPROFILE", "%%\\b", "C:\\\tools", "C:\\a\0"]]
               <> [assertRight entry (pathEntry entry) (const Pass) | entry <- ["C:\\b", "c:/b", "%USERPROFILE%\\b", "%TOOLS%", "%TOOLS%/b", "%HOMEDRIVE%%HOMEPATH%\\b", "\\\\server\\share"]]
           ),
-      runTestM "taking out the entry that was added gives back any PATH, to the letter" . holdsFor $
+      runTestM "taking out the entry that was added gives back any PATH, to the letter" . quickCheckPasses $
         QC.forAll genPath $ \path ->
           QC.forAll genEntry $ \entry ->
             not (hasEntry variables entry path) QC.==>
@@ -262,7 +262,7 @@ testPcPlan = do
                 [ removeEntry variables entry (addEntry entry path) QC.=== path,
                   QC.property (hasEntry variables entry (addEntry entry path))
                 ],
-      runTestM "a change made twice to a PATH that repeats no entry is made once" . holdsFor $
+      runTestM "a change made twice to a PATH that repeats no entry is made once" . quickCheckPasses $
         QC.forAll (T.intercalate ";" . nubOrd . T.splitOn ";" <$> genPath) $ \path ->
           QC.forAll genEdit $ \edit ->
             applyEdit variables edit (applyEdit variables edit (Just path)) QC.=== applyEdit variables edit (Just path),
@@ -302,12 +302,12 @@ testPcRecord :: IO [Bool]
 testPcRecord = do
   putStrLn "pc record:"
   sequence
-    [ runTestM "a record is read back as it was written" . holdsFor $
+    [ runTestM "a record is read back as it was written" . quickCheckPasses $
         QC.forAll genState $ \state ->
           let written = renderJson (stateJson state)
               found = either (const Nothing) readState (parseJsonBytes written)
            in QC.conjoin [found QC.=== Just state, (renderJson . stateJson <$> found) QC.=== Just written],
-      runTestM "a generation's plan is read back as it was written" . holdsFor $
+      runTestM "a generation's plan is read back as it was written" . quickCheckPasses $
         QC.forAll genPlan $ \plan ->
           let written = renderJson (planJson plan)
               found = either (const Nothing) (readRecordedPlan windowsStoreDir) (parseJsonBytes written)
@@ -491,12 +491,6 @@ genMaybe gen = QC.oneof [pure Nothing, Just <$> gen]
 
 few :: QC.Gen a -> QC.Gen [a]
 few = QC.resize 4 . QC.listOf
-
--- | A property as a test's result.
-holdsFor :: (QC.Testable property) => property -> IO TestResult
-holdsFor property = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-  pure $ if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))
 
 genPath :: QC.Gen Text
 genPath = T.intercalate ";" <$> QC.resize 6 (QC.listOf (QC.elements ["", "C:\\a", "c:\\A\\", "C:\\b", "%X%\\c", "D:\\ d"]))

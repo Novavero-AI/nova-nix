@@ -70,7 +70,7 @@ import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.IO.Unsafe (unsafeDupablePerformIO)
 import System.Mem (performMajorGC)
-import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -913,7 +913,7 @@ testZipReader = do
       gitStreamed = dir [("pkg", gitStreamedRoot)]
   mixedOnce <- treeOf mixed
   everyNameCopied <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.listOf1 (QC.listOf1 (QC.elements ['a' .. 'z']))) $ \names ->
         QC.ioProperty $ do
           let archive = zipOf [stored (BC.pack name) "x" | name <- names]
@@ -922,13 +922,13 @@ testZipReader = do
           seeked <- readSeeking (BS.length archive) sinkedTree archive
           pure (holdsNone streamed && maybe False (holdsNone . snd) seeked)
   everyLimitKept <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.listOf (QC.choose (0, 20))) $ \offsets ->
         QC.forAll (QC.choose (0, 6)) $ \limit ->
           let held bound = foldl' (\acc (index, offset) -> retainEntry bound offset (index :: Int) acc) Map.empty (zip [0 ..] offsets)
            in Map.toAscList (held (Just limit)) == take (limit + 1) (Map.toAscList (held Nothing))
   everySpanChecked <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.listOf genRange) $ \ranges ->
         let overlap (beginA, sizeA) (beginB, sizeB) =
               sizeA > 0 && sizeB > 0 && beginA < beginB + toInteger sizeB && beginB < beginA + toInteger sizeA
@@ -940,17 +940,17 @@ testZipReader = do
             (_, _, matched) = foldl' step (emptyCover, [], True) ranges
          in matched
   everyPieceChecksummed <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.listOf (QC.choose (0, 255))) $ \bytes ->
         QC.forAll (QC.choose (0, 70)) $ \piece -> crc32In piece (BS.pack bytes) == crc32 (BS.pack bytes)
   everyChunking <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.listOf1 (QC.choose (1, 40))) $ \sizes ->
         QC.ioProperty $ do
           (_, split) <- readChunks sinkedTree (chunkedBy sizes mixed)
           pure (either (Left . fetchMessage) Right split == mixedOnce)
   everyPiece <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.choose (1, 200)) $ \piece ->
         QC.ioProperty $ do
           seeked <- readSeeking piece sinkedTree mixed
@@ -962,7 +962,7 @@ testZipReader = do
   filledOnce <- treeOf filledZstd
   shortOnce <- treeOf shortZstd
   everyZstdReading <-
-    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+    quickCheckPasses $
       QC.forAll (QC.listOf1 (QC.choose (1, 40))) $ \sizes ->
         QC.forAll (QC.choose (1, 200)) $ \piece ->
           QC.ioProperty $ do
@@ -1013,12 +1013,10 @@ testZipReader = do
         descriptor <- treeOfMembers [(deflated "f" "wide wide wide") {memberZip64 = True, memberTrailer = DescriptorSigned}]
         let expected = Right (dir [("f", plain "wide wide wide")])
         pure (assertEqual "extra" expected inHeader `andThen` assertEqual "descriptor" expected descriptor),
-      runTest "every chunking of an archive reads the same" $
-        if QC.isSuccess everyChunking then Pass else Fail (T.pack (QC.output everyChunking)),
+      runTest "every chunking of an archive reads the same" everyChunking,
       runTestM "the entries of a mixed archive are the ones written" $
         pure (assertEqual "tree" (Right mixedTree) mixedOnce),
-      runTest "the seeking reader reads an archive the same as the stream does, whatever the size of its reads" $
-        if QC.isSuccess everyPiece then Pass else Fail (T.pack (QC.output everyPiece)),
+      runTest "the seeking reader reads an archive the same as the stream does, whatever the size of its reads" everyPiece,
       runTestM "a checksum that is not the contents' is refused with both" $
         assertEqual "refusal" (Left ("cannot read file from tarball: ZIP bad CRC: 0x" <> T.pack (showHex (crc32 body) "") <> " should be 0xdeadbeef"))
           <$> treeOfMembers [(deflated "f" body) {memberCrc = Just 0xdeadbeef}],
@@ -1135,7 +1133,7 @@ testZipReader = do
         pure
           ( assertEqual "filled" (Left "cannot read file from tarball: Truncated zstd file body") filledOnce
               `andThen` assertEqual "short" (Right (dir [("f", plain (repeated (zstdOutputBytes + 10)))])) shortOnce
-              `andThen` (if QC.isSuccess everyZstdReading then Pass else Fail (T.pack (QC.output everyZstdReading)))
+              `andThen` everyZstdReading
           ),
       runTestM "a zstd frame whose output is a whole number of buffers is refused at the entry's end, whatever its blocks and wherever a read ends" $ do
         let entry frames contents = zipOf [(compressedWith 93 "f" contents) {memberPayload = Just (BS.concat frames)}]
@@ -1401,10 +1399,8 @@ testZipReader = do
         let readings = ("stream", streamed) : [("seeking", tree) | Just (_, tree) <- [seeked]]
             check (label, result) = assertEqual label (7, []) (length (names result), filter (within retained) (names result))
         pure (assertEqual "both readers read" 2 (length readings) `andThen` foldr (andThen . check) Pass readings),
-      runTest "any name either reader gives is a copy, holding none of the archive's chunk" $
-        if QC.isSuccess everyNameCopied then Pass else Fail (T.pack (QC.output everyNameCopied)),
-      runTest "an entry kept of a central directory under a limit is among the first past the limit by offset, and the first of an offset" $
-        if QC.isSuccess everyLimitKept then Pass else Fail (T.pack (QC.output everyLimitKept)),
+      runTest "any name either reader gives is a copy, holding none of the archive's chunk" everyNameCopied,
+      runTest "an entry kept of a central directory under a limit is among the first past the limit by offset, and the first of an offset" everyLimitKept,
       runTestM "a seeking reader limited to two entries reads the three whose local headers come first" $ do
         let archive = zipEnding Reversed [stored (BS.singleton letter) "x" | letter <- [0x61 .. 0x65]]
         limited <- readSeekingAs ReadLikeLibarchive (Just 2) Unbounded seekingPiece sinkedTree archive
@@ -1456,8 +1452,7 @@ testZipReader = do
           ( assertEqual "limited" (Just "extraction exceeds the entry budget at: c") (refusal limited)
               `andThen` assertEqual "unlimited" (refusal limited) (refusal unlimited)
           ),
-      runTest "the checksum is the same whatever the size of the pieces zlib is given" $
-        if QC.isSuccess everyPieceChecksummed then Pass else Fail (T.pack (QC.output everyPieceChecksummed)),
+      runTest "the checksum is the same whatever the size of the pieces zlib is given" everyPieceChecksummed,
       runTestM "an offset past the archive's end is a short read, never an open of the archive at that offset" $ do
         let members = [stored "a" "1", (stored "b" "2") {memberOffset = OffsetWideAt (2 ^ (50 :: Int))}]
             wideDirectory = zipEnding Wide [stored "a" "1"]
@@ -1735,8 +1730,7 @@ testZipReader = do
       runTest "a range that ends where another begins does not overlap it, and one that shares a byte does" $
         let against (begin, size) = isJust (coverAdd (spanOf 4 4) emptyCover >>= coverAdd (spanOf begin size))
          in assertEqual "accepted" [True, True, True, False, False, False, False] (map against [(0, 4), (8, 4), (5, 0), (0, 5), (7, 5), (5, 1), (0, 20)]),
-      runTest "a cover refuses exactly the ranges that share a byte with one it holds, as a check of every pair does" $
-        if QC.isSuccess everySpanChecked then Pass else Fail (T.pack (QC.output everySpanChecked)),
+      runTest "a cover refuses exactly the ranges that share a byte with one it holds, as a check of every pair does" everySpanChecked,
       runTestM "a central directory that goes wrong is refused in libarchive's words" $ do
         let two = zipOf [stored "a" "1", stored "b" "2"]
             one = zipOf [stored "f" "x"]
