@@ -587,6 +587,28 @@ a `url` that is no string is locked again, where upstream fails.
 Of several inputs that are not locked, a message names the first in the order of
 the file. Which one upstream names can change from run to run.
 
+A flake's `flake.lock` is replaced whole, so that a write cut short leaves the
+one that was there. So it is refused where a write in place would do: where it
+belongs to another user, also in a checkout whose group may write to it, and
+where its folder takes no new file.
+
+A `flake.lock` that is a link, or that a link in the flake's tree leads to, is
+refused. Upstream writes the file the link leads to where Git does not track it.
+
+A flake in the store has no place for a `flake.lock`, as one that is not on this
+machine has none. Upstream writes one into the store path where it may, as it may
+for root, and the path is then no longer what the store has recorded of it.
+
+A `flake.lock` in conflict is written and stays in conflict until it is added.
+During a merge or a cherry-pick Git refuses `--commit-lock-file`, as it refuses
+any commit of some files alone; after a conflict of another command, such as a
+rebase, the new lock file is committed. Upstream makes the file known to Git
+again, which ends the conflict without a lock file, and the next commit has none.
+
+`flake lock` and `flake update` do not take the flags that upstream deprecates.
+`flake update` does what `--recreate-lock-file` and `--update-input` do, and
+`use-registries = false` what `--no-registries` does.
+
 ### Evaluating a flake
 
 The `flake.nix` of a flake is read as upstream reads it, and its inputs are
@@ -609,9 +631,10 @@ passed to its outputs as upstream passes them. These differ:
   store itself. It fetches nothing else, a search path entry among them, and
   builds nothing. Upstream lets it do all that the evaluation may
 - a flake with `inputs.self.submodules = true` in a Git work tree is evaluated
-  from the last commit. A warning says so where the repository itself has
-  changes that are not committed, but not for changes in a submodule's own work
-  tree. Upstream evaluates the flake with all of them
+  from the last commit, so its `flake.lock` counts once it is committed, as
+  `flake lock --commit-lock-file` does. A warning says so where the repository
+  itself has changes that are not committed, but not for changes in a
+  submodule's own work tree. Upstream evaluates the flake with all of them
   ([Submodules](#submodules-and-the-stored-tree))
 - a path in the `nixConfig` of a flake is copied to the store for a command that
   uses the setting, and only from the flake's source, where a link is followed.
@@ -650,7 +673,7 @@ A flake is evaluated as the `nix` commands evaluate one, and these differ:
 - `build` prints the path of each output it built, as it does for a file, where
   `nix build` prints them only with `--print-out-paths`
 - a flake whose `flake.lock` does not lock every input is refused, with what
-  would have to change, since nova-nix does not write a lock file
+  would have to change, until `flake lock` has locked it
 - `develop` starts the `bash` on `PATH` and not one from the flake's nixpkgs
 - a package whose attribute's name holds a dot is recorded in a profile with the
   name in quotes, though it is named as upstream names it, by what follows the
@@ -682,7 +705,8 @@ so these are stricter than upstream's:
 
 ### What nova-nix does not implement
 
-- The flake commands, `nix-shell` and `nix-env`, and `nix profile upgrade`.
+- The flake commands other than `flake lock` and `flake update`, `nix-shell` and
+  `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).

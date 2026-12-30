@@ -9,6 +9,7 @@ module Test.FlakeCli
     testFlakeShellCLI,
     testFlakeSettingsCLI,
     testFlakeProfileCLI,
+    testFlakeLockCLI,
   )
 where
 
@@ -17,6 +18,7 @@ import Control.Monad (filterM)
 import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
 import Data.Either (isLeft)
+import Data.Foldable (for_)
 import Data.List (isSuffixOf)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
@@ -27,7 +29,12 @@ import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import qualified Nix.Cli.Args as Cli
 import Nix.Eval (currentSystemStr)
 import Nix.Eval.CanonPath (canonPathValue)
-import Nix.Fetch.Input (narHashText)
+import Nix.Eval.Policy (ForgeArchives (..), hostPathRules)
+import Nix.ExperimentalFeature (parseFeatures)
+import Nix.Fetch.Input (InputContext (..), narHashText)
+import Nix.Fetch.Url (bytesToTextLossy, runChecked)
+import Nix.Flake.Lock (LockedNode (..), NodeInput (..), inputPathText, inputsByPath, readLockFile)
+import Nix.Flake.Ref (flakeRefToString)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
@@ -42,7 +49,7 @@ import System.IO (hSetBinaryMode)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import Test.BuildUser (runsAsRoot)
-import Test.Harness (andThen, assertEqual, bytesText, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, testLogger, urlPathOf, withTestShell)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, runTest, runTestM, symlinksAvailable, testLogger, urlPathOf, withTestShell)
 
 -- ---------------------------------------------------------------------------
 -- The command line
@@ -289,7 +296,7 @@ testFlakeEvalCLI = withTestShell $ \shell ->
           runTestM "a flake whose lock file lacks an input is refused, naming the input" $ do
             (code, out, err) <- eval "needy" ["--json", ".#value"]
             written <- doesFileExist (root </> "needy" </> "flake.lock")
-            pure (assertEqual "refused" (ExitFailure 1, [], True, False) (code, out, any ("Added input 'leaf'" `T.isInfixOf`) err, written)),
+            pure (assertEqual "refused" (ExitFailure 1, [], True, False) (code, out, any ("has to change, which 'nova-nix flake lock' does:" `T.isSuffixOf`) err && any ("Added input 'leaf'" `T.isInfixOf`) err, written)),
           runTestM "a flake.nix that Git does not track is told of with the command that has it tracked, and one that is not there as such" $ do
             _ <- makeGitFixture (root </> "forgotten") [("other", "")]
             (_, _, missing) <- eval "forgotten" ["--json", "git+file://" <> T.unpack (urlPathOf (root </> "forgotten")) <> "#value"]
@@ -653,3 +660,157 @@ testFlakeProfileCLI = withTestShell $ \shell ->
             runTestM "at another priority it is another element" . pure $
               assertEqual "added" (True, Just (entry "packages.SYSTEM.hello" JsonNull 4)) ((\(code, _, _) -> code == ExitSuccess) other, recorded <$> Map.lookup "hello-1" afterOther)
           ]
+
+-- ---------------------------------------------------------------------------
+-- Locking
+-- ---------------------------------------------------------------------------
+
+-- | @flake lock@ and @flake update@: what each writes and says, what the
+-- flags make of it, and what is refused.
+testFlakeLockCLI :: IO [Bool]
+testFlakeLockCLI =
+  withFlakes "flake-lock" [("leaf", [("flake.nix", leafAt "1")]), ("other", [("flake.nix", leafAt "2")]), ("empty", [("nothing", "")])] $ \root run -> do
+    let put name text = createDirectoryIfMissing True (root </> name) *> BS.writeFile (root </> name </> "flake.nix") (TE.encodeUtf8 text)
+        pathTo name = "path:" <> urlPathOf (root </> name)
+        gitTo name = "git+file://" <> urlPathOf (root </> name)
+        flake name args = run name "" ("flake" : args)
+        lockOf name = root </> name </> "flake.lock"
+        isThere name = doesFileExist (lockOf name)
+        same path = T.replace "\\" "/" (T.pack path)
+        worktree name inputs = do
+          _ <- makeGitFixture (root </> name) [("flake.nix", inputs)]
+          for_ [("user.name", "nova-nix-test"), ("user.email", "test@nova-nix.invalid"), ("commit.gpgsign", "false")] $ \(key, value) -> fixtureGit (root </> name) ["config", key, value]
+    sequence
+      [ runTestM "flake lock locks what the lock file lacks, says what it adds, and has nothing to say the next time" $ do
+          put "one" (taking [("leaf", pathTo "leaf")])
+          (code, out, err) <- flake "one" ["lock"]
+          held <- lockedIn (lockOf "one")
+          again <- flake "one" ["lock"]
+          pure $
+            assertEqual "first" (ExitSuccess, []) (code, out)
+              `andThen` assertEqual "said" ["warning: creating lock file \"" <> same (lockOf "one") <> "\": ", "\8226 Added input 'leaf':", "    '" <> pathTo "leaf"] (map (T.takeWhile (/= '?') . T.replace "\\" "/") err)
+              `andThen` assertEqual "locked" [("leaf", pathTo "leaf")] (map (fmap (T.takeWhile (/= '?'))) held)
+              `andThen` assertEqual "again" (ExitSuccess, [], []) again,
+        runTestM "flake update locks the inputs it is given anew, and every one when it is given none" $ do
+          let moving value = mapM_ (\name -> put name (leafAt value)) ["moving-a", "moving-b"]
+              held = lockedIn (lockOf "both")
+              ran = map (\(code, _, _) -> code)
+          moving "1"
+          put "both" (taking [("a", pathTo "moving-a"), ("b", pathTo "moving-b")])
+          first <- flake "both" ["lock"]
+          before <- held
+          moving "2"
+          locked <- flake "both" ["lock"]
+          kept <- held
+          updated <- flake "empty" ["update", "a", "--flake", "../both"]
+          named <- held
+          whole <- flake "both" ["update"]
+          after <- held
+          let changed from to = [name | ((name, was), (_, is)) <- zip from to, was /= is]
+          pure $
+            assertEqual "ran" (replicate 4 ExitSuccess) (ran [first, locked, updated, whole])
+              `andThen` assertEqual "locked" ["a", "b"] (map fst before)
+              `andThen` assertEqual "changed" [[], ["a"], ["b"]] [changed before kept, changed kept named, changed named after],
+        runTestM "an override is written, and stays until the input is updated" $ do
+          put "overridden" (taking [("leaf", pathTo "leaf")])
+          let step args = flake "overridden" args *> (map (T.takeWhile (/= '?') . snd) <$> lockedIn (lockOf "overridden"))
+          steps <- traverse step [["lock", "--override-input", "leaf", "../other"], ["lock"], ["update", "leaf"]]
+          pure (assertEqual "locked" [[pathTo "other"], [pathTo "other"], [pathTo "leaf"]] steps),
+        runTestM "the lock file is read from one file and written to another where that is asked for" $ do
+          put "source" (leafAt "1")
+          put "aside" (taking [("leaf", pathTo "source")])
+          written <- flake "aside" ["lock", "--output-lock-file", "out.lock"]
+          put "source" (leafAt "2")
+          referred <- flake "aside" ["lock", "--reference-lock-file", "out.lock"]
+          held <- lockedIn (root </> "aside" </> "out.lock")
+          own <- isThere "aside"
+          refused <- run "aside" "allow-dirty = false\n" ["flake", "lock", "--reference-lock-file", "out.lock"]
+          BS.writeFile (root </> "aside" </> "broken.lock") "{"
+          broken <- flake "aside" ["lock", "--reference-lock-file", "broken.lock"]
+          unread <- flake "aside" ["lock", "--reference-lock-file", "."]
+          pure $
+            assertEqual "quiet" [(ExitSuccess, [], []), (ExitSuccess, [], [])] [written, referred]
+              `andThen` assertEqual "written" (["leaf"], False) (map fst held, own)
+              `andThen` failsWith "reference lock file was provided, but the `allow-dirty` setting is set to false" refused
+              `andThen` failsWith ("Could not parse '" <> same (root </> "aside" </> "broken.lock") <> "'") broken
+              `andThen` failsWith ("opening '" <> same (root </> "aside") <> "': ") unread,
+        runTestM "a lock file that may not change is refused, in the flake it is of" $ do
+          put "fixed" (taking [("leaf", pathTo "leaf")])
+          refused <- flake "fixed" ["lock", "--no-update-lock-file"]
+          written <- isThere "fixed"
+          pure $
+            failsWith ("flake '" <> pathTo "fixed" <> "' requires lock file changes but they're not allowed due to '--no-update-lock-file'") refused
+              `andThen` failsWith ("while updating the lock file of flake '" <> pathTo "fixed" <> "?") refused
+              `andThen` assertEqual "written" False written,
+        runTestM "in a work tree the lock file is made known to Git, and is what the next command reads" $ do
+          worktree "tree" (taking [("leaf", pathTo "leaf")])
+          (code, _, _) <- flake "tree" ["lock"]
+          status <- fixtureGit (root </> "tree") ["diff", "--name-only"]
+          (_, _, again) <- flake "tree" ["lock"]
+          pure $
+            assertEqual "locked" (ExitSuccess, ["flake.lock"]) (code, T.lines status)
+              `andThen` assertEqual "again" ["warning: Git tree '" <> same (root </> "tree") <> "' is dirty"] (map (T.replace "\\" "/") again),
+        runTestM "the lock file is committed alone, with the summary the flake asks for in its nixConfig" $ do
+          worktree "committed" (T.replace "outputs =" "nixConfig.commit-lock-file-summary = \"lock: bump\"; outputs =" (taking [("leaf", pathTo "leaf")]))
+          BS.writeFile (root </> "committed" </> "staged") ""
+          _ <- fixtureGit (root </> "committed") ["add", "staged"]
+          (code, _, _) <- flake "committed" ["lock", "--commit-lock-file"]
+          shown <- fixtureGit (root </> "committed") ["show", "--format=%s", "--name-only", "HEAD"]
+          pure (assertEqual "commit" (ExitSuccess, ["lock: bump", "flake.lock"]) (code, filter (not . T.null) (T.lines shown))),
+        runTestM "an input that is not locked is refused by flake lock and kept from the file by flake update, unless it is allowed" $ do
+          worktree "changing" (leafAt "1")
+          put "changing" (leafAt "2")
+          put "unlocked" (taking [("leaf", gitTo "changing")])
+          refused <- flake "unlocked" ["lock"]
+          (updated, _, warned) <- flake "unlocked" ["update"]
+          before <- isThere "unlocked"
+          (allowed, _, _) <- flake "unlocked" ["lock", "--allow-dirty-locks"]
+          held <- lockedIn (lockOf "unlocked")
+          let unlocked = "ot writing lock file of flake '" <> pathTo "unlocked" <> "' because it has an unlocked input ('" <> gitTo "changing"
+          pure $
+            failsWith ("N" <> unlocked) refused
+              `andThen` assertEqual "updated" (ExitSuccess, True, False) (updated, any (("warning: n" <> unlocked) `T.isPrefixOf`) warned, before)
+              `andThen` assertEqual "allowed" (ExitSuccess, ["leaf"]) (allowed, map fst held),
+        runTestM "what a flake asks for of such an input stands over the flag, once it is taken" $ do
+          worktree "changed" (leafAt "1")
+          put "changed" (leafAt "2")
+          put "asking" (T.replace "outputs =" "nixConfig.allow-dirty-locks = true; outputs =" (taking [("leaf", gitTo "changed")]))
+          (taken, _, _) <- flake "asking" ["lock", "--no-allow-dirty-locks", "--accept-flake-config"]
+          written <- isThere "asking"
+          pure (assertEqual "written" (ExitSuccess, True) (taken, written)),
+        runTestM "a flake in the store has no place for a lock file" $ do
+          let stored = "store/00000000000000000000000000000000-flake"
+          Dir.createDirectoryIfMissing True (root </> stored)
+          put stored (taking [("leaf", pathTo "leaf")])
+          refused <- flake "leaf" ["lock", T.unpack (pathTo stored)]
+          written <- isThere stored
+          pure $
+            failsWith ("cannot write modified lock file of flake '" <> pathTo stored <> "'") refused
+              `andThen` assertEqual "written" False written,
+        runTestM "an input's flake ID is not looked up where the registries are turned off" $ do
+          put "by-name" (taking [("known", "known")])
+          failsWith "'flake:known' is an indirect flake reference, but registry lookups are not allowed" <$> run "by-name" "use-registries = false\n" ["flake", "lock"],
+        fails
+          "flake update is given inputs, and a flake by --flake"
+          (flake "leaf" ["update", "./leaf"])
+          ["warning: Invalid flake input './leaf'. To update a specific flake, use 'nova-nix flake update --flake ./leaf' instead.", "error: invalid flake input attribute path element '.'"],
+        fails "a fragment names no flake" (flake "leaf" ["lock", ".#value"]) ["error: unexpected fragment 'value' in flake reference '.#value'"],
+        fails "flake lock needs the flakes feature" (run "leaf" "experimental-features =\n" ["flake", "lock"]) ["warning: Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled", "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"]
+      ]
+  where
+    leafAt value = "{ outputs = { self }: { value = " <> value <> "; }; }"
+    taking inputs = "{ " <> T.concat ["inputs." <> name <> ".url = \"" <> url <> "\"; " | (name, url) <- inputs] <> "outputs = inputs: { }; }"
+    failsWith message (code, out, err)
+      | (code, out) == (ExitFailure 1, []), any ((message `T.isInfixOf`) . T.replace "\\" "/") err = Pass
+      | otherwise = Fail ("expected a failure with " <> message <> ", got " <> T.pack (show (code, out, err)))
+    -- What each input of a lock file is locked to, by its path.
+    lockedIn file = do
+      bytes <- BS.readFile file
+      pure . either (\why -> [("unread", why)]) id . fst . runChecked $ do
+        lock <- readLockFile ctx (T.pack file) bytes
+        traverse shownInput (inputsByPath lock)
+    shownInput (path, input) =
+      (,) (inputPathText path) <$> case input of
+        LeadsTo (_, node) -> bytesToTextLossy <$> flakeRefToString ctx (nodeLocked node)
+        Follows target -> pure ("-> " <> inputPathText target)
+    ctx = InputContext (parseFeatures "flakes") hostPathRules TrustForgeArchives

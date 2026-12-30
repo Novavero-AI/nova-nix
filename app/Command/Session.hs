@@ -107,6 +107,7 @@ import Nix.Cli.Args
     evaluatesPurelyByDefault,
     storeFlagOf,
   )
+import Nix.Cli.Locking (withLockSettings)
 import Nix.Cli.Reference (SystemConfDirSource (..), systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -718,13 +719,14 @@ refuseUpstreamManaged commandName = \case
 -- the configured set rather than being overridden by it; @--fallback@ and
 -- @--keep-failed@ only turn theirs on; @--substitute@ and
 -- @--no-substitute@ set @substitute@ either way, as
--- @--accept-flake-config@ and @--no-accept-flake-config@ set theirs; a
--- sandbox flag replaces @sandbox@; and @--timeout@ and @--max-silent-time@
+-- @--accept-flake-config@ and @--no-accept-flake-config@ set theirs, and the
+-- flags of a flake's lock file theirs ('withLockSettings'); a sandbox flag
+-- replaces @sandbox@; and @--timeout@ and @--max-silent-time@
 -- replace theirs.  What the evaluator's flags say is read beside the
 -- configuration ('evalPolicyFor', 'lookupPathSources').
 cliSettings :: CliOpts -> NixConfig -> NixConfig
 cliSettings opts config =
-  config
+  (withLockSettings (optLockFlags opts) config)
     { ncSubstituters = ncSubstituters config ++ maybe [] (\url -> [T.pack url]) (optSubstituter opts),
       ncTrustedPublicKeys = ncTrustedPublicKeys config ++ maybe [] (\key -> [T.pack key]) (optTrustedKey opts),
       ncFallback = optFallback opts || ncFallback config,

@@ -581,6 +581,7 @@ library cli
     Nix.Cli.Daemon.Posix.InstallPlan
     Nix.Cli.Daemon.Posix.Plan
     Nix.Cli.Exchange
+    Nix.Cli.Flake
     Nix.Cli.FlakeSettings
     Nix.Cli.Locking
     Nix.Cli.Missing
@@ -671,6 +672,8 @@ executable nova-nix
   hs-source-dirs:   app
   autogen-modules:  Paths_nova_nix
   other-modules:
+    Command.Flake
+    Command.Locking
     Command.NamedFlake
     Command.Session
     Command.Target

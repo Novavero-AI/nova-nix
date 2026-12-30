@@ -86,6 +86,7 @@ import qualified Nix.Builder.Cores as Cores
 import Nix.CacheDirectory (directoryUrl)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Console (CodePage (..), OutputTarget (..), codePageToRestore, utf8CodePage)
+import Nix.Cli.Flake (FlakeCommand (..))
 import Nix.Cli.Missing (missingLines)
 import qualified Nix.Cli.Reference as Ref
 import qualified Nix.Cli.Self.Plan as Plan
@@ -5441,6 +5442,7 @@ cliLine name flagName spelling values = case flagName of
 cliShortfall :: Ref.FlagName -> Text -> [String] -> String
 cliShortfall flagName spelling values = case (flagName, values) of
   (Ref.ShellCommandFlag, _) -> "error: --command requires at least one argument"
+  (Ref.OverrideInputFlag, _) -> "--override-input requires an input path and a flake reference"
   (_, [_, _]) -> T.unpack spelling <> " requires a name and a value"
   _ -> T.unpack spelling <> " requires a value"
 
@@ -5457,6 +5459,8 @@ cliOperands name flagName = case name of
   Ref.PrintDevEnvCommand -> expression
   Ref.TrustCommand -> expression
   Ref.DerivationShowCommand -> expression
+  Ref.FlakeLockCommand -> []
+  Ref.FlakeUpdateCommand -> []
   Ref.PushCommand -> ["--cache", "https://cache.example.org", "hash-name"]
   Ref.StoreAddCommand -> ["file"]
   Ref.StoreAddFixedCommand -> ["sha256", "file"]
@@ -5497,6 +5501,8 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.PrintDevEnvCommand, Cli.CmdPrintDevEnv {}) -> True
   (Ref.TrustCommand, Cli.CmdTrust {}) -> True
   (Ref.DerivationShowCommand, Cli.CmdDerivationShow {}) -> True
+  (Ref.FlakeLockCommand, Cli.CmdFlake (FlakeLock _)) -> True
+  (Ref.FlakeUpdateCommand, Cli.CmdFlake (FlakeUpdate _ _)) -> True
   (Ref.PushCommand, Cli.CmdPush _) -> True
   (Ref.StoreAddCommand, Cli.CmdStoreAdd _) -> True
   (Ref.StoreAddFixedCommand, Cli.CmdStoreAddFixed {}) -> True

@@ -104,8 +104,9 @@ sandbox even with `--sandbox`. Only `--pure-eval`, `--restrict-eval` and
 `--no-allow-import-from-derivation` hold whatever you allow.
 
 No flake changes the store a command uses or turns pure evaluation off. One that
-asks for either is not asked about, and a warning says so. The prompt a flake
-asks for is used without a question, by `develop` alone.
+asks for either is not asked about, and a warning says so. Two things a flake
+asks for are used without a question: the prompt, by `develop` alone, and the
+summary of the commit that `--commit-lock-file` makes.
 
 ## The system file on Windows
 
