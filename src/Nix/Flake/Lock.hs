@@ -62,7 +62,7 @@ import Nix.ErrorText (escapedControls)
 import Nix.Fetch.Attrs (AttrValue (..), attrsFromJson, attrsJsonText, maybeIntAttr)
 import Nix.Fetch.Input (Input (..), InputContext (..), finalAttr, inputLocked, inputNarHash, inputRelativePath, notFinalInput)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, refuse, warn)
-import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString)
+import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefToString, inputFlakeRefFromAttrs)
 import Nix.Json (Json (..), documentVersion, jsonAsArray, jsonAsBool, jsonAsText, jsonItems, jsonMembers, parseJsonBytes, refusalText, renderIndentedJson, utf8Text, versionMember)
 import Nix.Logger (ansiBold, ansiGreen, ansiNormal, ansiRed)
 
@@ -288,7 +288,7 @@ readNode ctx root node = do
       Just value -> do
         attrs <- attrsFromJson value
         over <- maybe (pure Map.empty) attrsFromJson beside
-        flakeRefFromAttrs ctx (Map.union over attrs)
+        inputFlakeRefFromAttrs ctx (Map.union over attrs)
     optionalPath value = case value of
       JsonNull -> pure Nothing
       _ -> Just <$> converted (readPath value)

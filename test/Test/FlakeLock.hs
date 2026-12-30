@@ -561,6 +561,17 @@ testLockFileReading = do
           | path <- ["C:\\\\a", "\\\\a", "/a"],
             let members = holding (lockedAt ("\"type\":\"path\",\"path\":\"" <> path <> "\""))
           ],
+      runTest "the path of a network share, or one relative to a drive, is refused on Windows alone" $
+        assertEqual
+          "refusals"
+          [ (Nothing, Just "\"\\\\server\\share\" names a network share or a device, and a flake's path must be on a drive"),
+            (unlockedPath "//server/share", Just "\"//server/share\" names a network share or a device, and a flake's path must be on a drive"),
+            (Nothing, Just "path \"C:sub\" is relative to drive C:, and an input's path must be absolute or relative to the flake")
+          ]
+          [ (refusalIn flakesOn members, refusalIn (flakesOn {icPathRules = WindowsPaths}) members)
+          | path <- ["\\\\\\\\server\\\\share", "//server/share", "C:sub"],
+            let members = holding (lockedAt ("\"type\":\"path\",\"path\":\"" <> path <> "\""))
+          ],
       runTest "a revision alone locks a forge's repository only where its archives are trusted" $
         assertEqual
           "refusals"
