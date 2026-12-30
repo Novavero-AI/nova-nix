@@ -43,6 +43,7 @@ import Foreign.C.String (CString)
 import Foreign.C.Types (CInt (..))
 import Nix.Builder.Sandbox.Spawn (bytesFilePath)
 import Nix.Builder.Settings (bundledFolder, helperBeside)
+import Nix.Cli.Daemon.Posix.Darwin (darwinPlaces)
 import Nix.Cli.Daemon.Posix.Host
 import Nix.Cli.Daemon.Posix.InstallPlan
 import Nix.Cli.Daemon.Posix.Linux (linuxPlaces)
@@ -54,6 +55,7 @@ import qualified System.Directory as Dir
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
+import System.Info (os)
 import System.Posix.Directory.ByteString (closeDirStream, readDirStream)
 import System.Posix.Directory.Fd (unsafeOpenDirStreamFd)
 import qualified System.Posix.Files as Posix
@@ -65,9 +67,11 @@ import System.Posix.Types (Fd (..))
 -- The machine
 -- ---------------------------------------------------------------------------
 
--- | This machine.
-thisMachine :: Places
-thisMachine = linuxPlaces
+-- | This machine, given where to say what a step passes over.
+thisMachine :: (Text -> IO ()) -> Places
+thisMachine say
+  | os == "darwin" = darwinPlaces say
+  | otherwise = linuxPlaces
 
 -- ---------------------------------------------------------------------------
 -- Looking
@@ -78,13 +82,9 @@ thisMachine = linuxPlaces
 lookAt :: Places -> Word32 -> IO Found
 lookAt places ownerId = do
   found <- lookAround places ownerId
-  let installed =
-        foundService found
-          || foundRecord found /= NoRecord
-          || any (uncurry (isOurAccount (foundConvention found))) (foundUsers found)
   case (foundOwner found, foundNix found) of
     (Just owner, Just _)
-      | installed,
+      | installTraces found,
         null (foundLinks found),
         null (foundMounts found) -> do
           there <- isJust <$> statusAt (storeIn (foundNixPath found))
@@ -118,11 +118,12 @@ lookToInstall places ownerId program configRead = do
           trees <- takeTrees places owner (foundOwnMounts found)
           fst <$> surveyTrees places [tree | tree <- trees, there || treeRoot tree == nix]
     _ -> pure cleanSurvey
-  names <- if isJust (foundNix found) && readable nix then Dir.listDirectory nix else pure []
+  names <- if isJust (foundNix found) && readable nix then filter (`notElem` hostSystemNames host) <$> Dir.listDirectory nix else pure []
   -- Each is looked at only where the one above it is a folder, so no link is
   -- followed.
   let folderAt above folder
         | readable folder,
+          not (foundUnmounted found),
           folder == nix || takeDirectory folder `elem` [path | (path, status) <- above, Posix.isDirectory status] =
             maybe above (\status -> above <> [(folder, status)]) <$> statusAt folder
         | otherwise = pure above
@@ -147,12 +148,12 @@ lookToInstall places ownerId program configRead = do
       False -> pure []
   -- The helper and the folder are judged where they are not there too: who can
   -- add one there gives the daemon what it runs.
-  open <- nubOrd . concat <$> traverse (openToOthers places taking) ([program, helper, bundled] <> inBundled)
+  open <- nubOrd . concat <$> traverse (openToOthers places taking) ([program, helper, bundled] <> inBundled <> hostServiceJudged host places)
   settings <- for (either (const []) snd configRead) $ \file ->
     fmap (file,) . nonEmpty <$> openToOthers places taking file
   service <- for (NE.toList (hostServiceFiles host places program)) $ \file -> do
     written <- mfilter Posix.isRegularFile <$> statusAt (serviceFilePath file)
-    (file,) <$> traverse (\_ -> TE.decodeUtf8Lenient <$> BS.readFile (serviceFilePath file)) written
+    (file,) <$> traverse (\status -> (permissions status,) . TE.decodeUtf8Lenient <$> BS.readFile (serviceFilePath file)) written
   unit <- mfilter Posix.isRegularFile <$> statusAt (placeUnit places)
   -- Asked about a unit that is not there, its manager has no answer.
   enabled <- if isJust unit then hostServiceEnabled host places else pure False
@@ -169,7 +170,7 @@ lookToInstall places ownerId program configRead = do
         installConfigOpen = catMaybes settings,
         installProgram = program,
         installProgramOpen = open,
-        installNoHelper = if hasHelper then Nothing else Just helper,
+        installNoHelper = if hasHelper || not (hostNeedsHelper host) then Nothing else Just helper,
         installService = service,
         installServiceEnabled = enabled,
         installRootGroup = placeRootGroup places
@@ -178,11 +179,12 @@ lookToInstall places ownerId program configRead = do
 -- | What lets an account other than root change what is at a path the daemon
 -- reads or runs: the walk the system makes to it, from the top down, through
 -- each link's target.  A folder or a file is named where it is not root's or
--- where its group or others can write it, and a link where it is not root's,
--- as is the link that makes a chain too long to follow.  A node that is not
--- there ends the walk, since only who can write the folder above it could
--- make it.  The store of an install is closed, though its group writes it: the
--- build users add to it and change nothing that is there.
+-- where its group or others can write it, a link where it is not root's, and
+-- each where an ACL allows something on it, as is the link that makes a chain
+-- too long to follow.  A node that is not there ends the walk, since only who
+-- can write the folder above it could make it.  The store of an install is
+-- closed, though its group writes it: the build users add to it and change
+-- nothing that is there.
 --
 -- In the folder of the store a take gives root all there is, so with one to
 -- come nothing there is named, and for a path in that folder nothing above it
@@ -198,7 +200,7 @@ openToOthers places taking path = from 0 (splitDirectories path)
       [] -> pure []
       top : rest -> do
         status <- statusAt top
-        (<>) [top | judged top, maybe True (open top) status] <$> below links top rest
+        (<>) <$> named top (maybe (pure True) (open top) status) <*> below links top rest
     below :: Int -> FilePath -> [FilePath] -> IO [FilePath]
     below links folder parts = case parts of
       [] -> pure []
@@ -214,18 +216,26 @@ openToOthers places taking path = from 0 (splitDirectories path)
                   then pure [at]
                   else do
                     target <- Posix.readSymbolicLink at
-                    (<>) [at | judged at, not (roots status)]
-                      <$> if isAbsolute target
+                    (<>)
+                      <$> named at (if roots status then allows at else pure True)
+                      <*> if isAbsolute target
                         then from (links + 1) (splitDirectories target <> rest)
                         else below (links + 1) folder (splitDirectories target <> rest)
             | otherwise ->
-                (<>) [at | judged at, open at status]
-                  <$> if Posix.isDirectory status then below links at rest else pure []
+                (<>)
+                  <$> named at (open at status)
+                  <*> if Posix.isDirectory status then below links at rest else pure []
+    named at opens
+      | judged at = (\opened -> [at | opened]) <$> opens
+      | otherwise = pure []
+    allows = hostAclAllows (placeHost places)
     roots status = placeUserOf places status == placeRootUser places
-    open at status =
-      not (roots status)
-        || fromIntegral (Posix.fileMode status) .&. groupAndOthersWrite /= (0 :: Word32)
-          && not (at == storeIn nix && nixDirOf places status == NixDir (placeRootUser places) (conventionGroupId (hostConvention (placeHost places))) sharedStoreMode)
+    open at status
+      | not (roots status) || writable at status = pure True
+      | otherwise = allows at
+    writable at status =
+      fromIntegral (Posix.fileMode status) .&. groupAndOthersWrite /= (0 :: Word32)
+        && not (at == storeIn nix && nixDirOf places status == NixDir (placeRootUser places) (conventionGroupId (hostConvention (placeHost places))) sharedStoreMode)
     groupAndOthersWrite = 0o022
     -- The most links a system follows on the way to one file.
     mostLinks = 40
@@ -237,8 +247,8 @@ lookAround places ownerId = do
       store = storeIn nix
       accounts = placeAccounts places
   owner <- ownerOfId accounts ownerId
-  unit <- isJust <$> statusAt (placeUnit places)
-  active <- if unit then pure True else hostServiceRuns (placeHost places) places
+  left <- traverse statusAt (hostServicePaths (placeHost places) places)
+  active <- if any isJust left then pure True else hostServiceRuns (placeHost places) places
   table <- placeMounts places
   let mounts = refusedMounts nix table
       -- Root may not read a mount another user made of their own, so
@@ -247,9 +257,18 @@ lookAround places ownerId = do
       statusUnder path = if readable path then statusAt path else pure Nothing
   systemd <- isJust <$> statusAt (placeSystemd places)
   record <- if readable (recordIn nix) then recordAt places else pure NoRecord
-  users <- hostBuildUsers (placeHost places) places
+  (users, unfinished) <- hostBuildUsers (placeHost places) places
   group <- groupNamed accounts buildGroupName
-  nixStatus <- statusUnder nix
+  atNix <- statusUnder nix
+  -- A volume that is not mounted leaves the folder it is mounted on, on the
+  -- device of @\/@, which holds no store.
+  unmounted <- case atNix of
+    Just status
+      | hostStoreVolume (placeHost places),
+        Posix.isDirectory status ->
+          (== Posix.deviceID status) . Posix.deviceID <$> Posix.getFileStatus (placeRoot places)
+    _ -> pure False
+  let nixStatus = if unmounted then Nothing else atNix
   storeStatus <- if maybe False Posix.isDirectory nixStatus then statusUnder store else pure Nothing
   let links = [path | (path, Just status) <- [(nix, nixStatus), (store, storeStatus)], not (Posix.isDirectory status)]
   upstream <- filterM (fmap isJust . statusUnder) (maybe [] pure (upstreamDatabasePath store))
@@ -271,8 +290,10 @@ lookAround places ownerId = do
         foundService = active,
         foundRecord = record,
         foundUsers = users,
+        foundUnfinished = unfinished,
         foundGroup = group,
         foundNix = nixDirOf places <$> mfilter Posix.isDirectory nixStatus,
+        foundUnmounted = unmounted,
         foundLinks = links,
         foundUpstream = listToMaybe upstream,
         foundMounts = mounts,
@@ -290,7 +311,10 @@ nixDirOf places status =
   NixDir
     (placeUserOf places status)
     (fromIntegral (Posix.fileGroup status))
-    (fromIntegral (Posix.fileMode status) .&. permissionBits)
+    (permissions status)
+
+permissions :: Posix.FileStatus -> Word32
+permissions status = fromIntegral (Posix.fileMode status) .&. permissionBits
 
 -- | The names in a folder, where it is one and root's.
 rootNames :: Places -> FilePath -> IO (Maybe [FilePath])
@@ -404,8 +428,9 @@ takeTrees places owner mounts = do
   let nix = placeNix places
       root = Owner (placeRootUser places) (placeRootGroup places)
       host = placeHost places
+      skips = storeIn nix : map (nix </>) (hostSystemNames host)
   pure
-    [ Tree nix (takeOutsideRule root owner mounts) (const (takeTop root)) [storeIn nix] [socketDirIn nix, poolDirIn nix],
+    [ Tree nix (takeOutsideRule root owner mounts) (const (takeTop root)) skips [socketDirIn nix, poolDirIn nix],
       Tree (storeIn nix) (takeStoreRule root owner builders (buildsIn nix)) (takeStoreTop root (conventionGroupId (hostConvention host))) [] []
     ]
 
@@ -503,24 +528,27 @@ surveyTrees :: Places -> [Tree] -> IO (Survey, Set.Set Identity)
 surveyTrees places trees = do
   tally <- newIORef (Tally False Map.empty Map.empty)
   for_ trees $ \tree -> withTree places tree $ \rule fd root -> do
-    let settled attributes should node
+    let settled held attributes should node
           | not (asItShould should node) = pure False
-          | otherwise = not <$> hostHasAttributes (placeHost places) should attributes
-        note path attributes should above node = do
-          asIs <- settled attributes should node
+          | otherwise = not <$> hostHasAttributes (placeHost places) should held attributes
+        note path held attributes should above node = do
+          asIs <- settled held attributes should node
           modifyIORef' tally (tallied path asIs (faultOf rule path above node) node)
         walk path above folder = forEntries path folder $ \name child ->
           unless (child `elem` treeSkips tree) $ do
             found <- holding folder name child $ \held -> do
               node <- nodeOfFd places held
-              unlessGone $ note child (heldEntry folder name) (ruleShould rule child node) (Just above) node
+              unlessGone $ note child held (heldEntry folder name) (ruleShould rule child node) (Just above) node
               pure node
-            for_ found $ \node ->
-              when (nodeKind node == Directory && entered rule child node && child `notElem` treeShut tree) $
-                unlessGone . inFolder folder name $ \deeper -> do
-                  opened <- nodeOfFd places deeper
-                  walk child opened deeper
-    note (treeRoot tree) (pure (folderItself fd)) (treeTop tree root) Nothing root
+            case found of
+              Gone -> pure ()
+              Unopened fault -> modifyIORef' tally (faulted fault child)
+              Held node ->
+                when (nodeKind node == Directory && entered rule child node && child `notElem` treeShut tree) $
+                  unlessGone . inFolder folder name $ \deeper -> do
+                    opened <- nodeOfFd places deeper
+                    walk child opened deeper
+    note (treeRoot tree) fd (pure (folderItself fd)) (treeTop tree root) Nothing root
     walk (treeRoot tree) root fd
   left <- if all (null . treeShut) trees then pure [] else strays places
   found <- readIORef tally
@@ -541,12 +569,17 @@ tallied path settled fault node (Tally toGive faults named) =
   where
     met _ (names, count, one) = (names, count + 1, one)
 
+-- | Add to the tally the fault of a node that cannot be held.
+faulted :: Fault -> FilePath -> Tally -> Tally
+faulted fault path tally = tally {tallyFaults = Map.insert fault path (tallyFaults tally)}
+
 -- | Make each node of the trees what it should be.  They are walked once to
 -- refuse what a look refuses, now that nothing else is to write them, and once
 -- to change, where a folder is closed to others before it is read.  A node is
--- judged through a descriptor that holds it, and its owner and a folder's mode
--- are changed through one.  A file's mode is changed through another, judged
--- again, and attributes are removed by the node's name in a folder held.
+-- judged through a descriptor that holds it, and its owner and a
+-- folder's mode are changed through one.  A file's mode is changed through
+-- another, judged again, and attributes are removed by the node's name in a
+-- folder held.
 changeTrees :: Places -> [Tree] -> IO ()
 changeTrees places trees = do
   (survey, inside) <- surveyTrees places trees
@@ -556,39 +589,36 @@ changeTrees places trees = do
           let linked = if manyNames node && not (Set.member (identity node) inside) then Just LinkedOutside else Nothing
           for_ (faultOf rule path above node <|> linked) $ \fault -> refuse [Unfit fault path]
 
-        changeFolder path folder node should = do
-          let handOver = unless (ownedBy (shouldOwner should) node) $ giveFd (shouldOwner should) folder
-          when (ruleOrder rule == FolderFirst) handOver
-          strip should (pure (folderItself folder))
-          -- A take sets it whatever was read, since the owner of before could
-          -- change it until the folder was given away.
-          when (ruleOrder rule == FolderFirst || nodeMode node /= shouldMode should) $
-            Posix.setFdMode folder (fromIntegral (shouldMode should))
-          unless (path `elem` treeShut tree) $ forEntries path folder (changeEntry node folder)
-          when (ruleOrder rule == FolderLast) handOver
+        changeFolder path folder wanted node = do
+          let within = unless (path `elem` treeShut tree) $ forEntries path folder (changeEntry node folder)
+              setMode now mode = when (nodeMode now /= mode) $ Posix.setFdMode folder (fromIntegral mode)
+              end = ending wanted path (giveFd folder) folder (pure (folderItself folder)) node >>= uncurry setMode
+          case ruleOrder rule of
+            FolderFirst -> end >> within
+            FolderLast -> do
+              hostClearFlags host folder
+              setMode node (shouldMode (wanted node))
+              within
+              end
 
         changeEntry above parent name path =
           unless (path `elem` treeSkips tree) $ do
-            subfolder <- holding parent name path $ \held -> do
+            found <- holding parent name path $ \held -> do
               node <- nodeOfFd places held
               check path (Just above) node
-              let should = ruleShould rule path node
               case nodeKind node of
                 Directory -> pure True
-                File | nodeMode node /= shouldMode should -> False <$ changeFile above parent name path
                 _ -> do
-                  unless (ownedBy (shouldOwner should) node) $ ownHeld held path (shouldOwner should)
-                  -- A file's owner of before could change its mode until it
-                  -- was given away, so a take reads it again.
-                  now <- nodeOfFd places held
-                  False
-                    <$ if nodeKind now == File && ruleOrder rule == FolderFirst && nodeMode now /= shouldMode should
-                      then changeFile above parent name path
-                      else strip should (heldEntry parent name)
-            when (subfolder == Just True) . inFolder parent name $ \folder -> do
-              opened <- nodeOfFd places folder
-              check path (Just above) opened
-              changeFolder path folder opened (ruleShould rule path opened)
+                  (now, mode) <- ending (ruleShould rule path) path (ownHeld held path) held (heldEntry parent name) node
+                  when (nodeKind now == File && nodeMode now /= mode) $ changeFile above parent name path
+                  pure False
+            case found of
+              Unopened fault -> refuse [Unfit fault path]
+              Held True -> inFolder parent name $ \folder -> do
+                opened <- nodeOfFd places folder
+                check path (Just above) opened
+                changeFolder path folder (ruleShould rule path) opened
+              _ -> pure ()
 
         -- A mode is changed through a descriptor that reads the file, so
         -- what that one holds is judged in its turn.
@@ -596,21 +626,30 @@ changeTrees places trees = do
           bracket (openFdAt (Just parent) name ReadOnly fileFlags) closeFd $ \file -> do
             node <- nodeOfFd places file
             check path (Just above) node
-            let should = ruleShould rule path node
-            unless (ownedBy (shouldOwner should) node) $ giveFd (shouldOwner should) file
-            strip should (heldEntry parent name)
-            Posix.setFdMode file (fromIntegral (shouldMode should))
+            (now, mode) <- ending (ruleShould rule path) path (giveFd file) file (heldEntry parent name) node
+            when (nodeMode now /= mode) $ Posix.setFdMode file (fromIntegral mode)
 
     check (treeRoot tree) Nothing root
-    changeFolder (treeRoot tree) fd root (treeTop tree root)
+    changeFolder (treeRoot tree) fd (treeTop tree) root
   where
+    -- How a take and a give end every node held open: its flags, which would
+    -- stop the rest, its owner, its attributes and ACLs, and then the node
+    -- read again through the same descriptor.  Until an ACL is gone the owner
+    -- of before may take the node back, and once it is, a node of root's is
+    -- no one else's to change, so the mode to set is told from that read.
+    ending wanted path give fd name node = do
+      let owner = shouldOwner (wanted node)
+      hostClearFlags host fd
+      unless (ownedBy owner node) $ give owner
+      hostStripAttributes host (wanted node) fd name
+      now <- nodeOfFd places fd
+      unless (ownedBy owner now) $
+        ioError (userError (path <> " did not keep the owner it was given"))
+      pure (now, shouldMode (wanted now))
+    host = placeHost places
     fileFlags = defaultFileFlags {nofollow = True, nonBlock = True, cloexec = True}
-    giveFd to fd = Posix.setFdOwnerAndGroup fd (fromIntegral (ownerUser to)) (fromIntegral (ownerGroup to))
+    giveFd fd to = Posix.setFdOwnerAndGroup fd (fromIntegral (ownerUser to)) (fromIntegral (ownerGroup to))
     refuse = ioError . userError . T.unpack . T.intercalate "; " . map refusalText
-    -- A node's attributes go once it has changed hands, so its owner of
-    -- before cannot put one back, and before its mode is set, which the
-    -- group's bits of an ACL stand in.
-    strip = hostStripAttributes (placeHost places)
 
 -- | A folder held open, named through the process's own descriptors, the
 -- final part so that the folder is meant and not the link to it.
@@ -675,21 +714,40 @@ perform places step = case step of
 -- Calls
 -- ---------------------------------------------------------------------------
 
+-- | What an entry of a folder is, once it has been looked for.
+data Held a
+  = Gone
+  | -- | A node that no descriptor holds, which is at fault: on macOS a socket
+    -- cannot be opened, and a device may not.
+    Unopened !Fault
+  | Held !a
+
 -- | Hold the entry of the folder held open, a link as itself, while the
--- action has its descriptor, or answer 'Nothing' where the entry is gone.
-holding :: Fd -> ByteString -> FilePath -> (Fd -> IO a) -> IO (Maybe a)
-holding (Fd folder) name path action =
-  bracket open (traverse_ closeFd) (traverse action)
+-- action has its descriptor.
+holding :: Fd -> ByteString -> FilePath -> (Fd -> IO a) -> IO (Held a)
+holding (Fd folder) name path action = bracket open release use
   where
     open = BS.useAsCString name $ \cname -> do
       node <- c_nn_handback_open folder cname
       if node >= 0
-        then pure (Just (Fd node))
+        then pure (Held (Fd node))
         else do
           errno <- getErrno
           if errno == eNOENT
-            then pure Nothing
-            else ioError (errnoToIOError "openat" errno Nothing (Just path))
+            then pure Gone
+            else
+              statusAt path >>= \case
+                Just status
+                  | Posix.isSocket status -> pure (Unopened SocketNode)
+                  | Posix.isCharacterDevice status || Posix.isBlockDevice status -> pure (Unopened DeviceNode)
+                _ -> ioError (errnoToIOError "openat" errno Nothing (Just path))
+    release = \case
+      Held fd -> closeFd fd
+      _ -> pure ()
+    use = \case
+      Gone -> pure Gone
+      Unopened fault -> pure (Unopened fault)
+      Held fd -> Held <$> action fd
 
 nodeOfFd :: Places -> Fd -> IO Node
 nodeOfFd places fd = nodeOfStatus (placeUserOf places) <$> Posix.getFdStatus fd

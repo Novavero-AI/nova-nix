@@ -27,9 +27,13 @@ import qualified Test.QuickCheck as QC
 import Control.Exception (IOException, try)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
+import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromLeft)
+import Data.Foldable (for_)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Traversable (for)
 import Nix.Cli.Daemon.Posix (Accounts (..), Places (..), lookAt, perform)
+import Nix.Cli.Daemon.Posix.Host (Host (..))
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import System.IO.Error (isUserError)
@@ -64,8 +68,10 @@ installed =
       foundService = True,
       foundRecord = RecordedInstalled,
       foundUsers = [(1, ourAccount 1), (2, ourAccount 2)],
+      foundUnfinished = [],
       foundGroup = Just (Group 30000 ["nixbld1", "nixbld2"] ["nixbld1", "nixbld2"]),
       foundNix = Just (NixDir 0 0 0o755),
+      foundUnmounted = False,
       foundLinks = [],
       foundUpstream = Nothing,
       foundMounts = [],
@@ -122,7 +128,11 @@ plans :: [(Text, Found, Either [Refusal] [Step])]
 plans =
   [ ("all of it, in order", installed, Right allSteps),
     ("nothing", bare, Right []),
-    ("an empty group and another's account are no install", bare {foundGroup = Just (Group 30000 [] []), foundUsers = [(1, Account 30001 30000 "Nix build user 1")], foundLinks = ["/nix"]}, Right []),
+    ("another group and another's account are no install", bare {foundGroup = Just (Group 999 [] []), foundUsers = [(1, Account 30001 30000 "Nix build user 1")], foundLinks = ["/nix"]}, Right []),
+    ( "an empty group of the build users' id is what is left of one",
+      bare {foundGroup = Just (Group 30000 [] [])},
+      Right [MarkRemoving "/nix/.nova-nix-daemon", RemoveGroup, GiveNixDir "/nix" installer, RemoveRecord "/nix/.nova-nix-daemon"]
+    ),
     ("a unit alone", bare {foundService = True}, Right [MarkRemoving "/nix/.nova-nix-daemon", RemoveService, GiveNixDir "/nix" installer, RemoveRecord "/nix/.nova-nix-daemon"]),
     ( "cut short before the last step",
       bare {foundRecord = RecordedRemoving, foundNix = Just (NixDir 1000 1000 0o755)},
@@ -289,6 +299,7 @@ testDaemonUninstallPosix = do
                 assertEqual "a build user's in the owner's" (Just Strayed) (under installer owners builders),
                 assertEqual "root's in a build user's" (Just Strayed) (under installer builders folder {nodeKind = File}),
                 assertEqual "a build user's own" Nothing (under installer builders builders),
+                assertEqual "the owner's in a build user's, as a run cut short leaves" Nothing (under installer builders owners),
                 assertEqual "a build user's in root's" Nothing (under installer folder builders),
                 assertEqual "the owner's in the owner's" Nothing (under installer owners owners),
                 assertEqual "the owner's in root's, as a run cut short leaves" Nothing (under installer folder owners),
@@ -445,8 +456,10 @@ testDaemonUninstallPosixIO = do
         refused <- stepsOf <$> lookAt moved user
         gave <- try (perform moved (GiveStore store owner))
         after <- nodeAt (store </> "a-x/open")
-        -- One folder given and the rest still root's.
-        cut <- rootsNodes ["", "b-y", "b-y/inner"]
+        -- One folder given and the rest still root's, each said to be so until
+        -- it has the group it is given to.
+        claimed <- rootsNodes ["", "b-y", "b-y/inner"]
+        let cut = claimed {placeUserOf = \status -> if fromIntegral (Posix.fileGroup status) == given then user else placeUserOf claimed status}
         resumed <- lookAt cut user
         perform cut (GiveStore store owner)
         groups <- traverse (fmap snd . nodeAt . (store </>)) ["", "b-y", "b-y/inner"]
@@ -456,6 +469,46 @@ testDaemonUninstallPosixIO = do
             `andThen` assertEqual "nothing changed" before after
             `andThen` assertEqual "cut short" [] (fromLeft [] (stepsOf resumed))
             `andThen` assertEqual "given" [given, given, given] groups,
+      runTestM "what a build user left is given where its mode changes, and by a run after one cut short in it" $ onFolder $ \base -> do
+        let store = base </> "nix/store"
+            left = [store </> "b-y", store </> "b-y/inner", store </> "b-y/last"]
+        (places, _) <- placesIn base
+        user <- fromIntegral <$> User.getEffectiveUserID
+        given <- otherGroup
+        outcomes <- for [[], ["b-y/inner"]] $ \givenBefore -> do
+          Dir.removePathForcibly (base </> "nix")
+          install base
+          writeNode (store </> "b-y/inner") 0o664
+          Posix.createLink (store </> "b-y/inner") (store </> "b-y/last")
+          built <- traverse (fmap Posix.fileID . Posix.getSymbolicLinkStatus) left
+          for_ givenBefore $ \name -> Posix.setOwnerAndGroup (store </> name) (-1) (fromIntegral given)
+          -- What is not given yet is said to be a build user's in that folder
+          -- and root's elsewhere, which a test cannot make it.
+          let rootUser = user + 1
+              told status
+                | fromIntegral (Posix.fileGroup status) == given = user
+                | Posix.fileID status `elem` built = buildUserId linuxConvention 1
+                | otherwise = rootUser
+          perform places {placeRootUser = rootUser, placeUserOf = told} (GiveStore store (Owner user given))
+          traverse nodeAt left
+        pure (assertEqual "given" (replicate 2 [(0o755, given), (0o644, given), (0o644, given)]) outcomes),
+      runTestM "a folder is closed to others before what it holds is given" $ onFolder $ \base -> do
+        install base
+        let store = base </> "nix/store"
+        Posix.setFileMode store 0o777
+        (places, _) <- placesIn base
+        user <- fromIntegral <$> User.getEffectiveUserID
+        given <- otherGroup
+        seen <- newIORef []
+        let watching =
+              places
+                { placeHost =
+                    (placeHost places)
+                      { hostStripAttributes = \_ _ _ -> nodeAt store >>= \(mode, _) -> modifyIORef' seen (mode :)
+                      }
+                }
+        perform watching (GiveStore store (Owner user given))
+        assertEqual "modes" [0o755] . nubOrd <$> readIORef seen,
       runTestM "nothing under a refused mount is read, and no systemd is seen" $ onFolder $ \base -> do
         install base
         Posix.createLink (base </> "outside/file") (base </> "nix/store/a-x/linked")

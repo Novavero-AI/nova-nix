@@ -62,6 +62,8 @@ import qualified Nix.Cli.Self.Posix as Uninstall
 import qualified Nix.Cli.Self.Posix.Install as Install
 import qualified Nix.Cli.Self.Posix.InstallPlan as Installing
 import qualified Nix.Cli.Self.Posix.Plan as Uninstalling
+import Nix.Cli.Daemon.Posix.Darwin (darwinHost)
+import Nix.Cli.Daemon.Posix.Host (Host (..))
 import Nix.Cli.Self.Posix.Volume (Looker (..), System (..), lookVolume, macSystem, systemAt, volumeMachine)
 import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
 import Nix.Store.Tree (removeTree)
@@ -538,7 +540,31 @@ testSelfVolumeIO :: IO [Bool]
 testSelfVolumeIO = do
   putStrLn "the store's volume on a model of a Mac:"
   sequence
-    [ runTestM "set up over nothing, in order, and nothing to do again" . onMac emptyWorld $ \_ world system -> do
+    [ runTestM "the volume is set up for root where the user has none" . onMac emptyWorld $ \_ world system -> do
+        let make = hostMakeNix (darwinHost system)
+        first <- make 501
+        ended <- either (pure . Left) (performAll . map snd) first
+        now <- readIORef world
+        again <- make 501
+        pure $
+          assertEqual "words" (Right True) (elem "mount the volume at /nix and give it to root" . map fst <$> first)
+            `andThen` assertEqual "ended" (Right ()) ended
+            `andThen` assertEqual "root's" [0] (map fakeOwner (worldVolumes now))
+            `andThen` assertEqual "nothing more" (Right []) (map fst <$> again),
+      runTestM "root's volume with a store on it is taken as it is, and another account's is refused" . onMac emptyWorld $ \_ world system -> do
+        let make = hostMakeNix (darwinHost system)
+            nix = systemNix system
+        first <- make 0
+        _ <- either (pure . Left) (performAll . map snd) first
+        Dir.createDirectoryIfMissing True (nix </> "store")
+        modifyIORef' world (\now -> now {worldVolumes = [(store 0 [("store", 0)] (Just nix)) {fakeUuid = fakeUuid volume} | volume <- worldVolumes now]})
+        taken <- make 501
+        modifyIORef' world (\now -> now {worldVolumes = [volume {fakeOwner = 502} | volume <- worldVolumes now]})
+        another <- make 501
+        pure $
+          assertEqual "as it is" (Right []) (map fst <$> taken)
+            `andThen` assertEqual "another's" True (either ("belongs to another account" `T.isInfixOf`) (const False) another),
+      runTestM "set up over nothing, in order, and nothing to do again" . onMac emptyWorld $ \_ world system -> do
         ending <- doing system setUp maxBound
         now <- readIORef world
         (volumes, loaded, files) <- state world system
@@ -959,6 +985,10 @@ testSelfVolumeIO = do
             `andThen` assertEqual "passed" (ExitSuccess, "out\n") passed
             `andThen` assertEqual "long" (4000 * 41) (BS.length much)
     ]
+  where
+    performAll = \case
+      [] -> pure (Right ())
+      step : rest -> step >>= either (pure . Left) (const (performAll rest))
 
 #else
 

@@ -311,8 +311,9 @@ jobs:
       # The sources that build on Linux: test/cbits/nn_test_dacl.c,
       # test/cbits/nn_test_pipe_owner.c and sandbox/windows.c build on
       # Windows alone, and sandbox/darwin.c on macOS alone, against headers
-      # this runner does not have.  The macOS build checks sandbox/darwin.c,
-      # and the Windows build the three others and the Windows branch of every
+      # this runner does not have.  The macOS build checks sandbox/darwin.c and
+      # the macOS branch of cbits/nn_darwinhost.c, and the Windows build the
+      # three others and the Windows branch of every
       # file in cbits/ and test/cbits/, of which this runner sees the other
       # branches.
       - name: Compile C99 with strict warnings
@@ -642,11 +643,12 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/sandbox-helper
 
-      # The macOS sandbox backend builds against macOS's headers alone, so
-      # the C99 Strict job, on Linux, leaves it to this step.
-      - name: Compile the macOS sandbox backend as C99 with strict warnings (macOS)
+      # The macOS sandbox backend and the macOS branch of cbits/nn_darwinhost.c
+      # build against macOS's headers alone, so the C99 Strict job, on Linux,
+      # leaves them to this step.
+      - name: Compile the macOS C as C99 with strict warnings (macOS)
         if: runner.os == 'macOS'
-        run: cc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Icbits -Isandbox sandbox/darwin.c
+        run: cc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Icbits -Isandbox sandbox/darwin.c cbits/nn_darwinhost.c
 
       # The Windows sandbox backend and the Windows branch of every C file
       # the library and the test suite build (cbits/*.c, test/cbits/*.c)
@@ -5708,10 +5710,10 @@ jobs:
         run: .github/posix-exe/check-self.sh staged
 
       # Installs for every user, by the program and by the installer's script,
-      # removed by the program, on the runner's own /nix and systemd.
-      - name: nova-nix daemon install and daemon uninstall (Linux)
-        if: runner.os == 'Linux'
-        timeout-minutes: 10
+      # removed by the program, on the runner's own /nix and service manager.
+      - name: nova-nix daemon install and daemon uninstall (Linux, macOS)
+        if: runner.os != 'Windows'
+        timeout-minutes: 15
         shell: bash
         run: .github/posix-exe/check-daemon-uninstall.sh staged
 

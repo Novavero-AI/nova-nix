@@ -106,6 +106,28 @@ The service runs the copy of nova-nix that ran the command, so first put it
 where only root can change it, outside your home folder. `--owner` names the
 user whose store in `/nix` the install may take for root.
 
+## The macOS service
+
+`sudo nova-nix daemon install` does on macOS what it does on Linux, with the
+build users `_nixbld1` to `_nixbld32` and these parts:
+
+| Part | Value |
+| --- | --- |
+| Job | `ai.novavero.nova-nix.daemon`, in `/Library/LaunchDaemons`, which starts with the machine and again when it ends |
+| Script | `/Library/Application Support/nova-nix/nova-nix-daemon`, which waits for the program and runs it |
+| Log | `/var/log/nova-nix-daemon.log` |
+
+It writes and enables the job and does not load it:
+
+```console
+$ sudo nova-nix daemon install --owner "$(id -u)"
+$ sudo launchctl bootstrap system /Library/LaunchDaemons/ai.novavero.nova-nix.daemon.plist
+```
+
+launchd starts a job again as it loaded it, so a job that is loaded takes up
+a change after `sudo launchctl bootout system/ai.novavero.nova-nix.daemon` and
+a new `bootstrap`.
+
 ## The Windows service
 
 `nova-nix daemon install` registers the service `nova-nix`:

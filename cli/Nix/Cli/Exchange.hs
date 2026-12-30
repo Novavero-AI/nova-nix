@@ -52,6 +52,8 @@ module Nix.Cli.Exchange
     posixDaemonFolder,
     posixDaemonUnit,
     posixDaemonRecord,
+    darwinDaemonLabel,
+    darwinDaemonPlist,
     oneUserFolder,
     everyUserFolder,
     Install (..),
@@ -304,6 +306,11 @@ posixDaemonFolder = "/nix/var/nova-nix"
 posixDaemonUnit, posixDaemonRecord :: FilePath
 posixDaemonUnit = "/etc/systemd/system/nova-nix-daemon.service"
 posixDaemonRecord = "/nix/.nova-nix-daemon"
+
+-- | The label and the property list of the daemon's job on macOS.
+darwinDaemonLabel, darwinDaemonPlist :: FilePath
+darwinDaemonLabel = "ai.novavero.nova-nix.daemon"
+darwinDaemonPlist = "/Library/LaunchDaemons/" <> darwinDaemonLabel <> ".plist"
 
 -- | Where the installer puts nova-nix on Windows for one user, below the
 -- Local AppData folder, and for every user, below Program Files, which to a

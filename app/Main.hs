@@ -3328,7 +3328,7 @@ servingUntilInterrupted = handleJust userInterrupt (const (BS.hPut stderr shutti
 shuttingDownLine :: BS.ByteString
 shuttingDownLine = "\rshutting down\ESC[K"
 
--- | @daemon install@.  On Linux it installs the daemon for every user
+-- | @daemon install@.  On Linux and macOS it installs the daemon for every user
 -- ("Nix.Cli.Daemon.Command"); on Windows it is 'serviceInstallCommand'.
 daemonInstallCommand :: Maybe String -> Maybe String -> Maybe Word32 -> Changes -> CliOpts -> IO ()
 daemonInstallCommand accounts fixedOutput owner changes opts = case posixInstall of
@@ -3338,7 +3338,7 @@ daemonInstallCommand accounts fixedOutput owner changes opts = case posixInstall
         install owner changes daemonBuildUsersGroup (daemonOutput "install")
           >>= either (failWith . ("daemon install: " <>)) pure
   Nothing
-    | isJust owner -> failWith "daemon install: --owner is for Linux; on Windows the store is handed to the service by the account that runs the command"
+    | isJust owner -> failWith "daemon install: --owner is for Linux and macOS; on Windows the store is handed to the service by the account that runs the command"
     | otherwise -> serviceInstallCommand accounts fixedOutput changes opts
 
 -- | @build-users-group@ as the configuration files set it, with every path
@@ -3476,7 +3476,7 @@ serviceConfigRefusals installed = do
       Config.CheckedRefused _ -> Config.CheckedUnread Config.ConfigFileUnreadable
       _ -> checked
 
--- | @daemon uninstall@.  On Linux it removes the daemon of an install for
+-- | @daemon uninstall@.  On Linux and macOS it removes the daemon of an install for
 -- every user ("Nix.Cli.Daemon.Uninstall"); on Windows it is
 -- 'serviceUninstallCommand'.
 daemonUninstallCommand :: Maybe Word32 -> Changes -> CliOpts -> IO ()
@@ -3487,7 +3487,7 @@ daemonUninstallCommand owner changes opts = case posixUninstall of
         uninstall owner changes (daemonOutput "uninstall")
           >>= either (failWith . ("daemon uninstall: " <>)) pure
   Nothing
-    | isJust owner -> failWith "daemon uninstall: --owner is for Linux; on Windows the store goes to the account that runs the command"
+    | isJust owner -> failWith "daemon uninstall: --owner is for Linux and macOS; on Windows the store goes to the account that runs the command"
     | otherwise -> serviceUninstallCommand changes opts
 
 -- | Remove the service, the service that grants a build's container the

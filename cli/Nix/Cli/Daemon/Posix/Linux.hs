@@ -55,8 +55,14 @@ linuxHost =
   Host
     { hostConvention = linuxConvention,
       hostPlatform = platformOf,
+      hostNeedsHelper = True,
+      hostSystemNames = [],
+      hostStoreVolume = False,
+      hostMakeNix = \_ -> pure (Right []),
       hostServiceFiles = \places program ->
         ServiceFile (placeUnit places) unitMode (unitText (placeNix places) program) :| [],
+      hostServicePaths = \places -> [placeUnit places],
+      hostServiceJudged = const [],
       hostServiceRuns = \places -> isRight <$> ask places ["is-active", "--quiet"],
       hostServiceEnabled = \places -> do
         enabled <- isRight <$> ask places ["is-enabled", "--quiet"]
@@ -68,10 +74,10 @@ linuxHost =
       hostRemoveService = removeService,
       -- A restart starts a daemon that is stopped, and has one that runs take
       -- up the program that is there now.
-      hostStartText = "Start the daemon with: systemctl restart nova-nix-daemon",
+      hostStartText = \_ -> pure "Start the daemon with: systemctl restart nova-nix-daemon",
       hostBuildUsers = \places -> do
         users <- for buildUserNumbers $ \number -> fmap (number,) <$> accountNamed (placeAccounts places) (userName number)
-        pure (catMaybes users),
+        pure (catMaybes users, []),
       hostMakeGroup = \places -> succeeding places "groupadd" ["--system", "--gid", show (conventionGroupId linuxConvention), group],
       hostRemoveGroup = \places -> succeeding places "groupdel" [group],
       hostMakeUser = \places number ->
@@ -98,9 +104,13 @@ linuxHost =
           ],
       hostJoinGroup = \places number -> succeeding places "usermod" ["--append", "--groups", group, T.unpack (userName number)],
       hostRemoveUser = \places number -> succeeding places "userdel" [T.unpack (userName number)],
-      hostHasAttributes = \should path ->
+      hostHasAttributes = \should _ path ->
         if shouldStrip should then not . null <$> (path >>= removableAttributes) else pure False,
-      hostStripAttributes = \should path -> when (shouldStrip should) $ path >>= removeExtendedAttributes
+      hostStripAttributes = \should _ path -> when (shouldStrip should) $ path >>= removeExtendedAttributes,
+      -- The mask of a POSIX ACL shows in the group's bits of the mode.
+      hostAclAllows = \_ -> pure False,
+      -- What keeps root from changing a node is not a flag its owner sets.
+      hostClearFlags = \_ -> pure ()
     }
   where
     group = T.unpack buildGroupName

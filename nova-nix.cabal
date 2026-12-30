@@ -606,16 +606,18 @@ library cli
     -- cbits/nn_handback.c reads and gives away an entry of a folder held
     -- open, for the store that daemon install takes and daemon uninstall
     -- hands back
-    -- (Nix.Cli.Daemon.Posix).
+    -- (Nix.Cli.Daemon.Posix), and cbits/nn_darwinhost.c reads and clears
+    -- ACLs and reads the mounts on macOS (Nix.Cli.Daemon.Posix.Darwin).
     exposed-modules:
         Nix.Cli.Daemon.Posix
+        Nix.Cli.Daemon.Posix.Darwin
         Nix.Cli.Daemon.Posix.Host
         Nix.Cli.Daemon.Posix.Linux
         Nix.Cli.Self.Posix
         Nix.Cli.Self.Posix.Files
         Nix.Cli.Self.Posix.Install
         Nix.Cli.Self.Posix.Volume
-    c-sources:      cbits/nn_handback.c
+    c-sources:      cbits/nn_handback.c cbits/nn_darwinhost.c
     include-dirs:   cbits
     cc-options:     -std=c99 -Wall -Wextra -pedantic
     build-depends:
@@ -734,6 +736,7 @@ test-suite nova-nix-test
     Test.Cli
     Test.Daemon
     Test.DaemonClient
+    Test.DaemonDarwin
     Test.DaemonPipe
     Test.DaemonService
     Test.DaemonServiceInstall
