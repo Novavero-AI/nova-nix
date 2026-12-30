@@ -1,0 +1,1 @@
+- **On Linux and macOS a daemon that cannot take a connection waits half a second before it tries again.** With no file descriptor left, every attempt failed at once, so the daemon used a whole processor and filled its log until a client left. It waits as the Windows daemon does, says each failure, and goes on.
