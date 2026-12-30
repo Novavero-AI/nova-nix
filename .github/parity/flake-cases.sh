@@ -742,7 +742,9 @@ serveArchives() {
   python3 -I - "$1" "$serverPort" "$2" <<'PYTHON' >"$scratch/server.log" 2>&1 &
 import http.server, os, sys
 
-archives, port, immutable = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+archives, port = sys.argv[1], int(sys.argv[2])
+# What each archive's Link header names; the second names no archive.
+links = {"latest.tar.gz": sys.argv[3], "repository.tar.gz": "git+https://example.invalid/repository"}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -753,7 +755,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        held = "times.tar.gz" if name == "latest.tar.gz" else name
+        held = "times.tar.gz" if name in links else name
         if held not in os.listdir(archives):
             # A page of our own, since Python's differs by its version.
             self.send_response(404)
@@ -766,8 +768,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(contents)))
         self.send_header("ETag", '"%s"' % name)
-        if name == "latest.tar.gz":
-            self.send_header("Link", '<%s>; rel="immutable"' % immutable)
+        if name in links:
+            self.send_header("Link", '<%s>; rel="immutable"' % links[name])
         self.end_headers()
         self.wfile.write(contents)
     do_HEAD = do_GET
@@ -946,7 +948,9 @@ fetchCases() {
   value "fetchTree of a branch as a set" "$(gitInput "$repo" 'ref = "topic";')"
   value "fetchTree of a branch's revision" "$(gitInput "$repo" "ref = \"topic\"; rev = \"$topicRev\";")"
   value "fetchTree of a revision with every ref" "$(gitInput "$repo" "rev = \"$topicRev\"; allRefs = true;")"
-  value "fetchTree of a revision without what it does not export" "$(gitInput "$repo" "rev = \"$rev\"; exportIgnore = true;")"
+  # nova-nix leaves out nothing for exportIgnore.
+  apart '0:{*"narHash":"sha256-FPDbBamoiDD0QlE6QRo1XMZHk8gtcFOJsGVXjl53ZWE="' "0:{*\"narHash\":\"$repoHash\"" \
+    meant "fetchTree of a revision without what it does not export" "$(gitInput "$repo" "rev = \"$rev\"; exportIgnore = true;")"
   value "fetchTree of a work tree with changes as a string" "$(fetched "git+file://$dirty")"
   value "fetchTree of a work tree with changes as a set" "$(gitInput "$dirty")"
   value "fetchTree of a work tree with no commit" "$(gitInput "$fixture/uncommitted")"
@@ -993,6 +997,16 @@ fetchCases() {
   refused "fetchTree of a tarball of another NAR hash" "$(tarballInput "$archives/times.tar" "narHash = \"$wrongHash\";")"
   value "fetchTree of a tarball whose server names where it stays" "$(fetched "http://127.0.0.1:$serverPort/latest.tar.gz")"
   value "fetchTree of a tarball whose server sends it elsewhere" "$(fetched "http://127.0.0.1:$serverPort/moved.tar.gz")"
+  # Upstream reads the Link header for fetchTarball too, and nova-nix, whose
+  # fetchTarball takes the tarball as it is, does not.  2.36.1 leaves the name
+  # out for it.
+  local storedAs=named
+  ! upstreamAtLeast 2.36.1 || storedAs=source
+  apart "0:\"/nix/store/*-$storedAs\"" '0:"/nix/store/*-named"' meant "fetchTarball, with a name, of a tarball whose server names where it stays" \
+    "builtins.fetchTarball { name = \"named\"; url = \"http://127.0.0.1:$serverPort/latest.tar.gz\"; }"
+  apart "1:error: tarball 'Link' headers that redirect to non-tarball URLs are not supported" '0:"/nix/store/*-source"' \
+    meant "fetchTarball of a tarball whose server names a repository as where it stays" \
+    "builtins.fetchTarball \"http://127.0.0.1:$serverPort/repository.tar.gz\""
   refused "fetchTree of a tarball that is no archive" "$(tarballInput "$tree/data.txt")"
   refused "fetchTree of a file as a string, which names a tarball" "$(fetched "file://$tree/data.txt")"
   refused "fetchTree of a tarball with an attribute no tarball has" "$(tarballInput "$archives/times.tar" 'ref = "main";')"
@@ -2112,6 +2126,12 @@ commandsCases() {
     }
     ofOutputs "flake show --legacy of packages that fail beside one that does not" show-legacy \
       '{ legacyPackages.x86_64-linux = { a = throw "a"; b = 1 + "b"; c = x; }; }' flake show --legacy
+    mkdir "$flakes/legacy-unbound"
+    printf 'foo\n' >"$flakes/legacy-unbound/unbound.nix"
+    ofOutputs "flake show --legacy of an import of a file with a variable nothing binds, beside a package" legacy-unbound \
+      '{ legacyPackages.x86_64-linux = { a = import ./unbound.nix; b = x; }; }' flake show --legacy
+    ofOutputs "flake show --legacy of a string that is no JSON, beside a package" legacy-json \
+      '{ legacyPackages.x86_64-linux = { a = builtins.fromJSON "{"; b = x; }; }' flake show --legacy
     showsLegacy "a derivation with no name" legacy-nameless '{ type = "derivation"; }'
     showsLegacy "an import of a file that is not there" legacy-absent 'import ./absent.nix'
     showsLegacy "a file outside the flake" legacy-outside 'builtins.readFile /etc/passwd'
@@ -2163,6 +2183,17 @@ commandsCases() {
     checks "outputs of the names older flakes give them" check-older '{ overlay = final: prev: { }; nixosModule = { }; }'
     checks "an app with no description" check-meta '{ apps.x86_64-linux.a = { type = "app"; program = "p"; meta = { }; }; }'
     checks "an app with an attribute no app has" check-app '{ apps.x86_64-linux.a = { type = "app"; program = "p"; y = 1; }; }'
+    # A template in what the store holds of a directory of the flake.  The
+    # directory's file is each row's own, so that neither finds in the store
+    # what the other put there.
+    stored() {
+      mkdir -p "$flakes/$1/templates/t"
+      printf '%s\n' "$1" >"$flakes/$1/templates/t/file"
+      ofOutputs "flake ${*:2} of a template in the store's copy of a directory" "$1" \
+        '{ templates.t = { path = "${./templates}/t"; description = "d"; }; }' flake "${@:2}"
+    }
+    stored check-stored check
+    stored check-stored-unbuilt check --no-build
     if onX86Linux && sudo -n mkdir "$rootHome" 2>/dev/null; then
       # A row of a flake whose checks are built, by the shell script each runs:
       # the comparison, the row's label, the flake's name and its checks, in
