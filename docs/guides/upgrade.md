@@ -3,11 +3,11 @@
 `nova-nix self upgrade` puts another release of nova-nix in the place of the
 one you run. It works on an install for you alone or for every user, which the
 installer of the [Get started](../get-started/windows.md) pages or
-[`nova-nix self install`](install-by-hand.md#windows) made. The store, your
+[`nova-nix self install`](install-by-hand.md) made. The store, your
 profiles and `nix.conf` stay as they are.
 
 The new release installs itself, with its
-[`self install`](install-by-hand.md#windows), so an upgrade does what an
+[`self install`](install-by-hand.md), so an upgrade does what an
 install does, and puts back what of the install is missing. On Windows that
 includes your `Path` or Installed apps, the access list of `C:\nix` for one
 user, and Windows' long path setting for every user. An upgrade to the release

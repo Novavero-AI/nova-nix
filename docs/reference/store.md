@@ -204,19 +204,19 @@ the store's drive: `C:` for the default store, or the drive of the directory
 ## Linux
 
 The store is `/nix/store`, which nova-nix creates when `/nix` is
-yours. The installer gives you `/nix`; by hand:
+yours. Installing nova-nix gives you `/nix`. To set up `/nix` alone:
 
 ```sh
-sudo mkdir -p /nix
-sudo chown "$USER" /nix
+nova-nix self install --store-only
 ```
 
 ## macOS
 
 The store is `/nix/store` too. The root volume is read-only, so
-`/nix` exists only if `/etc/synthetic.conf` creates it. The installer does, on
-an APFS volume of its own, and
-[upstream Nix's installer](https://nix.dev/manual/nix/latest/installation/installing-binary.html#macos-installation)
+`/nix` exists only if macOS is told to make it as it starts. Installing nova-nix
+does that, with an APFS volume of its own for the store, and
+`nova-nix self install --store-only` does that part alone.
+[Upstream Nix's installer](https://nix.dev/manual/nix/latest/installation/installing-binary.html#macos-installation)
 sets one up too. Without either, a command that writes to the store, such as a
 build or an evaluation that computes a nixpkgs package's store path, fails:
 

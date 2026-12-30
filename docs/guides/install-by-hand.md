@@ -11,15 +11,11 @@ Arm. The macOS executable needs macOS 26 or newer on Apple silicon. The Linux
 executable needs glibc 2.38 or newer, and the GMP and zlib libraries
 (`libgmp.so.10` and `libz.so.1`).
 
-On Windows the program installs itself and sets up the store. Turn on
+The program installs itself and sets up the store. On Windows, turn on
 Developer Mode or work in an elevated shell, since nova-nix makes symbolic
 links; [the Windows section of the store](../reference/store.md#windows) says
-more.
-
-On Linux and macOS an archive does not set up the store.
-[The store](../reference/store.md) says how on each system: on Linux `/nix`
-has to be yours, and on macOS the read-only root volume needs `/nix` created
-through `/etc/synthetic.conf`, or a store in your home directory.
+more. On Linux and macOS it asks for root through `sudo` where it needs it, to
+make `/nix`.
 
 ## The archives
 
@@ -83,14 +79,23 @@ then be deleted.
 curl -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-macos-arm64.tar.gz
 curl -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS
-tar -xzf nova-nix-macos-arm64.tar.gz -C "$HOME"
-export PATH="$HOME/nova-nix-macos-arm64/bin:$PATH"
+tar -xzf nova-nix-macos-arm64.tar.gz
+./nova-nix-macos-arm64/bin/nova-nix self install
 ```
 
-On Linux, the archive is `nova-nix-linux-x64.tar.gz`, its `bin/` is
-`$HOME/nova-nix-linux-x64/bin`, and `sha256sum` checks it in place of
-`shasum -a 256`. Add the `export` line to your shell's startup file
-(`~/.zshrc` or `~/.bashrc`) so that new shells find `nova-nix`.
+On Linux, the archive is `nova-nix-linux-x64.tar.gz`, it unpacks to
+`nova-nix-linux-x64`, and `sha256sum` checks it in place of `shasum -a 256`.
+
+To install for every user of the machine, run it with `--daemon`, without
+`sudo`, which it asks for itself:
+
+```sh
+./nova-nix-macos-arm64/bin/nova-nix self install --daemon
+```
+
+Either way it says what it would do and asks first; with `--help` it says more.
+Open a new terminal afterwards. The unpacked folder and the two downloads can
+then be deleted.
 
 ```console
 $ nova-nix eval --expr '1 + 2'
