@@ -26,17 +26,22 @@ module Nix.ErrorText
     exceptionMessage,
     ioFailureMessage,
     ownWords,
+
+    -- * Text of someone else's
+    escapedControls,
   )
 where
 
 import Control.Exception (IOException, SomeException, displayException, fromException)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Char (isControl, ord)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Expr.Types (SrcPos (..))
+import Numeric (showHex)
 import System.IO.Error (ioeGetErrorString, isUserError)
 
 -- | What upstream prints before an error's message.
@@ -168,3 +173,10 @@ ownWords :: IOException -> Maybe Text
 ownWords failure
   | isUserError failure = Just (T.pack (ioeGetErrorString failure))
   | otherwise = Nothing
+
+-- | Text as a message shows it, each control character as JSON escapes one,
+-- for a name that comes from a file of someone else's: one that moves the
+-- cursor or ends a line could pass for a message of its own.
+escapedControls :: Text -> Text
+escapedControls = T.concatMap $ \c ->
+  if isControl c then "\\u" <> T.justifyRight 4 '0' (T.pack (showHex (ord c) "")) else T.singleton c

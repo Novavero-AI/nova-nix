@@ -8,6 +8,7 @@ module Nix.Fetch.Attrs
     Attrs,
 
     -- * Reading
+    attrsFromJson,
     maybeStrAttr,
     strAttr,
     maybeIntAttr,
@@ -28,7 +29,7 @@ import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, refuse)
-import Nix.Json (Json (..), renderJson)
+import Nix.Json (Json (..), jsonItems, renderJson)
 
 -- | One attribute's value.  A string is bytes, as a Nix string is.
 data AttrValue
@@ -39,6 +40,19 @@ data AttrValue
 
 -- | An input's attributes by name.
 type Attrs = Map Text AttrValue
+
+-- | The attributes a JSON value holds, as a lock file and a registry hold
+-- them: a number is an unsigned integer, a fraction truncated, and a value
+-- that is no number, string or Boolean is refused.
+attrsFromJson :: Json -> Checked Attrs
+attrsFromJson = traverse attrValue . Map.fromList . jsonItems
+  where
+    attrValue value = case value of
+      JsonInt n -> pure (AttrInt (fromInteger n))
+      JsonFloat d -> pure (AttrInt (fromInteger (truncate d)))
+      JsonString s -> pure (AttrString (TE.encodeUtf8 s))
+      JsonBool b -> pure (AttrBool b)
+      _ -> refuse "unsupported input attribute type in lock file"
 
 -- | A string attribute, if there is one.
 maybeStrAttr :: Text -> Attrs -> Checked (Maybe ByteString)

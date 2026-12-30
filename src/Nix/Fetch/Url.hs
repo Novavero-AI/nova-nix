@@ -63,6 +63,7 @@ module Nix.Fetch.Url
     pathToUrlPath,
     urlPathToPath,
     isAbsoluteHostPath,
+    isRootedHostPath,
 
     -- * Messages
     bytesToTextLossy,
@@ -972,6 +973,12 @@ isAbsoluteHostPath rules path = case rules of
   WindowsPaths -> case BC.unpack (BS.take 3 path) of
     [drive, ':', sep] -> isAlpha drive && isSeparator WindowsPaths sep
     _ -> False
+
+-- | Whether a path starts at a root, and not at whatever directory it is read
+-- from: an absolute one does, and so does one on Windows that starts with a
+-- separator and names no drive.  That one is on the store's drive for nova-nix.
+isRootedHostPath :: PathRules -> ByteString -> Bool
+isRootedHostPath rules path = isAbsoluteHostPath rules path || maybe False (isSeparator rules . fst) (BC.uncons path)
 
 isSeparator :: PathRules -> Char -> Bool
 isSeparator rules c = c == '/' || (rules == WindowsPaths && c == '\\')

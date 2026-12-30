@@ -19,24 +19,22 @@ module Nix.Flake.Registry
   )
 where
 
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BC
-import Data.Int (Int32)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import Nix.Eval.Policy (PathRules (..))
-import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeStrAttr)
+import Nix.Eval.Policy (PathRules)
+import Nix.Fetch.Attrs (AttrValue (..), Attrs, attrsFromJson, maybeStrAttr)
 import Nix.Fetch.Input (Input (..), InputContext, Scheme (..), inputFromAttrs, inputToUrlString)
-import Nix.Fetch.Url (bytesToTextLossy, isAbsoluteHostPath, runChecked)
+import Nix.Fetch.Url (bytesToTextLossy, isRootedHostPath, runChecked)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.HostPath (hostPathFromBytes)
-import Nix.Json (Json (..), jsonTypeName, parseJsonBytes, refusalText)
+import Nix.Json (Json (..), documentVersion, jsonAsBool, jsonMembers, parseJsonBytes, refusalText)
 import System.OsPath (OsPath)
 
 -- | Which registry an entry is in.  Registries are consulted in this order.
@@ -69,20 +67,14 @@ data RegistrySource
 
 -- | The global registry the @flake-registry@ setting names under the
 -- rules, as upstream's @getGlobalRegistry@ reads it: none when the
--- setting is empty, the file at an absolute path (@isAbsolute@, a leading
--- @\/@ on POSIX), and anything else a URL it downloads.  On Windows a
--- path with a drive and a separator is absolute, and one rooted at a
--- separator with no drive, which names the current drive's root, is read
--- as a file too: nova-nix's path values take it so, and no URL begins
--- with a separator, so a download of it could only fail.
+-- setting is empty, the file at a path that starts at a root
+-- ('isRootedHostPath'), and anything else a URL it downloads.  No URL begins
+-- with a separator, so a download of a path with no drive could only fail.
 globalRegistrySource :: PathRules -> ByteString -> Maybe RegistrySource
 globalRegistrySource rules setting
   | BS.null setting = Nothing
-  | namesFile, Just path <- hostPathFromBytes setting = Just (RegistryFile path)
+  | isRootedHostPath rules setting, Just path <- hostPathFromBytes setting = Just (RegistryFile path)
   | otherwise = Just (RegistryUrl (bytesToTextLossy setting))
-  where
-    namesFile = isAbsoluteHostPath rules setting || (rules == WindowsPaths && rootedAtSeparator)
-    rootedAtSeparator = maybe False ((`elem` ("/\\" :: String)) . fst) (BC.uncons setting)
 
 -- | One registry entry: the input it maps, the one it maps it to, the
 -- attributes set aside from that one (its @dir@), and whether it maps
@@ -127,7 +119,7 @@ dirAttr = "dir"
 readRegistry :: InputContext -> Text -> ByteString -> ([RegistryEntry], [Text])
 readRegistry ctx shown bytes = case parseJsonBytes bytes of
   Left refusal -> ([], [cannotParse (refusalText refusal)])
-  Right document -> case registryVersion document of
+  Right document -> case documentVersion document of
     Left typeError -> ([], [cannotParse typeError])
     Right 2 -> readEntries [] (entriesOf (member "flakes" document))
     Right version -> ([], [cannotRead ("flake registry '" <> shown <> "' has unsupported version " <> T.pack (show version))])
@@ -141,43 +133,14 @@ readRegistry ctx shown bytes = case parseJsonBytes bytes of
     -- In upstream's order: to's attributes, then from's input, to's input,
     -- and exact last.
     readEntry flake = do
-      fields <- either (Left . cannotParse) Right (indexable flake)
-      toAttrs <- jsonToAttrs (Map.findWithDefault JsonNull "to" fields)
-      fromAttrs <- jsonToAttrs (Map.findWithDefault JsonNull "from" fields)
-      from <- asInput fromAttrs
-      to <- asInput (Map.delete dirAttr toAttrs)
-      exact <- case Map.lookup "exact" fields of
-        Nothing -> Right False
-        Just (JsonBool b) -> Right b
-        Just other -> Left (cannotParse (typeError302 "boolean" other))
+      fields <- first cannotParse (jsonMembers flake)
+      toAttrs <- checked (attrsFromJson (Map.findWithDefault JsonNull "to" fields))
+      fromAttrs <- checked (attrsFromJson (Map.findWithDefault JsonNull "from" fields))
+      from <- checked (inputFromAttrs ctx fromAttrs)
+      to <- checked (inputFromAttrs ctx (Map.delete dirAttr toAttrs))
+      exact <- maybe (Right False) (first cannotParse . jsonAsBool) (Map.lookup "exact" fields)
       pure (RegistryEntry from to (Map.filterWithKey (\name _ -> name == dirAttr) toAttrs) exact)
-    jsonToAttrs value = traverse attrValue (Map.fromList (items value))
-    attrValue (JsonInt n) = Right (AttrInt (fromInteger n))
-    attrValue (JsonFloat d) = Right (AttrInt (fromInteger (truncate d)))
-    attrValue (JsonString s) = Right (AttrString (TE.encodeUtf8 s))
-    attrValue (JsonBool b) = Right (AttrBool b)
-    attrValue _ = Left (cannotRead "unsupported input attribute type in lock file")
-    asInput attrs = either (Left . cannotRead) Right (fst (runChecked (inputFromAttrs ctx attrs)))
-
--- | @json.value("version", 0)@: an object's @version@ as a C @int@, 0 when
--- it has none, as nlohmann converts a value to one with @static_cast@: an
--- integer wrapped to 32 bits, two's complement, so 4294967298 is 2; a
--- fraction truncated toward zero, then wrapped the same way, where C++
--- leaves one past an @int@'s range undefined; and a Boolean 0 or 1.  Any
--- other value, or a document that is no object, is nlohmann's
--- @type_error@.
-registryVersion :: Json -> Either Text Int32
-registryVersion (JsonObject fields) = case Map.lookup "version" fields of
-  Nothing -> Right 0
-  Just (JsonInt n) -> Right (fromInteger n)
-  Just (JsonFloat d) -> Right (fromInteger (truncate d))
-  Just (JsonBool b) -> Right (if b then 1 else 0)
-  Just other -> Left (typeError302 "number" other)
-registryVersion document = Left ("[json.exception.type_error.306] cannot use value() with " <> jsonTypeName document)
-
--- | nlohmann's refusal of a value read as another type.
-typeError302 :: Text -> Json -> Text
-typeError302 expected value = "[json.exception.type_error.302] type must be " <> expected <> ", but is " <> jsonTypeName value
+    checked = first cannotRead . fst . runChecked
 
 -- | An object's member by name, null when it has none, as nlohmann's
 -- @operator[]@ on an object gives it.
@@ -193,24 +156,6 @@ entriesOf value = case value of
   JsonArray elements -> elements
   JsonObject fields -> Map.elems fields
   other -> [other]
-
--- | An entry's members, as nlohmann's @operator[]@ with a name reads
--- them: an object's, none for null, which it makes an object, and any
--- other value refused.
-indexable :: Json -> Either Text (Map.Map Text Json)
-indexable (JsonObject fields) = Right fields
-indexable JsonNull = Right Map.empty
-indexable other = Left ("[json.exception.type_error.305] cannot use operator[] with a string argument with " <> jsonTypeName other)
-
--- | What @items()@ visits: an object's members, an array's elements under
--- their indices, none for null, and any other value once under an empty
--- name.
-items :: Json -> [(Text, Json)]
-items value = case value of
-  JsonNull -> []
-  JsonObject fields -> Map.toList fields
-  JsonArray elements -> zip (map (T.pack . show) [0 :: Int ..]) elements
-  other -> [("", other)]
 
 -- | Which registries a lookup may use.  A flake's inputs are looked up in
 -- those that are the same for every user of the flake.
