@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Template` plans how a flake's template is put into a directory, what is there already kept and nothing written outside it, and says what upstream's `flake init` says of each step. `namesApart` refuses two names that would be one file. `Nix.Store` exports `firstNameCollision`, and `Nix.Fetch.Archive` `refusedTreeName`.

@@ -129,6 +129,9 @@ module Nix.Store
     -- * Rewriting a file in place (exposed for testing)
     rewriteRegularFile,
 
+    -- * Names that are one on disk
+    firstNameCollision,
+
     -- * Case-hack naming (exposed for testing)
     onDiskNameKey,
     caseHackDiskNames,
