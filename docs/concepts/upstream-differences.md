@@ -70,6 +70,7 @@ Other steps compare:
 - a profile's generations
 - the build environment `print-dev-env` captures and `develop` enters
 - the store paths `store add` and `store add-fixed` add files at
+- how `flake:` entries of the search path that carry a `narHash` are answered
 - which builds succeed, and the status a failed one exits with
 - what `store gc`, `store delete` and `store optimise` leave in a store and
   print

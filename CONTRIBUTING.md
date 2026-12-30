@@ -243,6 +243,14 @@ what nova-nix is held to and where it differs.
   ```console
   $ NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/eval-cases.sh
   ```
+- `flake-cases.sh` there can also compare with recorded answers, on a machine
+  that has no upstream Nix. A run of the
+  [Flake answers workflow](.github/workflows/flake-answers.yml) records those of
+  each pinned release as artifacts:
+
+  ```console
+  $ NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/flake-cases.sh --answers flake-answers-2.36.1.txt lookup
+  ```
 
 ## Generated files
 

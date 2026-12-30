@@ -1,0 +1,84 @@
+name: Flake answers
+
+# Records what each upstream release parity.yml pins answers to the cases of
+# .github/parity/flake-cases.sh, for work on flakes on a machine with no
+# upstream Nix: `flake-cases.sh --answers` holds nova-nix to a file this
+# leaves.  Each release answers every case, those too that the script marks
+# with a later one, so the files side by side show where the releases differ.
+# It compares nothing and gates nothing, so it runs only when dispatched, and
+# it builds no nova-nix, so it takes a minute or two.
+
+on:
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: The groups of flake-cases.sh to record, separated by spaces, or none for all of them
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  releases:
+    name: Releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      nix: ${{ steps.read.outputs.nix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read the releases of parity.yml's matrix
+        id: read
+        run: |
+          set -euo pipefail
+          include=$(yq -o=json -I=0 '.jobs.parity.strategy.matrix.include' .github/workflows/parity.yml)
+          nix=$(jq -c 'map(.nix) | unique' <<<"$include")
+          echo "$nix"
+          [ "$(jq 'length' <<<"$nix")" -gt 0 ] || { echo "parity.yml lists no release to record" >&2; exit 1; }
+          echo "nix=$nix" >> "$GITHUB_OUTPUT"
+
+  record:
+    name: Nix ${{ matrix.nix }}
+    needs: [releases]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        nix: ${{ fromJSON(needs.releases.outputs.nix) }}
+    timeout-minutes: 10
+    env:
+      NIX_VERSION: ${{ matrix.nix }}
+      GROUPS_TO_RECORD: ${{ inputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          install_url: https://releases.nixos.org/nix/nix-${{ env.NIX_VERSION }}/install
+          # As parity.yml configures the Nix it compares with.
+          extra_nix_config: |
+            show-trace = false
+            experimental-features =
+
+      # The fixture is made where macOS keeps its temporary files, at a path
+      # with no symlink in it on either system, since the answers name the
+      # path and a Mac's nova-nix is to be held to them.
+      - name: Record upstream's answers
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo install -d -m 1777 /private/tmp
+          read -ra groups <<< "$GROUPS_TO_RECORD"
+          .github/parity/flake-cases.sh --record "$RUNNER_TEMP/flake-answers-$NIX_VERSION.txt" \
+            --fixture /private/tmp/flake-cases ${groups[@]+"${groups[@]}"}
+
+      # The answers got before a failure or the time ran out are kept too.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: flake-answers-${{ matrix.nix }}
+          path: ${{ runner.temp }}/flake-answers-${{ matrix.nix }}.txt
+          if-no-files-found: error
