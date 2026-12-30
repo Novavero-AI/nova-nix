@@ -584,7 +584,7 @@ testExchangeIO = do
       -- What an upgrade that was cut short leaves.
       cutShort = writeFiles root [("LICENSE", "new"), ("next" </> "release" </> "bin" </> "half", "half")]
       stepsFor archive = Steps {fillRelease = fill (pure archive), checkProgram = isNew, sayWaiting = const (pure ()), servedBy = Nothing, finishUpgrade = pure (), runAgain = putWholeAgain (OwnInstall root)}
-      fill = unpackRelease (const (pure ()))
+      fill archive to = unpackRelease (const (pure ())) archive (takeDirectory to) to
       toNew = stepsFor (Right (archiveOf newRelease))
       upgradeTo archive = installRelease (stepsFor archive) root
       isNew path = (\bytes -> if bytes == "new program" then Right () else Left "not the new program") <$> BS.readFile path

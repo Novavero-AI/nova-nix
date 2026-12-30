@@ -310,7 +310,7 @@ perform say places = \case
     Dir.createDirectoryIfMissing True (root </> binFolder)
     replaceRelease
       Steps
-        { fillRelease = \_ to -> copyRelease say (const False) from to,
+        { fillRelease = copyRelease say (const False) from,
           checkProgram = placeRuns places,
           sayWaiting = say,
           servedBy = Nothing,
