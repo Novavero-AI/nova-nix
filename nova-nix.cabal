@@ -227,6 +227,7 @@ library
     Nix.Flake.Directory
     Nix.Flake.File
     Nix.Flake.Get
+    Nix.Flake.Installable
     Nix.Flake.Lock
     Nix.Flake.Lock.Plan
     Nix.Flake.Lock.Walk
@@ -792,6 +793,7 @@ test-suite nova-nix-test
     Test.FileRead
     Test.FileWrite
     Test.Flake
+    Test.FlakeInstallable
     Test.FlakeLock
     Test.FlakeLocking
     Test.FlakeOutputs

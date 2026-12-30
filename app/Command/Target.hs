@@ -191,7 +191,7 @@ data Installed
 evalTargetInstallable :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> ReadTarget -> (EvalState -> Installed -> IO a) -> IO a
 evalTargetInstallable = evalTargetFound installable
   where
-    installable attrPath autoArgs value = singleDerivedTarget attrPath value >>= maybe (InstalledPackages <$> getDerivations autoArgs value) (pure . InstalledPath)
+    installable attrPath autoArgs value = singleDerivedTarget ("while evaluating the attribute '" <> fromMaybe "" attrPath <> "'") value >>= maybe (InstalledPackages <$> getDerivations autoArgs value) (pure . InstalledPath)
 
 -- | The evaluation 'evalTargetDerivations' and 'evalTargetInstallable'
 -- share: the target evaluated, the attribute path selected, and what the
