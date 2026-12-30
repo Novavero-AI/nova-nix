@@ -105,7 +105,7 @@ profileFailureText storeDir failure = case failure of
       <> T.pack (unStoreDir storeDir)
       <> "\"; name that store with --store, or another profile with --profile"
   TreeFailed treeFailure -> buildEnvFailureText treeFailure
-  TreeConflict (Conflict (ConflictSide existingFile existingName _) (ConflictSide newFile _ newPaths) priority) ->
+  TreeConflict _ (Conflict (ConflictSide existingFile existingName _) (ConflictSide newFile _ newPaths) priority) ->
     T.concat
       [ "An existing package already provides the following file:\n\n  ",
         quotedPath existingFile,
@@ -145,7 +145,7 @@ profileFailureContext = \case
   NixEnvProfile _ -> []
   ForeignGeneration _ _ -> []
   TreeFailed _ -> []
-  TreeConflict _ -> []
+  TreeConflict _ _ -> []
   StoreRefused refusal -> srTraces refusal
   NoSuchGeneration _ -> []
   NoOlderGeneration _ -> []

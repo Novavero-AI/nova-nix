@@ -10084,7 +10084,7 @@ testProfileUpdateIO = do
               other -> Fail (T.pack (show other)),
           runTest "a conflict in a store opened through a linked directory names the package already there as the existing one" $
             case viaConflict of
-              Left (Gen.TreeConflict (Manifest.Conflict (Manifest.ConflictSide _ existing _) (Manifest.ConflictSide _ new _) _)) ->
+              Left (Gen.TreeConflict _ (Manifest.Conflict (Manifest.ConflictSide _ existing _) (Manifest.ConflictSide _ new _) _)) ->
                 assertEqual "existing, new" ("alpha", "beta") (existing, new)
               other -> Fail (T.pack (show other)),
           runTest "the profile's tree is in ~/.nix-profile" $ assertEqual "bin/hello" (Just "hello") helloRun,

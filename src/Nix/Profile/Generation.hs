@@ -567,8 +567,9 @@ data ProfileFailure
     ForeignGeneration !OsPath !OsPath
   | -- | The tree could not be built.
     TreeFailed !BuildEnvFailure
-  | -- | Two files of one priority conflict, by the elements they came from.
-    TreeConflict !Conflict
+  | -- | Two files of one priority conflict: the tree's own failure, which has
+    -- them in its order, and the elements they came from.
+    TreeConflict !BuildEnvFailure !Conflict
   | -- | The store refused the generation's path or its root, with its
     -- refusal.
     StoreRefused !StoreRefusal
@@ -708,9 +709,9 @@ makeGeneration logger ops storeDir profile manifest = do
   liftIO (mapM_ (logWarning logger . warningText) warnings)
   tree <- case built of
     Right tree -> pure tree
-    Left (FileConflict existing incoming priority) -> do
+    Left failure@(FileConflict existing incoming priority) -> do
       resolvedDir <- liftIO (resolvedStoreDir storeDir)
-      throwError (maybe (TreeFailed (FileConflict existing incoming priority)) TreeConflict (attributeConflict storeDir resolvedDir manifest existing incoming priority))
+      throwError (maybe (TreeFailed failure) (TreeConflict failure) (attributeConflict storeDir resolvedDir manifest existing incoming priority))
     Left failure -> throwError (TreeFailed failure)
   nar <- either (throwError . ProfileIOFailed) pure (generationNar hostNarTargets tree (renderManifest manifest))
   ExceptT (first StoreRefused <$> soAddSourceTree ops generationStoreName (manifestReferences manifest) nar)
