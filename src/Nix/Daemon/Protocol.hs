@@ -30,6 +30,7 @@ module Nix.Daemon.Protocol
     Feature (..),
     latestVersionNumber,
     minimumVersionNumber,
+    featureExchangeSince,
     featureRealisationWithPath,
     featureDeleteDeadSpecificReferrers,
     featureDisableSetOptions,
@@ -293,6 +294,10 @@ whenAtLeast version gate present
 -- address.
 pathInfoTrustSince :: VersionNumber
 pathInfoTrustSince = VersionNumber 1 16
+
+-- | Each side sends the features it knows during the handshake.
+featureExchangeSince :: VersionNumber
+featureExchangeSince = VersionNumber 1 38
 
 -- | The client sends its obsolete reserve-space flag after the handshake.
 reserveSpaceSince :: VersionNumber
