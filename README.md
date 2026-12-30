@@ -78,9 +78,8 @@ says what each release changed.
 ## Status
 
 nova-nix is experimental. Commands take a flake, as in
-`nova-nix build '.#hello'`, and `builtins.getFlake` evaluates one; of the `flake`
-commands `flake init` and `flake new` are not implemented, and neither is
-`nix-shell`. Builds are sandboxed by default on Linux,
+`nova-nix build '.#hello'`, and `builtins.getFlake` evaluates one. `nix-shell`
+is not implemented. Builds are sandboxed by default on Linux,
 and on Windows where nova-nix's service runs them, which an
 [install for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md#on-windows)
 sets up. A build on Windows without the service runs as you, with no sandbox,

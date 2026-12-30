@@ -1,0 +1,2 @@
+- **`nova-nix flake init` and `nova-nix flake new` start a flake from a template.** The files of a flake's template are made in the working directory, or in a new one. What is there already stays as it is, nothing is written outside the directory, and a `.git` in a template is left out.
+- **Library API:** the new `Nix.Flake.Template.Host` puts a template into a directory of this machine, and `Nix.Flake.WorkTree` exports `trackFiles`.

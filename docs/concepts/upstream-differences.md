@@ -734,14 +734,39 @@ count first.
 this machine. Upstream stops at the second of them, with a part of the tree
 written.
 
-`flake clone` and `flake prefetch` do not take the flags that say how a flake is
-locked, as they lock none for you.
+### Making a flake from a template
+
+A template is someone else's tree, written among your files, so `flake init` and
+`flake new` are stricter with it than upstream:
+
+- a link that is there in the place of a directory of the template is not
+  followed. It is named, as a file with other contents is, and the rest is
+  written. Upstream writes through the link, wherever it leads
+- anything else of another kind than the template has is named the same way,
+  where upstream stops with an error and leaves the rest unwritten
+- a template with a name that this machine cannot give a file, or with two that
+  would be one file, is refused before anything is written. On a Linux volume
+  that folds case, nova-nix does not know that they would, and the second of the
+  two fails instead
+- a `.git` in a template is left out, with everything below it and with a
+  warning. It says which programs Git runs. Upstream copies it
+- in a Git repository only the files and links that were written are made known
+  to Git. Upstream names their directories too, and Git then takes in every other
+  file there, those it is told to ignore among them, which the next
+  `git commit --all` commits. This takes Git 2.25 or later
+- the `welcomeText` is evaluated, and Git is asked whether it takes the files,
+  before anything is written. Upstream does both afterwards, so where one fails
+  the files are there
+
+A `welcomeText` is printed as it is written, and not rendered as Markdown.
+
+These commands and `flake clone` and `flake prefetch` do not take the flags that
+say how a flake is locked, as they lock none for you.
 
 ### What nova-nix does not implement
 
-- `nix flake info`, `nix flake init`, `nix flake new`,
-  `nix flake prefetch-inputs` and `nix flake archive --to`, `nix-shell` and
-  `nix-env`, and `nix profile upgrade`.
+- `nix flake info`, `nix flake prefetch-inputs` and `nix flake archive --to`,
+  `nix-shell` and `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).

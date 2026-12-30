@@ -13,6 +13,9 @@ module Nix.Cli.FlakeTrees
     ArchiveFlags (..),
     defaultArchiveFlags,
     archiveFlag,
+
+    -- * Making files
+    templateFlag,
     destinationFlag,
   )
 where
@@ -82,6 +85,11 @@ archiveFlag arguments = case arguments of
   "--dry-run" : rest -> Just (Right (\flags -> flags {afChanges = DryRun}, rest))
   flag : rest | Just change <- jsonFlag flag -> Just (Right (\flags -> flags {afJson = change (afJson flags)}, rest))
   _ -> Nothing
+
+-- | The template that @flake init@ and @flake new@ are given, with the
+-- arguments after it.
+templateFlag :: [String] -> Maybe (Either String (String, [String]))
+templateFlag = valued ["-t", "--template"]
 
 -- | The directory that @flake clone@ is to make, with the arguments after it.
 destinationFlag :: [String] -> Maybe (Either String (FilePath, [String]))
