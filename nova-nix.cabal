@@ -145,6 +145,7 @@ library
     Nix.Store.Refusal
     Nix.Store.Size
     Nix.Store.Upstream
+    Nix.DataHome
     Nix.DependencyGraph
     Nix.ReferenceOrder
     Nix.Derivation
@@ -236,6 +237,7 @@ library
     Nix.Flake.Output
     Nix.Flake.Ref
     Nix.Flake.Registry
+    Nix.Flake.Settings
     Nix.Flake.Show
     Nix.Host
     Nix.HostPath
@@ -797,6 +799,7 @@ test-suite nova-nix-test
     Test.FlakeLock
     Test.FlakeLocking
     Test.FlakeOutputs
+    Test.FlakeSettings
     Test.FlakeTarget
     Test.GetDrvs
     Test.Harness
