@@ -370,17 +370,19 @@ data Step
 data VolumeWork
   = PlainVolume
   | EncryptedVolume
-  | -- | The volume is in place but for its encryption.
-    EncryptionAlone
+  | -- | The volume is there, and not all that mounts it at the folder of the
+    -- store.
+    VolumeInPlace
+  | -- | The volume is there, and is to be encrypted.
+    EncryptionInPlace
   deriving (Eq, Show)
 
-setUpWork :: Facts -> [Step] -> VolumeWork
-setUpWork facts steps
-  | encrypts, all (`elem` [EncryptVolume, StartAtBoot]) steps = EncryptionAlone
-  | encrypts || any ((/= Plain) . volumeEncryption) (factVolumes facts) = EncryptedVolume
-  | otherwise = PlainVolume
-  where
-    encrypts = EncryptVolume `elem` steps
+setUpWork :: [Step] -> VolumeWork
+setUpWork steps = case (CreateVolume `elem` steps, EncryptVolume `elem` steps) of
+  (True, False) -> PlainVolume
+  (True, True) -> EncryptedVolume
+  (False, False) -> VolumeInPlace
+  (False, True) -> EncryptionInPlace
 
 data Refusal
   = EveryUserStore

@@ -195,12 +195,8 @@ testSelfVolume = do
       runTest "what the user's plan calls the work" $
         assertEqual
           "work"
-          [PlainVolume, EncryptedVolume, EncryptionAlone, EncryptedVolume]
-          [ setUpWork nothing [CreateVolume, MountVolume],
-            setUpWork nothing [CreateVolume, MountVolume, EncryptVolume, StartAtBoot],
-            setUpWork ready [EncryptVolume, StartAtBoot],
-            setUpWork ready {factVolumes = [Volume storeUuid Nothing Locked Nothing]} [MountVolume]
-          ],
+          [PlainVolume, EncryptedVolume, VolumeInPlace, EncryptionInPlace]
+          (setUpWork <$> [[CreateVolume, MountVolume], [CreateVolume, MountVolume, EncryptVolume, StartAtBoot], [RecordVolume, StartAtBoot], [RecordVolume, EncryptVolume, StartAtBoot]]),
       runTest "the plans that remove it" $ tables (removeSteps "/nix") removals,
       runTest "what diskutil and lsof print" $
         allFailures
@@ -997,9 +993,10 @@ testSelfVolumeIO = do
               "words"
               [ "set up an APFS volume of its own for your store at /nix, which takes root",
                 "set up an encrypted APFS volume of its own for your store at /nix, which takes root",
-                "encrypt nova-nix's volume, which takes root"
+                "have macOS mount nova-nix's volume at /nix, which takes root",
+                "encrypt nova-nix's volume at /nix, which takes root"
               ]
-              (map (Installing.describeStep . Installing.SetUpVolume) [PlainVolume, EncryptedVolume, EncryptionAlone])
+              (map (Installing.describeStep . Installing.SetUpVolume) [PlainVolume, EncryptedVolume, VolumeInPlace, EncryptionInPlace])
             `andThen` assertEqual "--encrypt" [True, False] ["--encrypt" `elem` arguments | (_, arguments) <- calls],
       runTestM "a program's errors are part of its answer where it failed, however long" $ do
         let sh script = systemRun (macSystem (\_ -> pure ())) "/bin/sh" ["-c", script] ""
