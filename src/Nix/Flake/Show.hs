@@ -39,8 +39,9 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.ErrorText (escapedControls)
 import Nix.Eval (MonadEval (..), NixValue (..), Thunk, attrSetLookup, attrSetToAscList, decodedText, evaluated, force, typeName)
-import Nix.Eval.Types (FailureOrigin (..), throwOutside, warnMessage)
+import Nix.Eval.Types (FailureOrigin (..), bytesToTextLossy, throwOutside, warnMessage)
 import Nix.Expr.Print (printSymbol)
 import Nix.Flake.Output (Content (..), DerivationUse (..), OutputKind (..), Shape (..), Systems, covers, outputKind)
 import Nix.Json (Json (..))
@@ -118,9 +119,9 @@ data Omission
 -- innermost first.
 data Place = Place ![Text] !Thunk
 
--- | A place as messages name it.
+-- | A place as messages name it, a control character in a name escaped.
 pathText :: [Text] -> Text
-pathText = T.intercalate "." . reverse
+pathText = T.intercalate "." . map escapedControls . reverse
 
 -- | A set's attributes in the order of their names.
 attributesAt :: (MonadEval m) => Place -> m [(Text, Place)]
@@ -358,14 +359,13 @@ renderHeading :: Text -> ByteString
 renderHeading = styled ansiBold . TE.encodeUtf8
 
 -- | A line as upstream writes it, styled, without its line feed.  An
--- attribute's name is quoted where Nix would have to quote it, which writes
--- a line feed in it as an escape.  What else the line holds of a flake is
--- written as it is, an escape sequence in a name and any control character
--- in a description among them: a caller that writes the line to a terminal
--- filters it first.
+-- attribute's name is quoted where Nix would have to quote it.  The names
+-- and descriptions are a flake's, so a control character in one is escaped
+-- ('escapedControls'), which leaves the line's own styles the only escape
+-- sequences in it.
 renderLine :: ShownLine -> ByteString
 renderLine (ShownLine rails name leaf) =
-  styled ansiGreen (TE.encodeUtf8 (renderRails rails)) <> styled ansiBold (TE.encodeUtf8 (printSymbol name)) <> foldMap renderLeaf leaf
+  styled ansiGreen (TE.encodeUtf8 (renderRails rails)) <> styled ansiBold (untrusted (TE.encodeUtf8 (printSymbol name))) <> foldMap renderLeaf leaf
 
 renderRails :: [Rail] -> Text
 renderRails = \case
@@ -379,9 +379,9 @@ renderRails = \case
 
 renderLeaf :: Leaf ByteString -> ByteString
 renderLeaf = \case
-  DerivationLeaf use name -> ": " <> useWords use <> " '" <> name <> "'"
-  AppLeaf description -> ": app: " <> styled ansiBold (fromMaybe "no description" description)
-  TemplateLeaf description -> ": template: " <> styled ansiBold description
+  DerivationLeaf use name -> ": " <> useWords use <> " '" <> untrusted name <> "'"
+  AppLeaf description -> ": app: " <> styled ansiBold (maybe "no description" untrusted description)
+  TemplateLeaf description -> ": template: " <> styled ansiBold (untrusted description)
   NamedLeaf thing -> ": " <> styled ansiMagenta (thingWords thing)
   OmittedLeaf omission -> let (what, hint) = omissionWords omission in " " <> styled ansiMagenta (TE.encodeUtf8 what) <> TE.encodeUtf8 hint
   where
@@ -395,6 +395,10 @@ renderLeaf = \case
       NixosConfiguration -> "NixOS configuration"
       NixosModule -> "NixOS module"
       UnknownThing -> "unknown"
+
+-- | What a flake wrote, as a line shows it.
+untrusted :: ByteString -> ByteString
+untrusted = TE.encodeUtf8 . escapedControls . bytesToTextLossy
 
 styled :: Text -> ByteString -> ByteString
 styled style text = TE.encodeUtf8 style <> text <> TE.encodeUtf8 ansiNormal
