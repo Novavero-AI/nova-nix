@@ -33,6 +33,48 @@ setting that chooses caches and keys, its default, and the flag that adds to it
 for one command. [Realisation](../architecture/store-and-builds.md#realisation)
 says what happens when a cache fails.
 
+## Access tokens
+
+`access-tokens` holds the tokens a flake of GitHub, GitLab or SourceHut is
+fetched with. A private repository of GitHub or GitLab needs one, and GitHub
+answers far more requests an hour with one:
+
+```text
+access-tokens = github.com=TOKEN github.com/owner=TOKEN gitlab.com=PAT:TOKEN
+```
+
+Each is for a host, for `HOST/OWNER`, or for `HOST/OWNER/REPO`, and the longest
+that names a repository is used. A token for GitLab begins with its kind:
+`PAT:` for a personal access token, or `OAuth2:`. `extra-access-tokens` adds to
+the tokens an earlier file set, and does not replace one of the same place.
+SourceHut is sent its token as upstream Nix sends it, but may serve no private
+repository for it.
+
+A token is a secret. Keep it in a file that only you can read, such as
+`access-tokens.conf` beside your `nix.conf`, which holds the whole setting:
+
+```text
+access-tokens = github.com=TOKEN
+```
+
+Your `nix.conf` then reads it with this line:
+
+```text
+!include access-tokens.conf
+```
+
+nova-nix sends a token to its forge alone and writes it to no file or store
+path. A syntax error in a file with `access-tokens` in its text or its name
+gives the number of the line and does not show it.
+
+Any expression you evaluate can read what your tokens can.
+
+What a token fetches is not kept secret. The files of a private repository are
+in the store, which every user of the machine can read, and so is the forge's
+description of the commit a branch is at. Your later commands use both without
+the token. Another user's ask the forge themselves, unless the flake gives a
+`narHash` that the store holds.
+
 ## The system file on Windows
 
 The system file is `%ProgramData%\nix\nix.conf`, in the folder Windows names

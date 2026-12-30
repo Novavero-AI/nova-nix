@@ -25,8 +25,10 @@ module HttpFixture
     withCountedDirectoryServer,
     withSilentServer,
     Clients (..),
+    withLoopbackServer,
     serveListener,
     readHeaders,
+    requestHead,
   )
 where
 
@@ -129,28 +131,33 @@ withOpenedBinaryCache route action = withHttpServer answering $ \base requests _
 -- one at a time, in the order they connect.
 withRequestServer :: (FixtureRequest -> IO Reply) -> (Text -> IO a) -> IO a
 withRequestServer handler = withLoopbackServer OneAtATime $ \client -> do
-  (header, afterHeader) <- BS.breakSubstring headerEnd <$> readHeaders client BS.empty
-  request <- case BSC.lines (BSC.filter (/= '\r') header) of
-    requestLine : headerLines
-      | method : target : _ <- BSC.words requestLine ->
-          pure (FixtureRequest method target (map headerField headerLines) BS.empty)
-    _ -> fail "unexpected fixture request"
+  arrived <- readHeaders client BS.empty
+  request <- maybe (fail "unexpected fixture request") pure (requestHead arrived)
   bodyLength <- case lookup "content-length" (frHeaders request) of
     Nothing -> pure 0
     Just value
       | Just (len, rest) <- BSC.readInt value, BS.null rest, len >= 0 -> pure len
       | otherwise -> fail "fixture request has a bad Content-Length"
-  body <- readBody client bodyLength (BS.drop (BS.length headerEnd) afterHeader)
+  body <- readBody client bodyLength (BS.drop (BS.length headerEnd) (snd (BS.breakSubstring headerEnd arrived)))
   answer (pure ()) client =<< handler request {frBody = body}
   where
-    headerField line =
-      let (name, value) = BSC.break (== ':') line
-       in (BSC.map toLower name, BSC.dropWhile (== ' ') (BS.drop 1 value))
     readBody client len bytes
       | BS.length bytes >= len = pure (BS.take len bytes)
       | otherwise = do
           chunk <- Socket.recv client headerChunkBytes
           if BS.null chunk then fail "incomplete fixture request body" else readBody client len (bytes <> chunk)
+
+-- | The method, target and headers of a request, from its bytes up to the
+-- blank line that ends them, or nothing where they begin no request.
+requestHead :: BS.ByteString -> Maybe FixtureRequest
+requestHead bytes = case BSC.lines (BSC.filter (/= '\r') (fst (BS.breakSubstring headerEnd bytes))) of
+  requestLine : headerLines
+    | method : target : _ <- BSC.words requestLine -> Just (FixtureRequest method target (map headerField headerLines) BS.empty)
+  _ -> Nothing
+  where
+    headerField line =
+      let (name, value) = BSC.break (== ':') line
+       in (BSC.map toLower name, BSC.dropWhile (== ' ') (BS.drop 1 value))
 
 -- | A static file server over a directory, as a web server serving a
 -- binary cache's directory is: a GET answers the file under the directory

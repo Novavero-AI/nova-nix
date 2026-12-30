@@ -11,9 +11,10 @@
 -- server again, sending the @ETag@ it stored as a validator, and a server
 -- that answers 304 Not Modified keeps the stored result current for another
 -- @tarball-ttl@ seconds.  The archive a forge makes of a commit is kept as
--- well, and is never asked for again.  A result whose store path is no
--- longer valid is no result, and every URL a download was redirected
--- through is recorded, so a later fetch of any of them finds it.
+-- well, by its public URL alone, and is never asked for again.  For any
+-- other download every URL it was redirected through is recorded, so a
+-- later fetch of any of them finds it.  A result whose store path is no
+-- longer valid is no result.
 --
 -- An entry is what a download made of the body: the time it was stored,
 -- the validator, and the SHA-256 of the file or of the tree's NAR, which

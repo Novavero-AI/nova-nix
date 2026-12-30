@@ -13141,7 +13141,7 @@ testForgeRules = do
       gitHubAt = gitHub {Forge.frHost = "git.example"}
       gitLab = Forge.ForgeRepository Forge.GitLab "gitlab.com" "owner" "repo"
       sourceHut = Forge.ForgeRepository Forge.SourceHut "git.sr.ht" "~owner" "repo"
-      archive repository = Forge.archiveUrl repository <$> commit
+      archive repository = Forge.archiveUrl Nothing repository <$> commit
       -- What a ref names as the pages given say, any other being empty,
       -- and the pages read, in order.
       asked repository ref pages = fmap reverse (runState (Forge.refCommit (pageOf pages) "the input" repository ref) [])

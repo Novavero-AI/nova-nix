@@ -26,10 +26,12 @@ import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Void (Void)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Fetch.FileUrl (FileRead (..), fileOpenDetail)
 import Nix.HostPath (hostPathFromBytes)
-import Nix.Http (AttemptFailure, Delivery (..), ETag, Provenance (..), TransferPolicy (..), attemptFailureMessage, downloadUrlConditional, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure, Delivery (..), ETag, Provenance (..), TransferPolicy (..), attemptFailureMessage, deliveredBody, downloadUrlConditional, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
+import Nix.Http.Credential (Credential)
 import Nix.Logger (Logger)
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, openBinaryFile, withBinaryFile)
 import System.OsPath (OsPath)
@@ -42,6 +44,8 @@ data DownloadSource
     LocalFile !FileRead
   | -- | A URL the HTTP client requests.
     RemoteUrl !Text
+  | -- | A URL the HTTP client requests, showing its server a credential.
+    CredentialedUrl !Credential !Text
   deriving (Eq, Show)
 
 -- | The bytes read from a local file at a time.
@@ -56,12 +60,7 @@ localChunkBytes = 65536
 -- them, is the message "Nix.Http" words it in.  The URL names the source
 -- in messages.
 withUrlBody :: Logger -> TransferPolicy -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text a)
-withUrlBody logger policy url source consume =
-  first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) attempt
-  where
-    attempt = case source of
-      LocalFile file -> localBody url file consume
-      RemoteUrl remote -> downloadUrlWith (tpTimeouts policy) remote (fmap Right . consume . HTTP.brRead)
+withUrlBody logger policy url source consume = fmap deliveredBody <$> withUrlBodyConditional logger policy (Nothing :: Maybe (ETag, Void)) url source consume
 
 -- | A local file's body handed to the consumer.  The open is the file
 -- reader's, as curl's opens the path it has decoded: a file it cannot
@@ -100,7 +99,9 @@ withUrlBodyConditional logger policy held url source consume =
   where
     attempt = case source of
       LocalFile file -> fmap (Delivered (Provenance (url :| []) Nothing)) <$> localBody url file consume
-      RemoteUrl remote -> downloadUrlConditional (tpTimeouts policy) held remote (fmap Right . consume . HTTP.brRead)
+      RemoteUrl remote -> requested Nothing remote
+      CredentialedUrl credential remote -> requested (Just credential) remote
+    requested credential remote = downloadUrlConditional (tpTimeouts policy) credential held remote (fmap Right . consume . HTTP.brRead)
 
 -- | A URL's body, whole, as upstream reads a downloaded file.
 downloadBytes :: Logger -> TransferPolicy -> Text -> DownloadSource -> IO (Either Text ByteString)

@@ -47,6 +47,7 @@ module Nix.Eval.IO
         esCallDepth,
         esTransferPolicy,
         esDownloadCache,
+        esAccessTokens,
         esAllowedPaths,
         esAdded
       ),
@@ -285,6 +286,7 @@ import Nix.Eval.Types
   )
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
+import Nix.Fetch.AccessToken (AccessTokens)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
 import Nix.Fetch.Cache
@@ -307,7 +309,7 @@ import Nix.Fetch.Download
     withUrlBodyConditional,
   )
 import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
-import Nix.Fetch.Forge (Commit, ForgeRepository, archiveUrl, commitFromDigest, forgeRepository, refCommit)
+import Nix.Fetch.Forge (Commit, ForgeRepository, archiveUrl, commitFromDigest, forgeCredential, forgeRepository, refCommit)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TarballUrl, inputRev, tarballParsedUrl, tarballUrl, tarballUrlText)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (isZipUrl, resolvePseudoUrl, runChecked)
@@ -340,6 +342,7 @@ import Nix.Http
     defaultTransferPolicy,
     fileUrlFailure,
   )
+import Nix.Http.Credential (Credential)
 import Nix.Logger (Logger (logAt))
 import Nix.Parser
   ( Parse (..),
@@ -597,6 +600,9 @@ data EvalState = EvalState
     -- needs it: none unless the caller gives one, so a session of a
     -- library user downloads each time.
     esDownloadCache :: !(IO (Maybe DownloadCache)),
+    -- | The access tokens a forge is asked for a repository with
+    -- ('forgeCredential'): none unless the caller gives some.
+    esAccessTokens :: !AccessTokens,
     -- | What this evaluation may reach: upstream's @restrict-eval@ and
     -- @pure-eval@ settings and the @allowed-uris@ list, and its
     -- @trace-verbose@ setting.  Unrestricted unless the caller says
@@ -804,6 +810,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
         esCallDepth = topLevelCallDepth defaultMaxCallDepth,
         esTransferPolicy = defaultTransferPolicy,
         esDownloadCache = pure Nothing,
+        esAccessTokens = mempty,
         esPolicy = policy,
         esRegions = regions,
         esApplicationForce = Nothing,
@@ -1146,16 +1153,21 @@ fetchFlakeInput entry input = do
       _ -> Nothing
     sri digest = "sha256-" <> B64.encode digest
     forgeArchive ctx repository pin = do
-      commit <- forgeCommit ctx repository input
-      parsed <- either throwEvalError pure (fst (runChecked (tarballUrl (bytesToTextLossy (archiveUrl repository commit)))))
-      fetchArchive CommitTree parsed "source" pin >>= traverse (\storePath -> storePath <$ allowPath storePath)
+      (warnings, credential) <- EvalIO (asks ((`forgeCredential` repository) . esAccessTokens))
+      mapM_ warnMessage warnings
+      commit <- forgeCommit ctx credential repository input
+      let archive shown = either throwEvalError pure (fst (runChecked (tarballUrl (bytesToTextLossy (archiveUrl shown repository commit)))))
+      kept <- archive Nothing
+      asked <- archive credential
+      fetchArchive (CommitTree (tarballUrlText kept) credential) asked "source" pin >>= traverse (\storePath -> storePath <$ allowPath storePath)
 
 -- | The commit a forge's input is fetched at: the revision it gives, or
 -- else the one its ref names, or its default branch, asked of the forge
--- ('refCommit').  A page the forge answers with is kept as a file
--- @fetchurl@ downloads is, so it is asked again only once that is stale.
-forgeCommit :: InputContext -> ForgeRepository -> Input -> EvalIO Commit
-forgeCommit ctx repository input =
+-- ('refCommit') with the credential given.  A page the forge answers with is
+-- kept as a file @fetchurl@ downloads is, so it is asked again only once that
+-- is stale.
+forgeCommit :: InputContext -> Maybe Credential -> ForgeRepository -> Input -> EvalIO Commit
+forgeCommit ctx credential repository input =
   checked (inputRev (icFeatures ctx) (inputAttrs input)) >>= maybe asked (given . snd)
   where
     given = maybe (throwEvalError "a forge's revision is a SHA-1") pure . commitFromDigest
@@ -1165,7 +1177,7 @@ forgeCommit ctx repository input =
     ref = case Map.lookup "ref" (inputAttrs input) of
       Just (AttrString named) -> named
       _ -> "HEAD"
-    readPage url = fetchFileToStore (bytesToTextLossy url) "source" Nothing >>= either throwEvalError readFileBytes
+    readPage url = fetchAllowedFile credential (bytesToTextLossy url) "source" Nothing >>= either throwEvalError readFileBytes
     checked = either throwEvalError pure . fst . runChecked
 
 -- | The entries of every flake registry the session names
@@ -1866,7 +1878,7 @@ instance MonadEval EvalIO where
 
   fetchUrlBytes url = do
     st <- EvalIO ask
-    case downloadSourceOf (esStoreDir st) url of
+    case downloadSourceOf (esStoreDir st) Nothing url of
       Left refusal -> pure (Left refusal)
       Right source -> wrapIO (downloadBytes (esLogger st) (esTransferPolicy st) url source)
 
@@ -1874,8 +1886,7 @@ instance MonadEval EvalIO where
   fetchArchiveToStore url name pin =
     fetchArchive ServedTree url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
 
-  fetchFileToStore url name pin =
-    fetchFile url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
+  fetchFileToStore = fetchAllowedFile Nothing
 
   logMessageAt level msg = do
     logger <- EvalIO (asks esLogger)
@@ -3430,13 +3441,14 @@ runEvalIOTraced st (EvalIO action) = do
 
 -- | Where a fetch reads a URL from: the file a @file:@ URL names, as the
 -- transfer under upstream's fetchers reads the URL ('fileUrlRead'), or
--- the HTTP client for any other URL.  A @file:@ URL that transfer takes
--- no file from is refused in the words a failed download of it takes.
-downloadSourceOf :: SP.StoreDir -> Text -> Either Text DownloadSource
-downloadSourceOf storeDir url = case fileUrlRead storeDir url of
+-- the HTTP client for any other URL, showing its server the credential, if
+-- one is given.  A @file:@ URL that transfer takes no file from is refused in
+-- the words a failed download of it takes.
+downloadSourceOf :: SP.StoreDir -> Maybe Credential -> Text -> Either Text DownloadSource
+downloadSourceOf storeDir credential url = case fileUrlRead storeDir url of
   Just (Right file) -> Right (LocalFile file)
   Just (Left refusal) -> Left (attemptFailureMessage (fileUrlFailure url (T.unpack (fileUrlRefusalDetail refusal))))
-  Nothing -> Right (RemoteUrl url)
+  Nothing -> Right (maybe RemoteUrl CredentialedUrl credential url)
 
 -- | What a tarball fetch refuses of a @file:@ URL before it downloads
 -- anything (@downloadTarball_@ in tarball.cc): a path with nothing
@@ -3610,7 +3622,7 @@ fetchArchive tree parsed name pin = do
   refusal <- wrapIO (localArchiveRefusal (esStoreDir st) url)
   case refusal of
     Just failure -> pure (Left failure)
-    Nothing -> case downloadSourceOf (esStoreDir st) url of
+    Nothing -> case downloadSourceOf (esStoreDir st) (archiveCredential tree) url of
       Left message -> pure (Left (FetchFailure [] message))
       Right source -> withScratchDirectory tarballScratchPrefix $ \scratch ->
         cachedFetch
@@ -3639,16 +3651,23 @@ downloadArchive st scratch parsed source held
     url = tarballUrlText parsed
     archive = scratch </> zipDownloadName
 
+-- | A file's download ('fetchFile'), its store path allowed, as upstream
+-- allows the path every fetcher returns.
+fetchAllowedFile :: Maybe Credential -> Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either Text Text)
+fetchAllowedFile credential url name pin =
+  fetchFile credential url name pin >>= traverse (\storePath -> storePath <$ allowPath storePath)
+
 -- | A file's download, added to the store under the name at the path its
 -- bytes and the name give, as 'fetchFileToStore' fetches it.  The bytes'
 -- hash is held to the pin before anything is written.  A download the
 -- session's cache holds a fresh result of is not made again, one it holds
 -- an expired result of is asked about first, and one that fails while it
--- holds one is its result ('cachedFetch').
-fetchFile :: Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either Text Text)
-fetchFile url name pin = do
+-- holds one is its result ('cachedFetch').  The server is shown the
+-- credential, if one is given.
+fetchFile :: Maybe Credential -> Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either Text Text)
+fetchFile credential url name pin = do
   st <- EvalIO ask
-  case downloadSourceOf (esStoreDir st) url of
+  case downloadSourceOf (esStoreDir st) credential url of
     Left message -> pure (Left message)
     Right source ->
       first refusedWith
@@ -3693,14 +3712,30 @@ data ArchiveTree
   = -- | Whichever it serves now, so what it served is a result until it
     -- expires.
     ServedTree
-  | -- | A commit's, which the URL names, so what it served never expires.
-    CommitTree
+  | -- | A commit's, so what it served never expires.  It is kept under the
+    -- URL given, which names the commit, whichever the forge was asked at: a
+    -- forge has several for the tree, and which one is asked depends on the
+    -- credential it is shown, given here too.
+    CommitTree !Text !(Maybe Credential)
+
+-- | What the server of an archive is shown.
+archiveCredential :: ArchiveTree -> Maybe Credential
+archiveCredential tree = case tree of
+  ServedTree -> Nothing
+  CommitTree _ credential -> credential
 
 -- | What an entry of a fetch is kept under.
 fetchKey :: FetchKind -> Text -> Text -> Key
 fetchKey kind url name = case kind of
   FileFetch -> FileKey url name
-  ArchiveFetch _ -> TarballKey url
+  ArchiveFetch ServedTree -> TarballKey url
+  ArchiveFetch (CommitTree kept _) -> TarballKey kept
+
+-- | The URLs a download is kept under, given those it went through.
+keptUrls :: FetchKind -> NE.NonEmpty Text -> NE.NonEmpty Text
+keptUrls kind through = case kind of
+  ArchiveFetch (CommitTree kept _) -> NE.singleton kept
+  _ -> through
 
 -- | How a fetch's result is added to the store, which with its name and
 -- digest gives its store path.
@@ -3719,8 +3754,9 @@ fetchIngestion kind = case kind of
 -- request, and a server that answers that the copy is current keeps the
 -- entry's result for another @tarball-ttl@ seconds.  An entry of a commit's
 -- archive is always fresh ('CommitTree').  A download is kept
--- under every URL it was redirected through.  A session with no cache
--- downloads each time and keeps nothing.
+-- under every URL it was redirected through, but a commit's archive under
+-- its own alone.  A session with no cache downloads each time and keeps
+-- nothing.
 --
 -- The caller gives the kind of fetch, the URL, the name the result is
 -- stored under, the pin its digest is held to, and how a body is
@@ -3747,7 +3783,7 @@ cachedFetch kind url name pin download store = do
           valid <- entryHeld name method entry
           pure (entry <$ guard valid)
       let decision = case kind of
-            ArchiveFetch CommitTree -> maybe Download UseHeld held
+            ArchiveFetch (CommitTree _ _) -> maybe Download UseHeld held
             _ -> decide (dcTtl cache) now held
       case decision of
         Download -> transfer (Just cache) Nothing
@@ -3763,10 +3799,10 @@ cachedFetch kind url name pin download store = do
         Left message -> failedTransfer held message
         Right (Delivered provenance body) -> do
           stored <- store body
-          traverse (\(path, digest) -> path <$ traverse_ (\kept -> keepDownload kept key (pvUrls provenance) (pvETag provenance) digest) cache) stored
+          traverse (\(path, digest) -> path <$ traverse_ (\kept -> keepDownload kept key (keptUrls kind (pvUrls provenance)) (pvETag provenance) digest) cache) stored
         Right (NotModified entry provenance) -> do
           result <- reuse (entryDigest entry)
-          traverse (\path -> path <$ traverse_ (\kept -> keepDownload kept key (pvUrls provenance) (notModifiedETag key entry (pvETag provenance)) (entryDigest entry)) cache) result
+          traverse (\path -> path <$ traverse_ (\kept -> keepDownload kept key (keptUrls kind (pvUrls provenance)) (notModifiedETag key entry (pvETag provenance)) (entryDigest entry)) cache) result
     -- What a request carries to ask whether an entry is current: its
     -- validator, when it has one.
     validatorOf entry = case entryETag entry of
@@ -3798,7 +3834,7 @@ reuseHeld name method pin digest = case pinMismatch pin digest of
   Just message -> pure (Left (FetchFailure [] message))
   Nothing -> Right . canonicalStorePathText <$> storePathOrThrow (makeFixedOutputPath name "sha256" method digest)
 
--- | Keep a download in the cache under every URL it went through, with
+-- | Keep a download in the cache under each URL given ('keptUrls'), with
 -- the validator it is to be asked about next.  A cache that cannot be
 -- written is warned of, and the download stands.
 keepDownload :: DownloadCache -> Key -> NE.NonEmpty Text -> Maybe ETag -> BS.ByteString -> EvalIO ()
