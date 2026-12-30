@@ -771,7 +771,7 @@ testDerivationShowArgs = do
   sequence
     [ runTest "derivation show takes a target, -A, and --recursive under both spellings" $
         assertEqual "path" (Right (Cli.CmdDerivationShow (Cli.FromSource (Cli.TargetFile "f.nix") Nothing) Cli.TargetDerivation Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "f.nix"])
-          `andThen` assertEqual "expr" (Right (Cli.CmdDerivationShow (Cli.FromSource (Cli.TargetExpr "1") (Just "a")) Cli.DerivationClosure Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "-r", "--expr", "1", "-A", "a"])
+          `andThen` assertEqual "expr" (Right (Cli.CmdDerivationShow (Cli.FromSource (Cli.TargetExpr "1") (Just (Cli.AttributeFlag "a"))) Cli.DerivationClosure Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "-r", "--expr", "1", "-A", "a"])
           `andThen` assertEqual "long" (parsed ["derivation", "show", "-r", "f.nix"]) (parsed ["derivation", "show", "f.nix", "--recursive"]),
       runTest "the later of --pretty and --no-pretty sets the layout" $
         assertEqual "pretty last" (Right Cli.Indented) (layoutOf ["derivation", "show", "--no-pretty", "--pretty", "--expr", "1"])

@@ -16341,7 +16341,7 @@ testTargetArgs = do
           (Right (VLambda {}), Right (VInt 7)) -> Pass
           other -> Fail (T.pack (show other)),
       runTest "an argument in angle brackets is a search path lookup, as upstream's lookupFileArg reads one" $
-        assertEqual "build" (Right (Cli.CmdBuild (Cli.FromSource (Cli.TargetSearchPath "nixpkgs") (Just "hello")) (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "<nixpkgs>", "-A", "hello"])
+        assertEqual "build" (Right (Cli.CmdBuild (Cli.FromSource (Cli.TargetSearchPath "nixpkgs") (Just (Cli.AttributeFlag "hello"))) (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "<nixpkgs>", "-A", "hello"])
           `andThen` assertEqual "eval" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetSearchPath "nixpkgs/lib") Nothing))) (parsed ["eval", "<nixpkgs/lib>"])
           `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetSearchPath "x") Nothing) Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust", "<x>"])
           `andThen` assertEqual "two characters" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "<>") Nothing))) (parsed ["eval", "<>"])

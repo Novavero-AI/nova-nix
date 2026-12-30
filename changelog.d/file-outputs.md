@@ -1,0 +1,1 @@
+- **The argument beside `--file` or `--expr` takes outputs after a `^`,** as a flake's does: `build --file default.nix 'hello^dev'` builds the `dev` output of `hello`, and `'hello^*'` all of them. `profile add` adds those outputs. `-A` takes an attribute path alone, as it did.

@@ -18,6 +18,7 @@ module Nix.Cli.Args
     storeFlagOf,
     Target (..),
     Source (..),
+    Attribute (..),
     namesFlake,
     commandTarget,
     PurityFlag (..),
@@ -47,7 +48,7 @@ module Nix.Cli.Args
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (mfilter, (<=<))
+import Control.Monad ((<=<))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int64)
 import Data.List (isPrefixOf)
@@ -393,14 +394,24 @@ data Target
   = -- | A source that the argument, @--expr@ or a command's default gives.  A
     -- file may be a store path here, or a link to one, which some commands
     -- take as it is.
-    FromSource !Source !(Maybe String)
+    FromSource !Source !(Maybe Attribute)
   | -- | The source that @--file@ names, which is evaluated whatever it is, and
     -- never purely.
-    FromFile !Source !(Maybe String)
+    FromFile !Source !(Maybe Attribute)
   | -- | An output of a flake, named by the flake's reference, the attribute
     -- after a @#@ and the outputs after a @^@, as the command line spells
     -- them.
     FromFlake !String
+  deriving (Eq, Show)
+
+-- | An attribute path to select, as the command line spells it.
+data Attribute
+  = -- | What @-A@ gives, which is a path alone.
+    AttributeFlag !String
+  | -- | The argument beside @--file@ or @--expr@, as upstream's @nix@ commands
+    -- read one: outputs may follow the path after a @^@, and a dot is the whole
+    -- value.
+    AttributeArgument !String
   deriving (Eq, Show)
 
 -- | Where a command's expression comes from.  A name or an expression is
@@ -468,7 +479,7 @@ data SourceFlag = FileFlag | ExprFlag
   deriving (Eq)
 
 -- | What a command evaluates of a source that a flag gives.
-flaggedTarget :: SourceFlag -> Source -> Maybe String -> Target
+flaggedTarget :: SourceFlag -> Source -> Maybe Attribute -> Target
 flaggedTarget = \case
   FileFlag -> FromFile
   ExprFlag -> FromSource
@@ -1206,13 +1217,12 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       ExprFlag -> "--expr"
     finishTarget kind opts targetArgs = (\target -> opts {optCommand = targetCommand kind target targetArgs}) <$> targetOf kind targetArgs
     -- Beside a flag that gives the source, the argument is an attribute path
-    -- in it, or a dot for the whole of it, as upstream's nix commands read
-    -- one.
+    -- in it, as upstream's nix commands read one.
     targetOf kind targetArgs = case (baSource targetArgs, baArgument targetArgs, baAttrPath targetArgs) of
       (Just _, Just _, Just _) -> Left (oneAttributePath kind)
-      (Just (flag, source), argument, attrPath) -> Right (flaggedTarget flag source (mfilter (/= ".") argument <|> attrPath))
+      (Just (flag, source), argument, attrPath) -> Right (flaggedTarget flag source (AttributeArgument <$> argument <|> AttributeFlag <$> attrPath))
       (Nothing, argument, attrPath) -> case (maybe (namedByDefault kind) argumentNamed argument, attrPath) of
-        (NamedSource source, _) -> Right (FromSource source attrPath)
+        (NamedSource source, _) -> Right (FromSource source (AttributeFlag <$> attrPath))
         (NamedFlake given, Nothing) -> Right (FromFlake given)
         (NamedFlake given, Just path) -> Left (targetWord kind ++ ": -A selects from a file or an expression; name an attribute of a flake after its #, as in " ++ takeWhile (/= '#') given ++ "#" ++ path)
     oneAttributePath kind = targetWord kind ++ " accepts one attribute path"

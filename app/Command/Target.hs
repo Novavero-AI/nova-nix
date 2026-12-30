@@ -50,6 +50,7 @@ import Command.NamedFlake (NamedFlake (..), openNamedFlake, readNamedFlake, regi
 import Command.Session (CommandStore, argumentText, commandLineBytes, evalOrExit, failError, failWith, pureEvalFor, sessionObjects, withCliSession, withSource)
 import Control.Exception (IOException, try)
 import Control.Monad (unless, when, (>=>))
+import Data.Containers.ListUtils (nubOrd)
 import Data.Int (Int32)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty)
@@ -59,7 +60,7 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Cli.Args (CliOpts, Source (..), Target (..))
+import Nix.Cli.Args (Attribute (..), CliOpts, Source (..), Target (..))
 import Nix.Config (NixConfig)
 import Nix.Daemon.Protocol (OutputsSpec)
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
@@ -106,6 +107,8 @@ data SourceTarget = SourceTarget
     stSource :: !Source,
     -- | The attribute path that is selected in it, if one is.
     stAttrPath :: !(Maybe T.Text),
+    -- | The outputs that were asked for, of each derivation found there.
+    stOutputs :: !(Maybe OutputsSpec),
     -- | The path that is the whole of the target, when it is one: it may be a
     -- store path, or a link to one, for a command that takes one as it is.
     -- The file that @--file@ names is none, since it is to be evaluated.
@@ -130,16 +133,28 @@ data FlakeTarget = FlakeTarget
 -- refuses it.
 readTarget :: NixConfig -> CliOpts -> Wanted -> Target -> IO ReadTarget
 readTarget config opts wanted = \case
-  FromSource source attrPath -> ReadSource . (\selected -> SourceTarget source selected (wholePath source selected)) <$> traverse attributePath attrPath
-  FromFile source attrPath
+  FromSource source attribute -> ReadSource <$> selected source (wholePath source attribute) attribute
+  FromFile source attribute
     | pureEvalFor opts config -> failError "'--file' is not compatible with '--pure-eval'"
-    | otherwise -> ReadSource . (\selected -> SourceTarget source selected Nothing) <$> traverse attributePath attrPath
+    | otherwise -> ReadSource <$> selected source Nothing attribute
   FromFlake given -> ReadFlake <$> readFlakeTarget config wanted given
   where
-    attributePath = argumentText "the attribute path"
-    wholePath source attrPath = case (source, attrPath) of
+    selected source path attribute = (\(attrPath, outputs) -> SourceTarget source attrPath outputs path) <$> maybe (pure (Nothing, Nothing)) readAttribute attribute
+    wholePath source attribute = case (source, attribute) of
       (TargetFile path, Nothing) -> Just path
       _ -> Nothing
+
+-- | Read an attribute path, none for the whole value, and the outputs that
+-- are asked for after it.
+readAttribute :: Attribute -> IO (Maybe T.Text, Maybe OutputsSpec)
+readAttribute = \case
+  AttributeFlag path -> (,Nothing) . Just <$> argumentText what path
+  AttributeArgument argument -> do
+    (spelled, outputs) <- commandLineBytes what argument >>= either failError pure . splitOutputs
+    path <- either (const (failError (what <> " is not valid UTF-8"))) pure (TE.decodeUtf8' spelled)
+    pure (if path == "." then Nothing else Just path, outputs)
+  where
+    what = "the attribute path"
 
 -- | Read an argument that names an output of a flake: the outputs after its
 -- @^@, then its reference, then the attribute after its @#@.
@@ -325,8 +340,9 @@ evalTargetDerivations config opts storeDir store dataDir target action = case ta
 data Installed
   = -- | A path or a string of one store path or output ('singleDerivedTarget').
     InstalledPath !DerivedTarget
-  | -- | The derivations a source's value holds ('getDerivations').
-    InstalledPackages ![PackageInfo]
+  | -- | The derivations a source's value holds ('getDerivations'), and the
+    -- outputs that were asked for of each.
+    InstalledPackages !(Maybe OutputsSpec) ![PackageInfo]
   | -- | The derivation an output of a flake is.
     InstalledPackage !Package !FlakeTarget !FlakeOutput
 
@@ -336,15 +352,16 @@ data Installed
 -- is searched for derivations in a source, and in a flake is a derivation.
 evalTargetInstallable :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> ReadTarget -> (EvalState -> Installed -> IO a) -> IO a
 evalTargetInstallable config opts storeDir store dataDir target action = case target of
-  ReadSource source -> evalSourceFound (installable (fromMaybe "" (stAttrPath source))) config opts storeDir store dataDir source action
+  ReadSource source -> evalSourceFound (installable source) config opts storeDir store dataDir source action
   ReadFlake flake -> withFlakeOutput config opts storeDir store dataDir RegionsCollect flake $ \st output ->
     evalOrExit st (installed flake output <$> outputInstallable flake output) >>= action st
   where
     installed flake output = \case
       NamedPath path -> InstalledPath path
       NamedPackage package -> InstalledPackage package flake output
-    installable name autoArgs value =
-      singleDerivedTarget ("while evaluating the attribute '" <> name <> "'") value >>= maybe (InstalledPackages <$> getDerivations autoArgs value) (pure . InstalledPath)
+    installable source autoArgs value =
+      singleDerivedTarget ("while evaluating the attribute '" <> fromMaybe "" (stAttrPath source) <> "'") value
+        >>= maybe (InstalledPackages (stOutputs source) <$> getDerivations autoArgs value) (pure . InstalledPath)
 
 -- | What an output of a flake is to a command that builds, installs or shows
 -- it.
@@ -389,7 +406,9 @@ installableDrvPaths st deriverUse name installed = installedTargets st name inst
 -- its derivation's.  The target is given by its name ('targetName').
 installedTargets :: EvalState -> T.Text -> Installed -> IO [StorePath]
 installedTargets st name = \case
-  InstalledPackages packages -> Map.keys <$> packageOutputs st name packages
+  InstalledPackages Nothing packages -> Map.keys <$> packageOutputs st name Nothing packages
+  -- The derivation is wanted whatever outputs were asked for.
+  InstalledPackages (Just _) packages -> Set.toAscList . Set.fromList <$> evalOrExit st (traverse (packagePath name) packages)
   InstalledPackage package _ _ -> pure [pkDerivation package]
   InstalledPath (BuiltTarget drvSP _) -> pure [drvSP]
   InstalledPath (OpaqueTarget path) -> pure [path]
@@ -405,12 +424,20 @@ targetDrvPaths deriverUse name = fmap Set.fromList . traverse (derivationOfPath 
 -- path, those of a derivation found more than once together, as upstream's
 -- installables group them.  A derivation with no @drvPath@ is refused.  The
 -- target is given by its name ('targetName').
-packageOutputs :: EvalState -> T.Text -> [PackageInfo] -> IO (Map.Map StorePath (Set.Set T.Text))
-packageOutputs st name packages = evalOrExit st (Map.fromListWith Set.union <$> traverse outputsOf packages)
+packageOutputs :: EvalState -> T.Text -> Maybe OutputsSpec -> [PackageInfo] -> IO (Map.Map StorePath (Set.Set T.Text))
+packageOutputs st name asked packages = evalOrExit st (Map.fromListWith Set.union <$> traverse outputsOf packages)
   where
     outputsOf package = do
-      drvSP <- queryDrvPath package >>= maybe (throwEvalError ("'" <> name <> "' is not a derivation")) pure
-      (,) drvSP <$> installedOutputs (VAttrs (packageAttrs package))
+      drvSP <- packagePath name package
+      (,) drvSP <$> maybe (installedOutputs (VAttrs (packageAttrs package))) (askedOf drvSP) asked
+    askedOf drvSP spec = do
+      drv <- derivationAt drvSP
+      either throwEvalError (pure . Set.fromList . map doName) (wantedOutputs drvSP drv spec)
+
+-- | The @.drv@ path of a derivation found, which one with none is refused
+-- for.  The target is given by its name ('targetName').
+packagePath :: T.Text -> PackageInfo -> EvalIO StorePath
+packagePath name package = queryDrvPath package >>= maybe (throwEvalError ("'" <> name <> "' is not a derivation")) pure
 
 -- | The one derivation a command that works on a single derivation is
 -- given, as @nix develop@ requires.  The target is given by its name
@@ -462,7 +489,7 @@ installedBuilds :: EvalState -> T.Text -> Installed -> IO (Set.Set StorePath, [(
 installedBuilds st name = \case
   InstalledPath (OpaqueTarget path) -> pure (Set.singleton path, [])
   InstalledPath (BuiltTarget drvSP output) -> (,) Set.empty <$> recipes (Map.singleton drvSP (Set.singleton output))
-  InstalledPackages packages -> (,) Set.empty <$> (packageOutputs st name packages >>= recipes)
+  InstalledPackages asked packages -> (,) Set.empty <$> (packageOutputs st name asked packages >>= recipes)
   InstalledPackage package _ _ -> do
     (drv, outputs) <- wantedOf st package
     pure (Set.empty, [(pkDerivation package, drv, Set.fromList (map doName outputs))])
@@ -486,7 +513,7 @@ installedOrigin = \case
     let shown = nfShown (ftFlake target)
         source = FlakeSource shown (fromMaybe shown locked) (spelledAttributePath (foPath output)) (ftOutputs target)
     pure (Just (Origin source (narrowed <$> pkPriority package)))
-  InstalledPackages _ -> pure Nothing
+  InstalledPackages _ _ -> pure Nothing
   InstalledPath _ -> pure Nothing
   where
     -- A manifest's priority has 32 bits, and upstream keeps those of a number
@@ -598,17 +625,19 @@ data Buildable = Buildable
 -- holds, so what is built is what its path hashes.
 evalBuildable :: NixConfig -> CliOpts -> StoreDir -> StoreOps IO -> FilePath -> ReadTarget -> IO Buildable
 evalBuildable config opts storeDir ops dataDir target = case target of
-  ReadSource _ -> evalTargetDerivations config opts storeDir session dataDir target $ \st held ->
-    evalOrExit st (traverse hdOutput held) >>= outputsNamed st
+  ReadSource source -> evalTargetDerivations config opts storeDir session dataDir target $ \st held -> case stOutputs source of
+    Nothing -> evalOrExit st (traverse hdOutput held) >>= outputsNamed st
+    Just asked -> evalOrExit st (traverse hdPath held) >>= packagesNamed st . map (\drvSP -> Package drvSP asked Nothing) . nubOrd
   ReadFlake flake -> withFlakeOutput config opts storeDir session dataDir RegionsCollect flake $ \st output ->
     evalOrExit st (outputInstallable flake output) >>= \case
-      NamedPackage package -> do
-        (_, outputs) <- wantedOf st package
-        Buildable [(pkDerivation package, doName wanted) | wanted <- outputs] (map doPath outputs) Nothing <$> sessionObjects st
+      NamedPackage package -> packagesNamed st [package]
       NamedPath (BuiltTarget drvSP name) -> outputsNamed st [(drvSP, name)]
       NamedPath (OpaqueTarget path) -> Buildable [] [] (Just path) <$> sessionObjects st
   where
     session = ReadWriteSession ops
+    packagesNamed st packages = do
+      wanted <- traverse (\package -> (,) (pkDerivation package) . snd <$> wantedOf st package) packages
+      Buildable [(drvSP, doName output) | (drvSP, outputs) <- wanted, output <- outputs] [doPath output | (_, outputs) <- wanted, output <- outputs] Nothing <$> sessionObjects st
     outputsNamed st wanted = do
       -- Resolved before the build, as nix-build resolves the outputs it
       -- realizes before building anything.
