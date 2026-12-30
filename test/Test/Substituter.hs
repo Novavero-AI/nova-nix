@@ -62,7 +62,7 @@ import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, collectChunks, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, collectChunks, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quickCheckPasses, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -311,10 +311,10 @@ testSubstituter = do
               streamed <- sinkNarStream AtRootClose sink source
               pure (streamed QC.=== expected)
         result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+          quickCheckPasses $
             QC.forAll ((,) <$> genTrailing <*> QC.choose (1, BS.length streamTestNar)) streamedWith
         forceRemoveIfExists tmpDir
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        pure result,
       -- Upstream's import of a substituted NAR stops reading at the root
       -- node's close and holds NarHash and NarSize to the bytes read to
       -- there, so a cache's NAR followed by bytes the archive does not
@@ -1418,13 +1418,11 @@ testStatedContentAddress = do
       mismatch "the hash part is not hashed as itself" (NAR.NarRegular False holdingHashPart) (spelled "fixed:" "sha256" (digestOf "sha256" holdingHashPart)),
       runTest "a stream without the hash part hashes as it is" $
         assertEqual "plain" (Just (digestOf "sha256" "abc def")) (moduloDigest "xyz" ["abc ", "def"]),
-      runTestM "a digest modulo a hash part is the same however the stream is split" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) <$> QC.listOf (QC.elements "abc") <*> QC.listOf1 (QC.choose (1, 5))) $ \(text, sizes) ->
-              let bytes = TE.encodeUtf8 (T.pack text)
-               in moduloDigest "abc" (chunkings sizes bytes) QC.=== moduloDigest "abc" [bytes]
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "a digest modulo a hash part is the same however the stream is split" $
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.listOf (QC.elements "abc") <*> QC.listOf1 (QC.choose (1, 5))) $ \(text, sizes) ->
+            let bytes = TE.encodeUtf8 (T.pack text)
+             in moduloDigest "abc" (chunkings sizes bytes) QC.=== moduloDigest "abc" [bytes]
     ]
 
 -- | The case sensitivity of the suite's temp directory, so a test

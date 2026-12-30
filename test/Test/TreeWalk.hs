@@ -26,7 +26,7 @@ import Numeric (readHex)
 import System.Directory (listDirectory)
 import System.FilePath (takeExtension, (</>))
 import System.IO.Error (doesNotExistErrorType, ioeGetFileName, mkIOError)
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -153,7 +153,7 @@ testTreeWalkPure = do
           `andThen` assertEqual "link to a directory" TreeLink (kindOfAttributes (attributeReparsePoint .|. attributeDirectory))
           `andThen` assertEqual "no attributes" TreeFile (kindOfAttributes 0),
       runTestM "a node is a link when its reparse point bit is set, a directory when only its directory bit is, and a file otherwise" $
-        passes $
+        quickCheckPasses $
           QC.forAll QC.arbitrary $ \attributes ->
             kindOfAttributes attributes
               QC.=== if attributes .&. attributeReparsePoint /= 0
@@ -163,7 +163,7 @@ testTreeWalkPure = do
                     then TreeDirectory
                     else TreeFile,
       runTestM "the walk acts on every node of the tree once and never asks a link for its entries, so nothing a link leads to is touched" $
-        passes $
+        quickCheckPasses $
           QC.forAll QC.arbitrary $ \model ->
             QC.conjoin
               [ let (_, seen) = walked False order (const Nothing) model
@@ -176,7 +176,7 @@ testTreeWalkPure = do
          in assertEqual "acted" [["link"], ["plain"], []] (reverse (seenActed seen))
               `andThen` assertEqual "entered" [] (seenEntered seen),
       runTestM "a directory is acted on after everything in it, or before it, as the order says" $
-        passes $
+        quickCheckPasses $
           QC.forAll QC.arbitrary $ \model ->
             let positions order = zip (reverse (seenActed (snd (walked False order (const Nothing) model)))) [0 :: Int ..]
                 early = positions EntriesFirst
@@ -189,7 +189,7 @@ testTreeWalkPure = do
                   | (path, _) <- late
                   ],
       runTestM "an action that answers stops the walk at the first node it answers for, in the walk's order, and no node after it is acted on" $
-        passes $
+        quickCheckPasses $
           QC.forAll QC.arbitrary $ \model ->
             QC.conjoin
               [ let stopAt path = if lastName path == Just "b" then Just path else Nothing
@@ -201,7 +201,7 @@ testTreeWalkPure = do
               | order <- [EntriesFirst, NodeFirst]
               ],
       runTestM "an entry that is gone by the time it is opened is passed over wherever it is listed, and the walk of the entries after it goes on and finds what the walk without it finds" $
-        passes $
+        quickCheckPasses $
           QC.forAll QC.arbitrary $ \model ->
             QC.conjoin
               [ let stopAt path = if lastName path == Just "c" then Just path else Nothing
@@ -214,7 +214,7 @@ testTreeWalkPure = do
         assertEqual "not supported, invalid function, invalid parameter" [True, True, True] (map posixSemanticsUnsupported [50, 1, 87])
           `andThen` assertEqual "access denied, not found, path not found, sharing violation, directory not empty" [False, False, False, False, False] (map posixSemanticsUnsupported [5, 2, 3, 32, 145]),
       runTestM "a node another process holds open and did not let go is told apart from every other failure, names the node and says why, and the wait that precedes it is the one a file server allows an oplock holder" $
-        passes $
+        quickCheckPasses $
           QC.forAll (QC.listOf1 (QC.elements "abc /\\._-")) $ \path ->
             let held = heldOpenError path
              in QC.conjoin
@@ -226,7 +226,7 @@ testTreeWalkPure = do
                     heldNodeWaitSeconds QC.=== 35
                   ],
       runTestM "the status the C layer answers for a call it cancelled is the held-open failure, and no status a system call gives is" $
-        passes $
+        quickCheckPasses $
           QC.forAll (QC.listOf1 (QC.elements "abc /\\._-")) $ \path ->
             QC.forAll (QC.arbitrary `QC.suchThat` (/= heldOpenStatus)) $ \status ->
               QC.conjoin
@@ -366,7 +366,7 @@ testTreeWalkPure = do
                   | any grantsOutside entries = "writable"
                   | any limitsOwner entries = "trusted"
                   | otherwise = "owner not limited"
-             in passes $
+             in quickCheckPasses $
                   QC.forAll (QC.listOf entryFor) $ \entries ->
                     kind (slotOutputDistrust accounts (SlotIdentity slot logon Nothing) (DirSecurity (Just slot) (Just entries))) QC.=== expected entries
           _ -> pure (Fail "the tests' SIDs do not read as SIDs")
@@ -414,6 +414,3 @@ testTreeWalkPure = do
     takeWhileInclusive stops items = case break stops items of
       (before, matched : _) -> before ++ [matched]
       (before, []) -> before
-    passes property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))

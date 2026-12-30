@@ -40,7 +40,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, symlinksAvailable)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -83,12 +83,6 @@ genSources = LookupPathSources <$> QC.listOf genWord <*> QC.listOf genWord <*> g
 genPolicy :: QC.Gen EvalPolicy
 genPolicy = (\isPure isRestricted -> unrestrictedPolicy {epPureEval = isPure, epRestrictEval = isRestricted}) <$> QC.arbitrary <*> QC.arbitrary
 
--- | The result of a property run, as a test's.
-checked :: (QC.Testable p) => p -> IO TestResult
-checked property = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-
 -- | The lookup path's order and the @nix-path@ setting, the default
 -- entries, the flags that name entries, and the setting in the
 -- configuration.
@@ -126,7 +120,7 @@ testSearchPath = do
             sources = noSources {lpIncludes = [local], lpConfigured = ["c"], lpVariable = Just "n=1", lpFlags = [ExtendNixPath "x=2"]}
          in assertEqual "shadowed" [local, "n=1", "x=2", novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy sources)
               `andThen` assertEqual "emptied" [novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy noSources {lpVariable = Just "", lpFlags = [SetNixPath ""]}),
-      runTestM "a Windows lookup path is the Posix one of NIX_PATH's entries as Windows cuts them, with the nova-pkgs entry last where the policy has defaults" . checked $
+      runTestM "a Windows lookup path is the Posix one of NIX_PATH's entries as Windows cuts them, with the nova-pkgs entry last where the policy has defaults" . quickCheckPasses $
         QC.forAll ((,) <$> genSources <*> genPolicy) $ \(sources, policy) ->
           -- The hosts cut NIX_PATH differently, Windows keeping a drive's
           -- colon and the whitespace inside an entry, so the Posix side is
@@ -157,10 +151,10 @@ testSearchPath = do
       runTest "the flags apply in the order given" $
         assertEqual "set then extend" ["p", "q"] (nixPathSetting PosixHost ["a"] (Just "x") [SetNixPath "p", ExtendNixPath "q"])
           `andThen` assertEqual "extend then set" ["q"] (nixPathSetting PosixHost ["a"] (Just "x") [ExtendNixPath "p", SetNixPath "q"]),
-      runTestM "a --nix-path leaves nothing of what came before it" . checked $
+      runTestM "a --nix-path leaves nothing of what came before it" . quickCheckPasses $
         QC.forAll ((,,,,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genWord <*> genVariable <*> QC.listOf genFlag <*> genValue) $ \(host, configured, variable, flags, value) ->
           nixPathSetting host configured variable (flags ++ [SetNixPath value]) QC.=== tokens value,
-      runTestM "a list's words come back from any separators between them, and a value loses only those around it" . checked $
+      runTestM "a list's words come back from any separators between them, and a value loses only those around it" . quickCheckPasses $
         let word = BS.pack <$> QC.listOf1 (QC.arbitrary `QC.suchThat` (`BS.notElem` " \t\n\r"))
             gap = BS8.pack <$> QC.listOf1 (QC.elements " \t\n\r")
             around = QC.oneof [pure "", gap]
@@ -169,7 +163,7 @@ testSearchPath = do
                in (tokens (before <> inner <> after), trimSeparators (before <> inner <> after)) QC.=== (first : map snd others, inner),
       runTest "a form feed, a vertical tab and a non-ASCII space separate no words" $
         assertEqual "one word" ["a\fb\vc\xA0\&d"] (tokens "a\fb\vc\xA0\&d"),
-      runTestM "a set NIX_PATH makes the configuration's entries no difference" . checked $
+      runTestM "a set NIX_PATH makes the configuration's entries no difference" . quickCheckPasses $
         QC.forAll ((,,,,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genWord <*> QC.listOf genWord <*> (BS8.intercalate ":" <$> QC.listOf genWord) <*> QC.listOf genFlag) $ \(host, configured, other, variable, flags) ->
           nixPathSetting host configured (Just variable) flags QC.=== nixPathSetting host other (Just variable) flags,
       runTest "the default entries are the user's channels, then root's nixpkgs channel and root's channels" $

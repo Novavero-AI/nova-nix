@@ -571,6 +571,7 @@ import Test.Harness
     offeredSubstitute,
     profileFixture,
     pureDepGraph,
+    quickCheckPasses,
     quotedAsCxx,
     runTest,
     runTestM,
@@ -930,19 +931,17 @@ testPassAsFile = do
       -- environment to a file changes where the builder reads it, not what
       -- it reads.  The store directories include one ending in /nix/store,
       -- which a rewrite applied twice would mangle.
-      runTestM "an attribute's file holds the bytes its variable would have held" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) <$> QC.elements storeDirs <*> genRewritable) $ \(dir, value) ->
-              let config = defaultBuildConfig (StoreDir dir)
-                  bytes = TE.encodeUtf8 value
-               in case (deliverWith config [("foo", bytes)], deliverWith config [("foo", bytes), ("passAsFile", "foo")]) of
-                    (Right variable, Right file) ->
-                      let found = lookup fooName (adFiles file)
-                       in QC.counterexample "no file" (isJust found)
-                            QC..&&. ((TE.encodeUtf8 <$> Map.lookup "foo" (adEnv variable)) QC.=== found)
-                    _ -> QC.counterexample "delivery failed" False
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "an attribute's file holds the bytes its variable would have held" $
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.elements storeDirs <*> genRewritable) $ \(dir, value) ->
+            let config = defaultBuildConfig (StoreDir dir)
+                bytes = TE.encodeUtf8 value
+             in case (deliverWith config [("foo", bytes)], deliverWith config [("foo", bytes), ("passAsFile", "foo")]) of
+                  (Right variable, Right file) ->
+                    let found = lookup fooName (adFiles file)
+                     in QC.counterexample "no file" (isJust found)
+                          QC..&&. ((TE.encodeUtf8 <$> Map.lookup "foo" (adEnv variable)) QC.=== found)
+                  _ -> QC.counterexample "delivery failed" False
     ]
   where
     buildDir = "/build"
@@ -1008,17 +1007,15 @@ testBuilderLayout = do
               "the outputs they name"
               [(True, True, False) | _ <- invFiles invocation]
               [(BS.isInfixOf (encoded seenOut) bytes, BS.isInfixOf (encoded seenDev) bytes, BS.isInfixOf (TE.encodeUtf8 diskRoot) bytes) | (_, bytes) <- invFiles invocation],
-      runTestM "nothing a builder is told of names a place on disk, and every file it finds is written in the directory on disk" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genInvocation $ \(env, args) ->
-              case invoke env args of
-                Left err -> QC.counterexample (T.unpack err) False
-                Right invocation ->
-                  let told = Map.keys (invEnv invocation) <> Map.elems (invEnv invocation) <> map T.pack (invArgs invocation)
-                      onDisk (path, bytes) = takeDirectory path == diskTop && not (BS.isInfixOf (TE.encodeUtf8 diskRoot) bytes)
-                   in QC.counterexample (show invocation) (not (any (diskRoot `T.isInfixOf`) told) && all onDisk (invFiles invocation))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "nothing a builder is told of names a place on disk, and every file it finds is written in the directory on disk" $
+        quickCheckPasses $
+          QC.forAll genInvocation $ \(env, args) ->
+            case invoke env args of
+              Left err -> QC.counterexample (T.unpack err) False
+              Right invocation ->
+                let told = Map.keys (invEnv invocation) <> Map.elems (invEnv invocation) <> map T.pack (invArgs invocation)
+                    onDisk (path, bytes) = takeDirectory path == diskTop && not (BS.isInfixOf (TE.encodeUtf8 diskRoot) bytes)
+                 in QC.counterexample (show invocation) (not (any (diskRoot `T.isInfixOf`) told) && all onDisk (invFiles invocation))
     ]
   where
     seenTop = "/build"
@@ -1362,24 +1359,22 @@ testSandboxPure = do
           assertEqual "/dev binds" ["/dev"] (filter ("/dev" `BS.isPrefixOf`) (map Sandbox.bindTarget (Sandbox.planBinds plan))),
       runTest "a sandbox-build-dir that holds the store directory is upstream's error" $
         assertEqual "refusal" (Left "`sandbox-build-dir` must not contain the storeDir") (Sandbox.planBinds <$> Sandbox.sandboxPlan sandboxPlanInputs {Sandbox.piBuildDirSeen = "/nix"}),
-      runTestM "every plan binds each input once, no output, the build directory alone writable, and its targets in sorted order" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genSandboxPlanInputs $ \inputs ->
-              case Sandbox.sandboxPlan inputs of
-                Left reason -> QC.counterexample (T.unpack reason) False
-                Right plan ->
-                  let binds = Sandbox.planBinds plan
-                      targets = map Sandbox.bindTarget binds
-                      kept = filter (`notElem` Sandbox.piOutputs inputs) (Sandbox.piInputs inputs)
-                      readOnlyOnce path = [Sandbox.bindAccess bind | bind <- binds, Sandbox.bindTarget bind == path] == [Sandbox.ReadOnlyBind]
-                      writableTargets = [Sandbox.bindTarget bind | bind <- binds, Sandbox.bindAccess bind == Sandbox.ReadWriteBind]
-                   in QC.counterexample (show binds) $
-                        and [readOnlyOnce path | path <- kept]
-                          && not (any (`elem` Sandbox.piOutputs inputs) targets)
-                          && writableTargets == [Sandbox.piBuildDirSeen inputs]
-                          && and (zipWith (<) targets (drop 1 targets))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "every plan binds each input once, no output, the build directory alone writable, and its targets in sorted order" $
+        quickCheckPasses $
+          QC.forAll genSandboxPlanInputs $ \inputs ->
+            case Sandbox.sandboxPlan inputs of
+              Left reason -> QC.counterexample (T.unpack reason) False
+              Right plan ->
+                let binds = Sandbox.planBinds plan
+                    targets = map Sandbox.bindTarget binds
+                    kept = filter (`notElem` Sandbox.piOutputs inputs) (Sandbox.piInputs inputs)
+                    readOnlyOnce path = [Sandbox.bindAccess bind | bind <- binds, Sandbox.bindTarget bind == path] == [Sandbox.ReadOnlyBind]
+                    writableTargets = [Sandbox.bindTarget bind | bind <- binds, Sandbox.bindAccess bind == Sandbox.ReadWriteBind]
+                 in QC.counterexample (show binds) $
+                      and [readOnlyOnce path | path <- kept]
+                        && not (any (`elem` Sandbox.piOutputs inputs) targets)
+                        && writableTargets == [Sandbox.piBuildDirSeen inputs]
+                        && and (zipWith (<) targets (drop 1 targets)),
       runTest "a plan renders as the helper reads it: the version line, the length of the rest, then the backend, keys and values, each its length, a colon, its bytes and a NUL" $
         let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 30001 30000) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.OptionalPath Sandbox.SourceResolved, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] ["LD_PRELOAD=/x.so", "out=/nix/store/o"]
             body =
@@ -1393,24 +1388,20 @@ testSandboxPure = do
                   "3:env\NUL16:LD_PRELOAD=/x.so\NUL3:env\NUL16:out=/nix/store/o\NUL"
                 ]
          in assertEqual "bytes" ("nova-nix-sandbox-plan 9\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
-      runTestM "a rendered plan reads back into exactly its fields, whatever bytes they hold" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genPlanAnyBytes $
-              \plan -> readRenderedPlan (Sandbox.renderPlan plan) QC.=== Just plan
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "the helper's parser reads a rendered plan back into exactly its fields, and refuses one it cannot use as C strings" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.checkCoverage $
-              QC.forAll genPlanAnyBytes $ \plan ->
-                QC.cover 30 (helperCanUse plan) "the helper can use it" $
-                  QC.cover 5 (not (helperCanUse plan) && helperCanUse (withoutNuls plan)) "a NUL alone keeps the helper from using it" $
-                    QC.ioProperty $ do
-                      let tokens = renderedPlanTokens plan
-                      echoed <- helperPlanEcho tokens
-                      pure (echoed QC.=== if helperCanUse plan then Right tokens else Left invalidPlan)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a rendered plan reads back into exactly its fields, whatever bytes they hold" $
+        quickCheckPasses $
+          QC.forAll genPlanAnyBytes $
+            \plan -> readRenderedPlan (Sandbox.renderPlan plan) QC.=== Just plan,
+      runTestM "the helper's parser reads a rendered plan back into exactly its fields, and refuses one it cannot use as C strings" $
+        quickCheckPasses $
+          QC.checkCoverage $
+            QC.forAll genPlanAnyBytes $ \plan ->
+              QC.cover 30 (helperCanUse plan) "the helper can use it" $
+                QC.cover 5 (not (helperCanUse plan) && helperCanUse (withoutNuls plan)) "a NUL alone keeps the helper from using it" $
+                  QC.ioProperty $ do
+                    let tokens = renderedPlanTokens plan
+                    echoed <- helperPlanEcho tokens
+                    pure (echoed QC.=== if helperCanUse plan then Right tokens else Left invalidPlan),
       runTestM "the helper's parser takes the backend, each key once and in order, then binds, then entries, and nothing else" $ do
         let framed = BS.concat . map planToken
             singletons = ["backend", "linux", "root", "/r", "build-dir", "/build", "dev-shm-size", "50%", "sandbox-uid", "1000", "sandbox-gid", "100", "host-uid", "501", "host-gid", "20", "network", "private", "drop-groups", "tolerate", "system-calls", "filtered", "new-privileges", "refused", "personality", "own"]
@@ -1462,17 +1453,15 @@ testSandboxPure = do
         pure $
           assertEqual "accepted" [Right (plan "pasta" ["pasta", "2", "/bin/pasta", "--quiet"]), Right (plan "unconnected" [])] accepted
             `andThen` assertEqual "refused" (replicate 6 (Left invalidPlan)) refused,
-      runTestM "the helper's walk of a bind's mounts finds the mount points the library reads, whatever the text" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.checkCoverage $
-              QC.forAll genMountinfo $ \(mountinfo, dir) ->
-                let expected = Spawn.mountPointsWithin mountinfo dir
-                 in QC.cover 10 (not (null expected)) "a mount point is found" $
-                      QC.ioProperty $ do
-                        found <- helperMountsWithin mountinfo dir
-                        pure (found QC.=== expected)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "the helper's walk of a bind's mounts finds the mount points the library reads, whatever the text" $
+        quickCheckPasses $
+          QC.checkCoverage $
+            QC.forAll genMountinfo $ \(mountinfo, dir) ->
+              let expected = Spawn.mountPointsWithin mountinfo dir
+               in QC.cover 10 (not (null expected)) "a mount point is found" $
+                    QC.ioProperty $ do
+                      found <- helperMountsWithin mountinfo dir
+                      pure (found QC.=== expected),
       runTest "a fixed-output build's namespace is the host's without pasta-path, and with it one of its own that pasta connects, or none connects without a TUN device; any other build's has a loopback interface alone" $
         let found = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceFound Sandbox.HostIpv6Found)
             missing = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceMissing Sandbox.HostIpv6Found)
@@ -1526,14 +1515,12 @@ testSandboxPure = do
         let genLine = BS.concat <$> QC.listOf (QC.elements ["nameserver", " ", "\t", "10.0.0.1", "search", "#", "options", "\r", "x"])
             genConf = QC.oneof [BS8.unlines <$> QC.listOf genLine, BS8.intercalate "\n" <$> QC.listOf genLine]
             nameserver line = any (`BS.isPrefixOf` line) ["nameserver ", "nameserver\t"]
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genConf $ \conf ->
-              let rewritten = Sandbox.pastaResolvConf Sandbox.HostIpv6Found conf
-               in filter (not . nameserver) (BS8.lines rewritten) QC.=== filter (not . nameserver) (BS8.lines conf)
-                    QC..&&. filter nameserver (BS8.lines rewritten) QC.=== ["nameserver 169.254.1.1", "nameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101"]
-                    QC..&&. Sandbox.pastaResolvConf Sandbox.HostIpv6Found rewritten QC.=== rewritten
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        quickCheckPasses $
+          QC.forAll genConf $ \conf ->
+            let rewritten = Sandbox.pastaResolvConf Sandbox.HostIpv6Found conf
+             in filter (not . nameserver) (BS8.lines rewritten) QC.=== filter (not . nameserver) (BS8.lines conf)
+                  QC..&&. filter nameserver (BS8.lines rewritten) QC.=== ["nameserver 169.254.1.1", "nameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101"]
+                  QC..&&. Sandbox.pastaResolvConf Sandbox.HostIpv6Found rewritten QC.=== rewritten,
       runTest "a failed step of pasta's, or of the process that holds the build's namespaces for it, names pasta's program, and how either ended before its setup did" $
         let plan = Sandbox.SandboxPlan "/r" "/build" "50%" (Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found) Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
             message stage number index = Sandbox.setupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number index)
@@ -1575,15 +1562,13 @@ testSandboxPure = do
               `andThen` assertLeft "two records" (parse "bind 2 0\nexec 2 -1\n")
               `andThen` assertLeft "unknown stage" (parse "mystery 2 0\n")
               `andThen` assertLeft "signed errno" (parse "bind -2 0\n"),
-      runTestM "reading a status is total over any bytes" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genStatusBytes $ \bytes ->
-              case Sandbox.parseStatus Sandbox.setupStageName bytes of
-                Left reason -> QC.property (T.length reason > 0)
-                Right Nothing -> QC.property (BS.null bytes)
-                Right (Just record) -> QC.property (Sandbox.recordErrno record >= 0)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "reading a status is total over any bytes" $
+        quickCheckPasses $
+          QC.forAll genStatusBytes $ \bytes ->
+            case Sandbox.parseStatus Sandbox.setupStageName bytes of
+              Left reason -> QC.property (T.length reason > 0)
+              Right Nothing -> QC.property (BS.null bytes)
+              Right (Just record) -> QC.property (Sandbox.recordErrno record >= 0),
       runTest "a failed step is upstream's words, naming the paths a bind's index points at" $
         let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/build" "/state/builds/h" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] []
             message stage number index = Sandbox.setupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number index)
@@ -1721,39 +1706,37 @@ testSandboxPure = do
               `andThen` assertEqual "trustd, private" False ("com.apple.trustd" `BS.isInfixOf` private)
               `andThen` assertEqual "unlogged" True ("(version 1)\n(deny default (with no-log))\n" `BS.isPrefixOf` hostRules)
               `andThen` assertEqual "logged" True ("(version 1)\n(deny default)\n" `BS.isPrefixOf` logged),
-      runTestM "a macOS profile names each path once, escaped, a store path in the group its hash's first character guards, and writes no form without a filter" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.checkCoverage $
-              QC.forAll genDarwinProfile $ \profile ->
-                let renderedLines = BS8.lines (Sandbox.darwinProfile profile)
-                    storePrefix = Sandbox.dprStoreDir profile <> "/"
-                    inStore pathFilter = maybe False (not . BS.null) (BS.stripPrefix storePrefix (profileFilterPath pathFilter))
-                    (storePaths, otherPaths) = partition inStore (Sandbox.dprPaths profile)
-                    forms = profileForms "(allow file-read* process-exec" renderedLines
-                    (bucketForms, otherForms) = partition (("\t(require-all" `elem`) . take 1) forms
-                    -- A bucket's lines: the guard, its prefix, the
-                    -- alternatives, its filters, and the closing line.
-                    bucketFilters form = [line | line <- form, "\t\t\t(" `BS.isPrefixOf` line]
-                    bucketPrefix form = listToMaybe (mapMaybe (BS.stripPrefix "\t\t(prefix \"" >=> BS.stripSuffix "\")") form)
-                    -- A filter line's quoted path, past its kind.
-                    quotedPath = BS.drop 1 . BS8.dropWhile (/= ' ') . BS.drop 3
-                    guarded form = case bucketPrefix form of
-                      Just prefix -> not (null (bucketFilters form)) && all ((("\"" <> prefix) `BS.isPrefixOf`) . quotedPath) (bucketFilters form)
-                      Nothing -> False
-                    expectedStore = sort (map (("\t\t" <>) . profileFilterLine) storePaths)
-                    -- A form opened on a line of its own and closed on
-                    -- the next holds no filter.
-                    openedEmpty = [line | (line, next) <- zip renderedLines (drop 1 renderedLines), "(allow " `BS.isPrefixOf` line, next == ")"]
-                 in QC.cover 5 (length bucketForms > 1) "the store paths take more than one group"
-                      $ QC.cover 5 (not (null otherForms)) "other paths take a form of their own"
-                      $ QC.counterexample (BS8.unpack (BS8.unlines renderedLines))
-                      $ concat otherForms == map profileFilterLine otherPaths
-                        && length otherForms <= 1
-                        && sort (concatMap bucketFilters bucketForms) == expectedStore
-                        && all guarded bucketForms
-                        && null openedEmpty
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a macOS profile names each path once, escaped, a store path in the group its hash's first character guards, and writes no form without a filter" $
+        quickCheckPasses $
+          QC.checkCoverage $
+            QC.forAll genDarwinProfile $ \profile ->
+              let renderedLines = BS8.lines (Sandbox.darwinProfile profile)
+                  storePrefix = Sandbox.dprStoreDir profile <> "/"
+                  inStore pathFilter = maybe False (not . BS.null) (BS.stripPrefix storePrefix (profileFilterPath pathFilter))
+                  (storePaths, otherPaths) = partition inStore (Sandbox.dprPaths profile)
+                  forms = profileForms "(allow file-read* process-exec" renderedLines
+                  (bucketForms, otherForms) = partition (("\t(require-all" `elem`) . take 1) forms
+                  -- A bucket's lines: the guard, its prefix, the
+                  -- alternatives, its filters, and the closing line.
+                  bucketFilters form = [line | line <- form, "\t\t\t(" `BS.isPrefixOf` line]
+                  bucketPrefix form = listToMaybe (mapMaybe (BS.stripPrefix "\t\t(prefix \"" >=> BS.stripSuffix "\")") form)
+                  -- A filter line's quoted path, past its kind.
+                  quotedPath = BS.drop 1 . BS8.dropWhile (/= ' ') . BS.drop 3
+                  guarded form = case bucketPrefix form of
+                    Just prefix -> not (null (bucketFilters form)) && all ((("\"" <> prefix) `BS.isPrefixOf`) . quotedPath) (bucketFilters form)
+                    Nothing -> False
+                  expectedStore = sort (map (("\t\t" <>) . profileFilterLine) storePaths)
+                  -- A form opened on a line of its own and closed on
+                  -- the next holds no filter.
+                  openedEmpty = [line | (line, next) <- zip renderedLines (drop 1 renderedLines), "(allow " `BS.isPrefixOf` line, next == ")"]
+               in QC.cover 5 (length bucketForms > 1) "the store paths take more than one group"
+                    $ QC.cover 5 (not (null otherForms)) "other paths take a form of their own"
+                    $ QC.counterexample (BS8.unpack (BS8.unlines renderedLines))
+                    $ concat otherForms == map profileFilterLine otherPaths
+                      && length otherForms <= 1
+                      && sort (concatMap bucketFilters bucketForms) == expectedStore
+                      && all guarded bucketForms
+                      && null openedEmpty,
       runTest "a macOS profile groups the store paths after every other host path, a group to each first character, in byte order" $
         let profile =
               sampleDarwinProfile
@@ -1785,19 +1768,17 @@ testSandboxPure = do
             rendered body = "nova-nix-sandbox-plan 9\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
          in assertEqual "as the invoking user" (rendered (framedBody "9:build-uid\NUL1:-\NUL9:build-gid\NUL1:-\NUL")) (Sandbox.renderDarwinPlan plan)
               `andThen` assertEqual "as a build user" (rendered (framedBody "9:build-uid\NUL3:301\NUL9:build-gid\NUL5:30000\NUL")) (Sandbox.renderDarwinPlan plan {Sandbox.darwinPlanBuildUser = Just (Sandbox.BuilderIds 301 30000)}),
-      runTestM "the helper's parser reads a rendered macOS plan back into exactly its fields, and refuses one it cannot use" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.checkCoverage $
-              QC.forAll genDarwinPlan $ \plan ->
-                let usable = darwinPlanUsable plan
-                 in QC.cover 30 usable "the helper can use it" $
-                      QC.cover 5 (not usable) "the helper cannot use it" $
-                        QC.ioProperty $ do
-                          let tokens = BS.drop 1 (BS8.dropWhile (/= '\n') (BS.drop (BS.length Sandbox.planVersionLine) (Sandbox.renderDarwinPlan plan)))
-                          echoed <- helperPlanEcho tokens
-                          pure (echoed QC.=== if usable then Right tokens else Left invalidPlan)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "the helper's parser reads a rendered macOS plan back into exactly its fields, and refuses one it cannot use" $
+        quickCheckPasses $
+          QC.checkCoverage $
+            QC.forAll genDarwinPlan $ \plan ->
+              let usable = darwinPlanUsable plan
+               in QC.cover 30 usable "the helper can use it" $
+                    QC.cover 5 (not usable) "the helper cannot use it" $
+                      QC.ioProperty $ do
+                        let tokens = BS.drop 1 (BS8.dropWhile (/= '\n') (BS.drop (BS.length Sandbox.planVersionLine) (Sandbox.renderDarwinPlan plan)))
+                        echoed <- helperPlanEcho tokens
+                        pure (echoed QC.=== if usable then Right tokens else Left invalidPlan),
       runTestM "the helper's parser takes a macOS plan's keys once and in order, then params, then entries, and nothing else" $ do
         let framed = BS.concat . map planToken
             withUser uid gid = ["backend", "darwin", "build-dir", "/b", "profile", "(version 1)", "build-uid", uid, "build-gid", gid]
@@ -1892,26 +1873,22 @@ testSandboxPure = do
               `andThen` assertEqual "a batch file, its arguments as cmd.exe reads them" "\"build.cmd\" ^\"a%%cd:~,%b^\" ^\"x^&y^\"" (line "build.cmd" ["a%b", "x&y"])
               `andThen` assertEqual "a batch file's extension, whatever its case and trailing dots" True (all (\name -> line name ["x"] == "\"" <> name <> "\" ^\"x^\"") ["a.BAT", "b.Cmd", "c.cmd. "])
               `andThen` (if SI.os == "mingw32" then assertEqual "the process library writes the same line" [Proc.showCommandForUser b a | (b, a) <- samples] [line b a | (b, a) <- samples] else Pass),
-      runTestM "a builder's command line reads back as the words it was made from, whatever they hold" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.listOf (QC.listOf (QC.elements ['a', ' ', '"', '\\', '\t', '%', '^', '&', '\xe9']))) $ \arguments ->
-              let builder = "C:\\b\\x.exe"
-               in readCommandLine (builderCommandLine builder arguments) QC.=== Just (builder : arguments)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "the helper's parser reads a rendered Windows plan back into exactly its fields, and refuses one it cannot use" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.checkCoverage $
-              QC.forAll genWindowsPlan $ \plan ->
-                let usable = windowsPlanUsable plan
-                 in QC.cover 30 usable "the helper can use it" $
-                      QC.cover 5 (not usable) "the helper cannot use it" $
-                        QC.ioProperty $ do
-                          let tokens = BS.drop 1 (BS8.dropWhile (/= '\n') (BS.drop (BS.length Sandbox.planVersionLine) (Sandbox.renderWindowsPlan plan)))
-                          echoed <- helperPlanEcho tokens
-                          pure (echoed QC.=== if usable then Right tokens else Left invalidPlan)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a builder's command line reads back as the words it was made from, whatever they hold" $
+        quickCheckPasses $
+          QC.forAll (QC.listOf (QC.listOf (QC.elements ['a', ' ', '"', '\\', '\t', '%', '^', '&', '\xe9']))) $ \arguments ->
+            let builder = "C:\\b\\x.exe"
+             in readCommandLine (builderCommandLine builder arguments) QC.=== Just (builder : arguments),
+      runTestM "the helper's parser reads a rendered Windows plan back into exactly its fields, and refuses one it cannot use" $
+        quickCheckPasses $
+          QC.checkCoverage $
+            QC.forAll genWindowsPlan $ \plan ->
+              let usable = windowsPlanUsable plan
+               in QC.cover 30 usable "the helper can use it" $
+                    QC.cover 5 (not usable) "the helper cannot use it" $
+                      QC.ioProperty $ do
+                        let tokens = BS.drop 1 (BS8.dropWhile (/= '\n') (BS.drop (BS.length Sandbox.planVersionLine) (Sandbox.renderWindowsPlan plan)))
+                        echoed <- helperPlanEcho tokens
+                        pure (echoed QC.=== if usable then Right tokens else Left invalidPlan),
       runTestM "the helper's parser takes a Windows plan's keys once and in order, then entries, and nothing else" $ do
         let framed = BS.concat . map planToken
             uncapped = ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "command-line", "x.exe", "container", "-"]
@@ -5865,18 +5842,14 @@ testBuildLogIO = withTestShell $ \shell -> do
           (map errorOutput ["boom", "one\ntwo\n\nthree  \n", "a \t\nb", "a\0b", " \n"]),
       -- A NUL ends the text where it stands, which the examples cover; a
       -- message of the law's has none.
-      runTestM "an error's output holds the lines of its message, each trimmed, the first after the lead and the rest indented under it" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genErrorMessage $ \message ->
-              decodeErrorOutput (errorOutput message) QC.=== Just (map trimmed (BS8.split '\n' (trimmed message)))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "build-log lines are upstream's, however the output is split into reads" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genLogChunks $ \chunks ->
-              map BS.unpack (logLinesOf chunks) QC.=== upstreamLogLines (concatMap BS.unpack chunks)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "an error's output holds the lines of its message, each trimmed, the first after the lead and the rest indented under it" $
+        quickCheckPasses $
+          QC.forAll genErrorMessage $ \message ->
+            decodeErrorOutput (errorOutput message) QC.=== Just (map trimmed (BS8.split '\n' (trimmed message))),
+      runTestM "build-log lines are upstream's, however the output is split into reads" $
+        quickCheckPasses $
+          QC.forAll genLogChunks $ \chunks ->
+            map BS.unpack (logLinesOf chunks) QC.=== upstreamLogLines (concatMap BS.unpack chunks),
       runTest "a terminal's build log keeps colour escapes and drops the rest" $
         assertEqual "line" "\ESC[1;31mred\ESC[0mx" (filterLogLine KeepColour "\ESC[1;31mred\ESC[0m\ESC[2J\ESC[Hx\ESC]0;t\a"),
       runTest "a build log that is not a terminal drops every escape" $
@@ -5938,13 +5911,10 @@ testBuildLogIO = withTestShell $ \shell -> do
       runTestM "build-log lines are filtered as upstream's logger filters them" $
         readWidthTables >>= \case
           Left unread -> pure (Fail unread)
-          Right tables -> do
-            result <-
-              QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-                QC.forAll genEscapeFilter $ \escapes ->
-                  QC.forAll (concat <$> QC.listOf genEscapeBytes) $ \bytes ->
-                    BS.unpack (filterLogLine escapes (BS.pack bytes)) QC.=== upstreamFilterEscapes (headerColumns tables) escapes bytes
-            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+          Right tables -> quickCheckPasses $
+            QC.forAll genEscapeFilter $ \escapes ->
+              QC.forAll (concat <$> QC.listOf genEscapeBytes) $ \bytes ->
+                BS.unpack (filterLogLine escapes (BS.pack bytes)) QC.=== upstreamFilterEscapes (headerColumns tables) escapes bytes,
       runTestM "a builder's escapes reach a build log that is not a terminal filtered" $ do
         (result, logged) <- buildLogged WriteMode escapesDrv
         pure $ case result of
@@ -5955,14 +5925,12 @@ testBuildLogIO = withTestShell $ \shell -> do
         pure $ case result of
           BuildSuccess _ -> assertEqual "log" "one\ntwo\nthree\n" logged
           BuildFailure msg code -> Fail ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg),
-      runTestM "the last lines kept of a build log are the last of those it was given, as many as the limit allows, whatever the limit" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.choose (0, 12)) $ \limit ->
-              QC.forAll (QC.listOf (QC.elements ["a", "b", "c" :: BS.ByteString])) $ \logged ->
-                let kept = toList (foldl' (flip (keepLast limit)) Seq.empty logged)
-                 in kept QC.=== drop (length logged - fromIntegral limit) logged
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "the last lines kept of a build log are the last of those it was given, as many as the limit allows, whatever the limit" $
+        quickCheckPasses $
+          QC.forAll (QC.choose (0, 12)) $ \limit ->
+            QC.forAll (QC.listOf (QC.elements ["a", "b", "c" :: BS.ByteString])) $ \logged ->
+              let kept = toList (foldl' (flip (keepLast limit)) Seq.empty logged)
+               in kept QC.=== drop (length logged - fromIntegral limit) logged,
       -- A count past what a sequence's length can reach keeps every line.
       runTest "a limit past what a sequence counts keeps every line given" $
         assertEqual "kept" ["a", "b"] (toList (foldl' (flip (keepLast maxBound)) Seq.empty ["a", "b" :: BS.ByteString])),
@@ -6366,35 +6334,31 @@ testBuildTimeouts = do
       -- has come, and stays past one as time goes on; and one within its
       -- limits is to be looked at again at the first deadline, which is
       -- still to come.
-      runTestM "a builder is past the first limit whose deadline has come, stays past one, and is otherwise looked at again at the first deadline" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genWatched $ \(limits, startedAt, silence, now, later) ->
-              let silentFrom = case silence of
-                    SilentSince from -> [from]
-                    SilenceHeld _ -> []
-                  deadlines = [(seconds, toInteger from + toInteger seconds * nanosPerSecond) | (seconds, froms) <- [(btMaxSilentTime limits, silentFrom), (btTimeout limits, [startedAt])], seconds /= 0, from <- froms]
-                  isPast = \case
-                    PastLimit _ -> True
-                    _ -> False
-               in case watchBuilder limits startedAt silence now of
-                    Unlimited -> QC.counterexample "unlimited with a limit" (null deadlines)
-                    PastLimit (TimedOutAfter seconds) ->
-                      QC.counterexample "not the first limit whose deadline has come" (listToMaybe [limit | (limit, deadline) <- deadlines, toInteger now >= deadline] QC.=== Just seconds)
-                        QC..&&. QC.counterexample "within its limits later" (isPast (watchBuilder limits startedAt silence (now + later)))
-                    WithinUntil deadline ->
-                      QC.counterexample "a deadline that has come" (all ((> toInteger now) . snd) deadlines)
-                        QC..&&. Just deadline QC.=== fmap minimum (NE.nonEmpty (map snd deadlines))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a builder is past the first limit whose deadline has come, stays past one, and is otherwise looked at again at the first deadline" $
+        quickCheckPasses $
+          QC.forAll genWatched $ \(limits, startedAt, silence, now, later) ->
+            let silentFrom = case silence of
+                  SilentSince from -> [from]
+                  SilenceHeld _ -> []
+                deadlines = [(seconds, toInteger from + toInteger seconds * nanosPerSecond) | (seconds, froms) <- [(btMaxSilentTime limits, silentFrom), (btTimeout limits, [startedAt])], seconds /= 0, from <- froms]
+                isPast = \case
+                  PastLimit _ -> True
+                  _ -> False
+             in case watchBuilder limits startedAt silence now of
+                  Unlimited -> QC.counterexample "unlimited with a limit" (null deadlines)
+                  PastLimit (TimedOutAfter seconds) ->
+                    QC.counterexample "not the first limit whose deadline has come" (listToMaybe [limit | (limit, deadline) <- deadlines, toInteger now >= deadline] QC.=== Just seconds)
+                      QC..&&. QC.counterexample "within its limits later" (isPast (watchBuilder limits startedAt silence (now + later)))
+                  WithinUntil deadline ->
+                    QC.counterexample "a deadline that has come" (all ((> toInteger now) . snd) deadlines)
+                      QC..&&. Just deadline QC.=== fmap minimum (NE.nonEmpty (map snd deadlines)),
       -- The law of a hold: a silence let go is what it would have been had
       -- it never been held, at every moment.
-      runTestM "a held silence let go is looked at as one never held, at any moment" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,,,) <$> (BuildTimeouts <$> genLimit <*> genLimit) <*> QC.choose (0, 1000 * second) <*> QC.choose (0, 10 * second) <*> QC.choose (0, 20 * second)) $ \(limits, startedAt, wrote, after) ->
-              let output = startedAt + wrote
-               in watchBuilder limits startedAt (releasedSilence (SilenceHeld output)) (output + after) QC.=== watchBuilder limits startedAt (SilentSince output) (output + after)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "a held silence let go is looked at as one never held, at any moment" $
+        quickCheckPasses $
+          QC.forAll ((,,,) <$> (BuildTimeouts <$> genLimit <*> genLimit) <*> QC.choose (0, 1000 * second) <*> QC.choose (0, 10 * second) <*> QC.choose (0, 20 * second)) $ \(limits, startedAt, wrote, after) ->
+            let output = startedAt + wrote
+             in watchBuilder limits startedAt (releasedSilence (SilenceHeld output)) (output + after) QC.=== watchBuilder limits startedAt (SilentSince output) (output + after)
     ]
   where
     -- Limits of a few seconds either way and 0, a start, the builder's
@@ -6577,14 +6541,12 @@ testBuilderMessages = do
               classifyBuilderLine
               ["", "plain output", "@nix", "@nix{\"action\":\"stop\",\"id\":1}", " @nix {\"action\":\"stop\",\"id\":1}", "x @nix {\"action\":\"stop\",\"id\":1}"]
           ),
-      runTestM "only a line that begins with the prefix is a message" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) $ \body ->
-              QC.counterexample (show body) $
-                classifyBuilderLine ("@nix " <> body) /= OutputLine
-                  && ("@nix " `BS.isPrefixOf` body || classifyBuilderLine body == OutputLine)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "only a line that begins with the prefix is a message" $
+        quickCheckPasses $
+          QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) $ \body ->
+            QC.counterexample (show body) $
+              classifyBuilderLine ("@nix " <> body) /= OutputLine
+                && ("@nix " `BS.isPrefixOf` body || classifyBuilderLine body == OutputLine),
       runTest "a msg is shown at its level up to info, and not above it" $
         assertEqual
           "levels"
@@ -7136,9 +7098,6 @@ testBuildCores = do
       -- Mount points weighted toward the bytes an escape is made of, so
       -- a literal backslash before octal digits turns up.
       genMountPoint = BS.pack <$> QC.resize 48 (QC.listOf1 (QC.frequency [(3, QC.choose (1, 255)), (2, QC.elements (BS.unpack " \t\n\\0123467#"))]))
-      property prop = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
       -- A long device name pushes the type toward the end of getmntent's
       -- 4095-byte line.
       mountAfter deviceLength = Cores.cgroup2MountPoint (BS.replicate deviceLength 0x61 <> " /m cgroup2 rw 0 0\n")
@@ -7168,7 +7127,7 @@ testBuildCores = do
       runTest "a line is read only as far as the 4095 bytes getmntent holds" $
         assertEqual "line-limit" (Just "/m", Nothing) (mountAfter 4084, mountAfter 4085),
       runTestM "decoding inverts the kernel's escaping of a mount point" $
-        property $
+        quickCheckPasses $
           QC.forAll genMountPoint $
             \dir -> Cores.cgroup2MountPoint (mountLine (kernelEscape dir)) QC.=== Just dir,
       -- /proc/self/cgroup, as getCgroups reads it.
@@ -8099,7 +8058,7 @@ testInputClosure = do
         unhazardous refusesHazards comps = not refusesHazards || not (any (`elem` hazardNames) comps)
         lawsOver label over refusesHazards =
           [ runTestM ("a path within the closure is under an input, every component of it is there, and none is a link, " <> label) $
-              propertyHolds $
+              quickCheckPasses $
                 QC.checkCoverage $
                   QC.forAll ((,) <$> genFs <*> genQuery) $ \(fs, query) ->
                     let resolved = resolveIn over fs (OP.joinPath (fakeRoot : query))
@@ -8110,7 +8069,7 @@ testInputClosure = do
                           _ -> True
                      in QC.cover 15 (isWithin resolved) "within the closure" (QC.cover 15 (not (isWithin resolved)) "beyond it, absent or a loop" sound),
             runTestM ("resolving a path within the closure again leaves it as it is, " <> label) $
-              propertyHolds $
+              quickCheckPasses $
                 QC.forAll ((,) <$> genFs <*> genQuery) $ \(fs, query) ->
                   case resolveIn over fs (OP.joinPath (fakeRoot : query)) of
                     Within path -> resolveIn over fs path == Within path
@@ -8642,7 +8601,7 @@ testProfileTree = do
       -- of its share of 20000 cases at QuickCheck's sizes: a tree built in
       -- 69% of them, and two files meeting at one priority in 27%.
       runTestM "the tree does not depend on the order the packages are given in" $
-        property . QC.checkCoverage . QC.forAll genFakeProfile $ \(store, packages) ->
+        quickCheckPasses . QC.checkCoverage . QC.forAll genFakeProfile $ \(store, packages) ->
           let built = builtTree (fakeBuild store packages)
               conflicted = case built of
                 Left (FileConflict {}) -> True
@@ -8652,14 +8611,10 @@ testProfileTree = do
                   QC.forAll (QC.shuffle packages) $
                     \shuffled -> fakeBuild store shuffled QC.=== fakeBuild store packages,
       runTestM "every link in the tree names a node that a package given or one propagated reaches" $
-        property (QC.checkCoverage (QC.forAll genFakeProfile linksResolveIntoPackages))
+        quickCheckPasses (QC.checkCoverage (QC.forAll genFakeProfile linksResolveIntoPackages))
     ]
   where
     pkg name rest = fakeTreePath (name : rest)
-    property :: (QC.Testable prop) => prop -> IO TestResult
-    property prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | Elements, and the @derivations@ attribute @buildenv.nix@ makes of
 -- them, with each separator a run of tokenizeString's separators.
@@ -8713,9 +8668,8 @@ testBuildenvDerivations = do
           "packages"
           [("/nix/store/a", 5), ("/nix/store/b", 5), ("/nix/store/d", 2)]
           (elementPackages [Element Active 5 ["/nix/store/a", "/nix/store/b"], Element Inactive 1 ["/nix/store/c"], Element Active 2 ["/nix/store/d"]]),
-      runTestM "elements written as buildenv.nix writes them, with any separators between their tokens, read back" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genDerivationsCase (\(elements, rendered) -> parseDerivations rendered QC.=== Right elements))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "elements written as buildenv.nix writes them, with any separators between their tokens, read back" $
+        quickCheckPasses (QC.forAll genDerivationsCase (\(elements, rendered) -> parseDerivations rendered QC.=== Right elements))
     ]
 
 -- | A tree on disk as read back: each link by its target, each directory
@@ -9407,12 +9361,6 @@ manifestElement paths = Manifest.Element (Set.fromList paths) Active Manifest.de
 manifestOf :: [(Text, Manifest.Element)] -> Manifest.Manifest
 manifestOf = foldl' (\manifest (name, element) -> Manifest.addElement name element manifest) Manifest.emptyManifest
 
--- | Whether a QuickCheck property holds, as a test's result.
-propertyHolds :: (QC.Testable prop) => prop -> IO TestResult
-propertyHolds prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-
 -- | A link target: ASCII, both separators, and one character of each
 -- UTF-8 length above one.
 genLinkTarget :: QC.Gen Text
@@ -9532,7 +9480,7 @@ testProfileManifest = do
             )
             (Manifest.renderManifest (manifestOf [("hello", flake)])),
       runTestM "a version 3 manifest reads back as itself" $
-        propertyHolds $
+        quickCheckPasses $
           QC.forAll genManifest $ \manifest ->
             Manifest.parseManifest (Manifest.renderManifest manifest) QC.=== Right manifest,
       runTest "an element a flake made is named by its directory, else its attribute, else its repository, else the end of its path" $
@@ -9600,7 +9548,7 @@ testProfileManifest = do
             again manifest = map (fmap Manifest.renderManifest) (Right manifest : [Manifest.parseManifest (renderJson (olderManifest version manifest)) | version <- [1, 2]])
          in assertEqual "written" [Right (replicate 3 (Right bytes)) | bytes <- written] (map (fmap again . Manifest.parseManifest) written),
       runTestM "a version 1 or 2 manifest holds its elements in order, each under its own name" $
-        propertyHolds $
+        quickCheckPasses $
           QC.forAll ((,) <$> QC.elements [1, 2] <*> genManifest) $ \(version, manifest) ->
             let elements = Map.elems (Manifest.manifestElements manifest)
              in fmap (\own -> Right (manifestOf (zip own elements))) (traverse Manifest.elementName elements)
@@ -9716,7 +9664,7 @@ testProfileManifest = do
               (map Manifest.changeLine (Manifest.manifestChanges earlier later))
               `andThen` assertEqual "no changes" [] (Manifest.manifestChanges earlier earlier),
       runTestM "a manifest has no changes from itself, and from or to an empty one each element is added or removed, in name order" $
-        propertyHolds $
+        quickCheckPasses $
           QC.forAll genManifest $ \manifest ->
             let elements = Map.elems (Manifest.manifestElements manifest)
                 described element = (Manifest.elementIdentifier element, Manifest.elementVersions element)
@@ -9741,7 +9689,7 @@ testProfileGenerations = do
       target = at "store-path"
   sequence
     [ runTestM "a generation's name reads back as its number" $
-        propertyHolds $
+        quickCheckPasses $
           QC.forAll (QC.arbitrary :: QC.Gen Word64) $ \n ->
             Gen.parseGenerationName profileName (OP.takeFileName (Gen.generationName profile (number n))) QC.=== Just (number n),
       runTest "a name is the profile's, a dash, and a number before the first -link, as upstream's parseName reads one" $
@@ -9824,7 +9772,7 @@ testProfileGenerations = do
               `andThen` assertEqual "a Windows generation" (Right (NAR.serialise windowsNar)) (NAR.serialise <$> Gen.generationNar SlashedTargets windowsTree "{}")
               `andThen` assertEqual "this host" (if SI.os == "mingw32" then SlashedTargets else TargetBytes) hostNarTargets,
       runTestM "a Windows link target differs from its UTF-8 only by a slash for each backslash, and writing it twice changes nothing" $
-        propertyHolds $
+        quickCheckPasses $
           QC.forAll genLinkTarget $ \written ->
             let slashed = narLinkTarget SlashedTargets (TE.encodeUtf8 written)
              in TE.decodeUtf8' slashed QC.=== Right (T.replace "\\" "/" written)
@@ -9858,7 +9806,7 @@ testProfileGenerations = do
               `andThen` assertEqual "--to an unlisted 4" (Left (Gen.NoSuchGeneration (number 4))) (plan (Gen.GenerationAt (number 4)) (Just 5))
               `andThen` assertEqual "of two names for one number, the later" (Right (Gen.Generation (number 3) (at "profile-3-link.tmp"))) (Gen.rollbackPlan (Gen.GenerationAt (number 3)) Nothing twoNames),
       runTestM "a rollback picks a listed generation below the current one with none between them, or one of the number asked for, and is refused only when there is none" $
-        propertyHolds $
+        quickCheckPasses $
           QC.forAll genDatedListing $ \(listing, current, _) ->
             let listed = map Gen.datedGeneration listing
                 numbers = map Gen.generationNumber listed
@@ -9909,7 +9857,7 @@ testProfileGenerations = do
                 [Gen.KeepNewerGeneration (number 1)]
                 (Gen.wipePlan (Gen.WipeOlderThan (Gen.EpochSeconds 250)) (Just (number 3)) [dated 1 500, dated 2 200, dated 3 300]),
       runTestM "wiping the history never deletes the current generation; under a cutoff it deletes exactly the ones made before it below the newest of those, and warns of the others below it" $
-        propertyHolds . QC.checkCoverage $
+        quickCheckPasses . QC.checkCoverage $
           QC.forAll genDatedListing $ \(listing, current, cutoff) ->
             let numbers = map (Gen.generationNumber . Gen.datedGeneration) listing
                 everyOld = Gen.wipePlan Gen.WipeEveryOld current listing
@@ -10770,18 +10718,16 @@ testReferenceClosureIO :: IO [Bool]
 testReferenceClosureIO = withTestShell $ \shell -> do
   putStrLn "builder/reference-closure"
   closureLaw <-
-    runTestM "closureUnder is the least set holding the roots and closed under references" $ do
-      result <-
-        QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-          QC.forAll genReferenceGraph $ \(references, roots) ->
-            let referencesOf node = Map.findWithDefault [] node references
-                fixpoint reached
-                  | next == reached = reached
-                  | otherwise = fixpoint next
-                  where
-                    next = reached <> Set.fromList (concatMap referencesOf (Set.toList reached))
-             in runIdentity (closureUnder (Identity . referencesOf) roots) QC.=== fixpoint (Set.fromList roots)
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    runTestM "closureUnder is the least set holding the roots and closed under references" $
+      quickCheckPasses $
+        QC.forAll genReferenceGraph $ \(references, roots) ->
+          let referencesOf node = Map.findWithDefault [] node references
+              fixpoint reached
+                | next == reached = reached
+                | otherwise = fixpoint next
+                where
+                  next = reached <> Set.fromList (concatMap referencesOf (Set.toList reached))
+           in runIdentity (closureUnder (Identity . referencesOf) roots) QC.=== fixpoint (Set.fromList roots)
   built <- withTempStore $ \store -> do
     let sd = stDir store
         onDisk = storePathToFilePath sd
@@ -10867,12 +10813,9 @@ genAcyclicReferences = do
 testOutputOrderIO :: IO [Bool]
 testOutputOrderIO = do
   putStrLn "builder/output-order"
-  let quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      -- A generated graph as the map the walk takes: its roots are the
-      -- nodes, and a reference may name a node outside them.
-      asNodes (references, roots) =
+  -- A generated graph as the map the walk takes: its roots are the
+  -- nodes, and a reference may name a node outside them.
+  let asNodes (references, roots) =
         Map.fromList [(node, Set.fromList (Map.findWithDefault [] node references)) | node <- roots]
       -- The references the walk follows: between two distinct nodes.
       edgesWithin nodes =
@@ -11395,9 +11338,9 @@ testFetchMirrors = do
                in case tpJitter policy of
                     Jittered -> lo == least && toInteger hi == min (toInteger (maxBound :: Word32)) (toInteger least + toInteger backoff)
                     Unjittered -> lo == hi && lo == max least backoff
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll ((,,,) <$> genPolicy <*> QC.arbitrary <*> QC.elements [RateLimited, NotRateLimited] <*> QC.arbitrary) holds)
+        result <- quickCheckPasses (QC.forAll ((,,,) <$> genPolicy <*> QC.arbitrary <*> QC.elements [RateLimited, NotRateLimited] <*> QC.arbitrary) holds)
         pure
-          ( (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+          ( result
               `andThen` assertEqual
                 "the doubling's end"
                 [(2 ^ (31 :: Int), 2 ^ (31 :: Int)), (2 ^ (31 :: Int), 2 ^ (31 :: Int)), (1, 1)]

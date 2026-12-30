@@ -16,6 +16,8 @@ module Test.Harness
     runTest,
     runTestM,
     settled,
+    quickCheckPasses,
+    quickCheckPassesOver,
     quickly,
     assertEqual,
     andThen,
@@ -345,11 +347,20 @@ settled action = do
       | otherwise -> pure (Fail ("uncaught exception: " <> T.pack (show e)))
     Right result -> pure result
 
+-- | A property's result over QuickCheck's default number of cases.
+quickCheckPasses :: (QC.Testable property) => property -> IO TestResult
+quickCheckPasses = quickCheckPassesOver (QC.maxSuccess QC.stdArgs)
+
+-- | A property's result over the number of cases given, with QuickCheck's
+-- report as the failure.
+quickCheckPassesOver :: (QC.Testable property) => Int -> property -> IO TestResult
+quickCheckPassesOver cases property = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = cases} property
+  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+
 -- | A property's result over as many cases as a quick one can have.
 quickly :: (QC.Testable property) => property -> IO TestResult
-quickly property = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 500} property
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+quickly = quickCheckPassesOver 500
 
 assertEqual :: (Eq a, Show a) => Text -> a -> a -> TestResult
 assertEqual label expected actual

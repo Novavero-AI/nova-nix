@@ -133,7 +133,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
-import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, forceRemoveIfExists, mkTestBuildDrv, narRequest, runTest, runTestM, servedNar, servedPaths, symlinksAvailable, testWithShell, throwawaySecretKey)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, forceRemoveIfExists, mkTestBuildDrv, narRequest, quickCheckPasses, runTest, runTestM, servedNar, servedPaths, symlinksAvailable, testWithShell, throwawaySecretKey)
 import Test.Push (cacheListing)
 import qualified Test.QuickCheck as QC
 
@@ -147,9 +147,8 @@ testDaemonStore :: IO [Bool]
 testDaemonStore = do
   putStrLn "daemon/client-store"
   sequence
-    [ runTestM "derivations are added with everything each one refers to before it" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genDerivations inputsFirst)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+    [ runTestM "derivations are added with everything each one refers to before it" $
+        quickCheckPasses (QC.forAll genDerivations inputsFirst),
       runTest "an input derivation and a source come before what names them, whatever the order of their keys" $
         let early = StorePath (T.replicate 32 "0") "early.drv"
             late = StorePath (T.replicate 32 "z") "late.drv"

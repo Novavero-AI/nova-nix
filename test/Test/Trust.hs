@@ -51,7 +51,7 @@ import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, (</>))
 import Test.Archive (Magic (..))
 import qualified Test.Archive as Archive
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, bytesText, forceRemoveIfExists, runTest, runTestM, symlinksAvailable, tarDir, tarFile, trustPe)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, bytesText, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, symlinksAvailable, tarDir, tarFile, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -403,8 +403,7 @@ testTrustFetch = do
                       QC.counterexample "read what is held" (fmap Map.keysSet result QC.=== Right (Set.fromList heldOutputs)),
                       QC.counterexample "one question for each input" (length [() | AskedHeld _ <- asked] QC.=== length inputs)
                     ]
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll (QC.resize 12 (QC.listOf QC.arbitrary)) property)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+        quickCheckPasses (QC.forAll (QC.resize 12 (QC.listOf QC.arbitrary)) property)
     ]
 
 -- | The header scanner over byte strings, the parser's trust command, and
@@ -706,37 +705,31 @@ testTrust = do
               Just (JsonArray [JsonString (path setup)])
             )
             (jsonMember "buildersOutsideClosure" smallJson, jsonMember "buildersInInputSources" smallJson, jsonMember "builtinBuilders" smallJson, jsonMember "inputSources" smallJson),
-      runTestM "the JSON form names every fixed-output input once, under its output, in the class the lines give it" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genTrustCase $ \(nodes, _, rootPath, caseFacts) ->
-              QC.within 2000000 $
-                let caseReport = Trust.trustReport caseFacts (trustGraph nodes) [rootPath]
-                    named = case jsonMember "fixedOutputInputs" (Trust.trustReportJson caseReport) of
-                      Just (JsonObject inputs) -> Map.map (jsonMember "class") inputs
-                      _ -> Map.empty
-                 in named QC.=== Map.fromList [(path (Trust.inputOutput input), Just (JsonString (classJson (Trust.inputClass input)))) | input <- Trust.trInputs caseReport]
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "every fixed-output derivation of a closure is in the report once, in one class, cycles and all" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genTrustCase $ \(nodes, fixedHere, rootPath, caseFacts) ->
-              QC.within 2000000 $
-                let caseGraph = trustGraph nodes
-                    caseReport = Trust.trustReport caseFacts caseGraph [rootPath]
-                    expected = sort (Set.toList (Set.intersection fixedHere (trustReachable caseGraph rootPath)))
-                    counts = [readMaybe (T.unpack (T.takeWhileEnd isDigit line)) | line <- Trust.renderTrustReport caseReport, "Fixed-output inputs" `T.isPrefixOf` line]
-                 in sort (map Trust.inputDrvPath (Trust.trInputs caseReport)) QC.=== expected
-                      QC..&&. sum (catMaybes counts) QC.=== length expected
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "what runs as a builder is read from the graph alone, whatever the scans found" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genTrustCase $ \(nodes, _, rootPath, caseFacts) ->
-              QC.within 2000000 $
-                let caseGraph = trustGraph nodes
-                 in trustRunAsBuilders (Trust.trustReport caseFacts caseGraph [rootPath]) QC.=== trustRunAsBuilders (Trust.trustReport Map.empty caseGraph [rootPath])
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "the JSON form names every fixed-output input once, under its output, in the class the lines give it" $
+        quickCheckPasses $
+          QC.forAll genTrustCase $ \(nodes, _, rootPath, caseFacts) ->
+            QC.within 2000000 $
+              let caseReport = Trust.trustReport caseFacts (trustGraph nodes) [rootPath]
+                  named = case jsonMember "fixedOutputInputs" (Trust.trustReportJson caseReport) of
+                    Just (JsonObject inputs) -> Map.map (jsonMember "class") inputs
+                    _ -> Map.empty
+               in named QC.=== Map.fromList [(path (Trust.inputOutput input), Just (JsonString (classJson (Trust.inputClass input)))) | input <- Trust.trInputs caseReport],
+      runTestM "every fixed-output derivation of a closure is in the report once, in one class, cycles and all" $
+        quickCheckPasses $
+          QC.forAll genTrustCase $ \(nodes, fixedHere, rootPath, caseFacts) ->
+            QC.within 2000000 $
+              let caseGraph = trustGraph nodes
+                  caseReport = Trust.trustReport caseFacts caseGraph [rootPath]
+                  expected = sort (Set.toList (Set.intersection fixedHere (trustReachable caseGraph rootPath)))
+                  counts = [readMaybe (T.unpack (T.takeWhileEnd isDigit line)) | line <- Trust.renderTrustReport caseReport, "Fixed-output inputs" `T.isPrefixOf` line]
+               in sort (map Trust.inputDrvPath (Trust.trInputs caseReport)) QC.=== expected
+                    QC..&&. sum (catMaybes counts) QC.=== length expected,
+      runTestM "what runs as a builder is read from the graph alone, whatever the scans found" $
+        quickCheckPasses $
+          QC.forAll genTrustCase $ \(nodes, _, rootPath, caseFacts) ->
+            QC.within 2000000 $
+              let caseGraph = trustGraph nodes
+               in trustRunAsBuilders (Trust.trustReport caseFacts caseGraph [rootPath]) QC.=== trustRunAsBuilders (Trust.trustReport Map.empty caseGraph [rootPath])
     ]
 
 -- | The derivations a root reaches in a graph, itself included.
@@ -1006,7 +999,7 @@ testTrustTarIO = do
     (forceRemoveIfExists root)
     $ sequence
       [ runTestM "what a file is does not depend on the chunks it is read in" $
-          Archive.property $
+          quickCheckPasses $
             QC.forAll genFileBytes $ \bytes ->
               QC.forAll (genChunksOf bytes) $ \chunks ->
                 Trust.codeRead (foldl' Trust.readChunk Trust.startReading chunks) QC.=== fmap (,Hash.sha256Hex bytes) (headerOf bytes),
@@ -1243,12 +1236,12 @@ testTrustTarIO = do
               `andThen` assertEqual "over" [Left ("compressed stream decompresses to more than " <> T.pack (show (BS.length whole - 1)) <> " bytes") | (_, _, whole) <- streams] over,
         -- Any archive.
         runTestM "an archive has the same findings with each magic and with none" $
-          Archive.property $
+          quickCheckPasses $
             QC.forAll genTarFiles $ \files -> QC.ioProperty $ do
               facts <- traverse (\magic -> scanOf (tarOf magic files <> ending)) [MagicNone, MagicUstar, MagicGnu]
               pure (facts QC.=== replicate 3 (codeOnly (tarCode files))),
         runTestM "an archive cut anywhere is read to its end only where no member lacks a byte" $
-          Archive.property $
+          quickCheckPasses $
             QC.forAll genTarFiles $ \files ->
               let whole = plain files <> ending
                   ends = tarEnds files

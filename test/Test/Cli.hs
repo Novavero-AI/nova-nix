@@ -135,7 +135,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.DaemonStore (plantPath, rootPath, withRefusingDaemon)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, fixtureGit, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, servedNar, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, whileUnreadable, withDerivationFixtures, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, fixtureGit, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, quickCheckPasses, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, servedNar, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, whileUnreadable, withDerivationFixtures, withTestShell)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
@@ -2448,9 +2448,8 @@ testBuildDryRunCLI = do
           ),
       runTest "a build with nothing to do has no line" $
         assertEqual "lines" (Right []) (missingLines Map.empty nothingMissing),
-      runTestM "every derivation to build is listed once, after each of the others it references" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genBuildReferences (listedAfterReferences nothingMissing))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "every derivation to build is listed once, after each of the others it references" $
+        quickCheckPasses (QC.forAll genBuildReferences (listedAfterReferences nothingMissing)),
       runTestM "build --dry-run says what it would build and download on stderr alone, with --check too, writes the derivations, and makes no output, no link and no download" . inFreshRoot $
         withBinaryCache route $ \base requests -> do
           planned@(code, out, err) <- dryRun base trustedKey expression []
@@ -5236,26 +5235,20 @@ testCliReference = do
             `andThen` assertEqual "quote" "'it'\\''s'" (Ref.shellQuote "it's")
             `andThen` assertEqual "empty" "''" (Ref.shellQuote "")
             `andThen` assertEqual "zsh's equals expansion" "'=ls'" (Ref.shellQuote "=ls"),
-        runTestM "a quoted argument reads back as itself" $ do
-          result <-
-            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll genShellText $
-                \text -> readShellWord (Ref.shellQuote text) QC.=== Just text
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-        runTestM "wrapped text keeps its words and fits its width" $ do
-          result <-
-            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll ((,) <$> QC.chooseInt (1, 40) <*> genWrapText) $ \(width, text) ->
-                let wrapped = Ref.wrapWords width text
-                 in T.words (T.unwords wrapped) QC.=== T.words text
-                      QC..&&. all (\line -> T.length line <= width || length (T.words line) == 1) wrapped
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-        runTestM "indented JSON parses back to the value it came from" $ do
-          result <-
-            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll (genJson 3) $ \json ->
-                (parseJson =<< either (Left . T.pack . show) Right (TE.decodeUtf8' (Ref.renderIndentedJson json))) QC.=== Right json
-          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+        runTestM "a quoted argument reads back as itself" $
+          quickCheckPasses $
+            QC.forAll genShellText $
+              \text -> readShellWord (Ref.shellQuote text) QC.=== Just text,
+        runTestM "wrapped text keeps its words and fits its width" $
+          quickCheckPasses $
+            QC.forAll ((,) <$> QC.chooseInt (1, 40) <*> genWrapText) $ \(width, text) ->
+              let wrapped = Ref.wrapWords width text
+               in T.words (T.unwords wrapped) QC.=== T.words text
+                    QC..&&. all (\line -> T.length line <= width || length (T.words line) == 1) wrapped,
+        runTestM "indented JSON parses back to the value it came from" $
+          quickCheckPasses $
+            QC.forAll (genJson 3) $ \json ->
+              (parseJson =<< either (Left . T.pack . show) Right (TE.decodeUtf8' (Ref.renderIndentedJson json))) QC.=== Right json
       ]
   ran <-
     bracket_
@@ -6303,27 +6296,21 @@ testNixConfig = do
         let genStep = (,) <$> QC.elements ["substituters", "extra-substituters", "binary-caches", "extra-binary-caches"] <*> QC.listOf (BS8.pack <$> QC.listOf1 (QC.elements ['a' .. 'z']))
             resolved host steps = fmap (map TE.encodeUtf8 . ncSubstituters) (foldM Config.applyAssignment (Config.defaultNixConfigFor host) [Config.ConfigAssignment name (BS8.unwords entries) | (name, entries) <- steps])
             expected host = foldl' (\acc (name, entries) -> if "extra-" `BS.isPrefixOf` name then acc ++ entries else entries) (map TE.encodeUtf8 (ncSubstituters (Config.defaultNixConfigFor host)))
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genStep) $ \(host, steps) ->
-              resolved host steps QC.=== Right (expected host steps)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "recording assignments one set after another is recording each and combining the records" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,,) <$> QC.listOf genStoreAssignment <*> QC.listOf genStoreAssignment <*> QC.listOf genStoreAssignment) $ \(first, second, third) ->
-              let record = Config.assignedSettings
-               in record (first ++ second) QC.=== record first <> record second
-                    QC..&&. (record first <> record second) <> record third QC.=== record first <> (record second <> record third)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
-      runTestM "what a daemon reads from the overrides makes the same overrides" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.listOf genStoreAssignment) $ \assignments ->
-              let overrides = overridesFrom assignments
-                  reread = overridesFrom [Config.ConfigAssignment name value | (name, value) <- foldMap Map.toAscList overrides]
-               in reread QC.=== overrides
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genStep) $ \(host, steps) ->
+            resolved host steps QC.=== Right (expected host steps),
+      runTestM "recording assignments one set after another is recording each and combining the records" $
+        quickCheckPasses $
+          QC.forAll ((,,) <$> QC.listOf genStoreAssignment <*> QC.listOf genStoreAssignment <*> QC.listOf genStoreAssignment) $ \(first, second, third) ->
+            let record = Config.assignedSettings
+             in record (first ++ second) QC.=== record first <> record second
+                  QC..&&. (record first <> record second) <> record third QC.=== record first <> (record second <> record third),
+      runTestM "what a daemon reads from the overrides makes the same overrides" $
+        quickCheckPasses $
+          QC.forAll (QC.listOf genStoreAssignment) $ \assignments ->
+            let overrides = overridesFrom assignments
+                reread = overridesFrom [Config.ConfigAssignment name value | (name, value) <- foldMap Map.toAscList overrides]
+             in reread QC.=== overrides
     ]
   where
     rejects = ["-1", "1.5", "0x10", "5X", "", "5 6"]

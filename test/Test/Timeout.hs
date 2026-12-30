@@ -68,7 +68,7 @@ import System.FilePath ((</>))
 import qualified System.Info as SI
 import System.Mem (performMajorGC)
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, settled, testLogger, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, settled, testLogger, withTempStore)
 import Test.Proxy (withProxyVariables)
 import qualified Test.QuickCheck as QC
 
@@ -96,17 +96,17 @@ testTransferTimeouts = do
           [Just 300, Just 1, Just 65535, Just 65535, Just 65535, Nothing, Nothing]
           (map (stallLimitSeconds . TransferTimeouts 15) [300, 1, 65535, 65536, fromIntegral (maxBound :: CLong), 0, pastLong]),
       runTestM "with nothing moving, a fresh check allows its limit's seconds and no more" $
-        property $ \(QC.Positive limit) ->
+        quickCheckPasses $ \(QC.Positive limit) ->
           speedCheckAllowance (newSpeedCheck limit) QC.=== toInteger limit * microsPerSecond,
       -- curl's speed is whole bytes over the microseconds between its
       -- records, so a byte a second exactly can measure under one; two a
       -- second never does.
       runTestM "waits of at most half a second that each move a byte never fail the check" $
-        property $ \(QC.Positive limit) waits ->
+        quickCheckPasses $ \(QC.Positive limit) waits ->
           let moved = foldM (\check (QC.Positive micros) -> speedCheckWaited (min micros (microsPerSecond `div` 2)) 1 check) (newSpeedCheck limit) (waits :: [QC.Positive Integer])
            in QC.property (isJust moved),
       runTestM "after any waits, a wait of the allowance with nothing moving fails, and the allowance is within the limit and the window" $
-        property $ \(QC.Positive limit) waits ->
+        quickCheckPasses $ \(QC.Positive limit) waits ->
           case foldM (\check (QC.NonNegative tenths, QC.NonNegative bytes) -> speedCheckWaited (tenths * microsPerSecond `div` 10) bytes check) (newSpeedCheck limit) (waits :: [(QC.NonNegative Integer, QC.NonNegative Int)]) of
             Nothing -> QC.discard
             Just check ->
@@ -117,7 +117,7 @@ testTransferTimeouts = do
                       QC.counterexample "the allowance is within the limit and the window" (allowance <= (toInteger limit + 7) * microsPerSecond)
                     ],
       runTestM "a transfer moving a byte every two seconds fails once its limit has passed" $
-        property $ \limit ->
+        quickCheckPasses $ \limit ->
           let halfSpeed = iterate (>>= speedCheckWaited (2 * microsPerSecond) 1) (Just (newSpeedCheck (QC.getPositive limit)))
               waitsBeforeFailure = length (takeWhile isJust halfSpeed)
            in QC.counterexample (show waitsBeforeFailure) (toInteger waitsBeforeFailure * 2 <= toInteger (QC.getPositive limit :: Word16) + 2),
@@ -695,12 +695,6 @@ drainBody pull = go []
     go held = do
       chunk <- pull
       if BS.null chunk then pure (BS.concat (reverse held)) else go (chunk : held)
-
--- | A property's QuickCheck result as a test's.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | A test this platform does not run, passed and reported as skipped.
 skipping :: String -> IO TestResult

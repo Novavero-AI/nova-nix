@@ -109,7 +109,7 @@ import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, exitedMessage, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable, textLogger, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, exitedMessage, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, quickCheckPasses, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable, textLogger, withTestShell)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -133,12 +133,6 @@ decodeWhole reader input = case Wire.runDecoder reader input of
 wireRefusal :: Text -> Either Text a
 wireRefusal message = Left (T.pack (show (Wire.Malformed message)))
 
--- | A QuickCheck property as a test result.
-codecProperty :: (QC.Testable prop) => prop -> IO TestResult
-codecProperty prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-
 -- | What the store starts an activity for: a build or a check of a
 -- derivation, or a substitution of a path from a cache.
 genActivityStart :: QC.Gen ActivityStart
@@ -157,10 +151,10 @@ testDaemonWire = do
   putStrLn "daemon/wire"
   sequence
     [ runTestM "a word reads back as itself" $
-        codecProperty $ \n ->
+        quickCheckPasses $ \n ->
           decodeWhole Wire.getWord64 (builtBytes (Wire.putNum (n :: Word64))) QC.=== Right n,
       runTestM "a number reads back up to its type's largest value and is refused above it, naming the type as upstream does" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll genWord $ \n ->
             let encoded = builtBytes (Wire.putNum n)
                 bounded :: (Integral a) => Text -> Word64 -> Either Text a
@@ -176,7 +170,7 @@ testDaemonWire = do
       runTest "a negative number is written as its two's complement, which upstream's int64_t read refuses" $
         assertEqual "read" (wireRefusal "serialised integer 18446744073709551615 is too large for type 'l'") (decodeWhole Wire.getInt64 (builtBytes (Wire.putNum (-1 :: Int64)))),
       runTestM "a string reads back as itself, padded with zeros to a multiple of eight" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll genWireBytes $ \bytes ->
             let encoded = builtBytes (Wire.putBytes bytes)
                 padding = BS.drop (8 + BS.length bytes) encoded
@@ -186,7 +180,7 @@ testDaemonWire = do
                     QC.property (BS.length padding < 8 && BS.all (== 0) padding)
                   ],
       runTestM "a string with a byte of its padding set is refused" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll (genWireBytes `QC.suchThat` ((/= 0) . (`mod` 8) . BS.length)) $ \bytes ->
             let encoded = builtBytes (Wire.putBytes bytes)
                 paddingStart = 8 + BS.length bytes
@@ -194,7 +188,7 @@ testDaemonWire = do
                   let corrupted = BS.take at encoded <> BS.singleton byte <> BS.drop (at + 1) encoded
                    in decodeWhole Wire.getBytes corrupted QC.=== wireRefusal "non-zero padding",
       runTestM "a string cut short asks for more input, and fails when the input ends" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll genWireBytes $ \bytes ->
             let encoded = builtBytes (Wire.putBytes bytes)
              in QC.forAll (QC.choose (0, BS.length encoded - 1)) $ \cut ->
@@ -204,11 +198,11 @@ testDaemonWire = do
                         _ -> False
                    in QC.conjoin [QC.property waiting, fmap fst (Wire.runDecoder Wire.getBytes prefix) QC.=== Left Wire.InputEnded],
       runTestM "a list reads back as itself" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll (QC.listOf genWireBytes) $ \items ->
             decodeWhole (Wire.getList Wire.getBytes) (builtBytes (Wire.putList Wire.putBytes items)) QC.=== Right items,
       runTestM "a framed stream reads back as its bytes however its input is split, and stops at the chunk that ends it" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll ((,) <$> QC.listOf genWireBytes <*> genWireBytes) $ \(chunks, after) ->
             let encoded = builtBytes (foldMap Wire.putFrame chunks <> Wire.putFrameEnd) <> after
              in QC.forAll (genSplit encoded) $ \pieces ->
@@ -575,19 +569,19 @@ testDaemonProtocol = do
   putStrLn "daemon/protocol"
   sequence
     [ runTestM "a version number reads back as itself" $
-        codecProperty $ \major minor ->
+        quickCheckPasses $ \major minor ->
           let number = Proto.VersionNumber major minor
            in decodeWhole Proto.getVersionNumber (builtBytes (Proto.putVersionNumber number)) QC.=== Right number,
       runTest "a version number is the major number in the second byte and the minor in the first" $
         assertEqual "1.38" ("\x26\x01\0\0\0\0\0\0" :: BS.ByteString) (builtBytes (Proto.putVersionNumber Proto.latestVersionNumber)),
       runTestM "a feature list reads back as its set" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll (QC.listOf genWireBytes) $ \names ->
             let features = Set.fromList (map Proto.Feature names)
              in decodeWhole Proto.getFeatures (builtBytes (Wire.putList Wire.putBytes names)) QC.=== Right features
                   QC..&&. decodeWhole Proto.getFeatures (builtBytes (Proto.putFeatures features)) QC.=== Right features,
       runTestM "what a daemon tells its client after the handshake reads back as far as each version carries it"
-        $ codecProperty
+        $ quickCheckPasses
         $ roundTripsAtEveryVersion
           (const ((Proto.HandshakeInfo . Just <$> genWireBytes) <*> QC.elements [Nothing, Just Proto.Trusted, Just Proto.NotTrusted]))
           ( \version (Proto.HandshakeInfo daemonVersion trust) ->
@@ -596,7 +590,7 @@ testDaemonProtocol = do
           Proto.getHandshakeInfo
           (\version (Proto.HandshakeInfo daemonVersion trust) -> Proto.putHandshakeInfo version (fromMaybe BS.empty daemonVersion) trust),
       runTestM "a client's obsolete fields are read whole at every version"
-        $ codecProperty
+        $ quickCheckPasses
         $ QC.conjoin [decodeWhole (Proto.getClientObsoleteFields version) (builtBytes (Proto.putClientObsoleteFields version)) QC.=== Right () | version <- gateVersions],
       runTest "a client's CPU affinity, when set, is followed by a number" $
         assertEqual "read" (Right ()) (decodeWhole (Proto.getClientObsoleteFields (protoVersion 14)) (builtBytes (Wire.putNum (1 :: Word64) <> Wire.putNum (7 :: Word64) <> Wire.putBool False))),
@@ -604,7 +598,7 @@ testDaemonProtocol = do
         assertEqual "client" (wireRefusal "protocol mismatch") (decodeWhole Proto.getClientMagic (builtBytes Proto.putServerMagic))
           `andThen` assertEqual "server" (wireRefusal "nix-daemon protocol mismatch from") (decodeWhole Proto.getServerMagic (builtBytes Proto.putClientMagic)),
       runTestM "a store path, a store path or none, and a set of them read back as themselves" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll ((,,) <$> genWireStorePath <*> QC.oneof [pure Nothing, Just <$> genWireStorePath] <*> (Set.fromList <$> QC.listOf genWireStorePath)) $ \(path, optional, paths) ->
             QC.conjoin
               [ decodeWhole (Proto.getStorePath wireStoreDir) (builtBytes (Proto.putStorePath wireStoreDir path)) QC.=== Right path,
@@ -613,7 +607,7 @@ testDaemonProtocol = do
                 decodeWhole (Proto.getStorePathSet wireStoreDir) (builtBytes (Proto.putStorePathSet wireStoreDir paths)) QC.=== Right paths
               ],
       runTestM "a store path spelled with empty, . and .. components reads as the path it names, as upstream's canonPath makes it" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll ((,) <$> genWireStorePath <*> QC.elements ["/nix/store//", "/nix/./store/", "/nix/x/../store/", "//nix/store/", "/../nix/store/"]) $ \(path, prefix) ->
             readStorePath (prefix <> storePathBasename path <> "/") QC.=== Right path,
       runTest "a store path is refused in upstream's words" $
@@ -627,7 +621,7 @@ testDaemonProtocol = do
           `andThen` assertEqual "hash" (wireRefusal "store path basename 'e1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo' contains illegal base-32 character 'e'") (readStorePath "/nix/store/e1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo")
           `andThen` assertEqual "name" (wireRefusal "path 'g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-f$o' is not a valid store path: name 'f$o' contains illegal character '$'") (readStorePath "/nix/store/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-f$o"),
       runTestM "a signature set, a NAR hash and a content address read back as themselves" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll ((,,) <$> genSignatures <*> genNarHash <*> QC.oneof [pure Nothing, Just <$> genContentAddress]) $ \(sigs, narHash, ca) ->
             QC.conjoin
               [ decodeWhole Proto.getSignatureSet (builtBytes (Proto.putSignatureSet sigs)) QC.=== Right sigs,
@@ -667,21 +661,21 @@ testDaemonProtocol = do
           (maybe (Left "no expected value") Right (Proto.contentAddressFromParts (Proto.FixedMethod FlatIngestion) "md5" (BS.replicate 16 0)))
           (decodeWhole Proto.getContentAddress (builtBytes (Wire.putBytes ("fixed:md5:" <> BS8.replicate 22 'A' <> "=\xff")))),
       runTestM "a path's info reads back as far as each version carries it"
-        $ codecProperty
+        $ quickCheckPasses
         $ roundTripsAtEveryVersion
           (const genPathInfo)
           carriedPathInfo
           (Proto.getUnkeyedValidPathInfo wireStoreDir)
           (Proto.putUnkeyedValidPathInfo wireStoreDir),
       runTestM "a path and its info read back as far as each version carries it"
-        $ codecProperty
+        $ quickCheckPasses
         $ roundTripsAtEveryVersion
           (const (Proto.ValidPathInfo <$> genWireStorePath <*> genPathInfo))
           (\version (Proto.ValidPathInfo path info) -> Proto.ValidPathInfo path (carriedPathInfo version info))
           (Proto.getValidPathInfo wireStoreDir)
           (Proto.putValidPathInfo wireStoreDir),
       runTestM "a derived path reads back as far as each version spells it, and one it cannot spell is refused"
-        $ codecProperty
+        $ quickCheckPasses
         $ QC.conjoin
           [ QC.counterexample (show version) $
               QC.forAll genDerivedPath $ \derived ->
@@ -710,7 +704,7 @@ testDaemonProtocol = do
               `andThen` assertEqual "unchecked before 1.30" (Right (Proto.DerivedBuilt (g1w7 "bar.drv") (fromMaybe Proto.AllOutputs (Proto.namedOutputs (Set.fromList [Proto.OutputName "a$", Proto.OutputName "out!x"]))))) (readDerived 29 (bar <> "!a$,,out!x"))
               `andThen` assertEqual "a bare derivation before 1.30" (Right (Proto.DerivedBuilt (g1w7 "bar.drv") Proto.AllOutputs)) (readDerived 29 (bar <> "!,")),
       runTestM "realisations read back with the feature that carries them, and are refused without it"
-        $ codecProperty
+        $ quickCheckPasses
         $ QC.conjoin
           [ QC.counterexample (show version) $
               QC.forAll ((,,) <$> genUnkeyedRealisation <*> (Proto.DrvOutput <$> genWireStorePath <*> genOutputName) <*> QC.oneof [pure Nothing, Just <$> genUnkeyedRealisation]) $ \(unkeyed, output, optional) ->
@@ -739,10 +733,10 @@ testDaemonProtocol = do
           | version <- gateVersions
           ],
       runTestM "a build result reads back as far as each version carries it"
-        $ codecProperty
+        $ quickCheckPasses
         $ roundTripsAtEveryVersion (const genBuildResult) carriedBuildResult (Proto.getBuildResult wireStoreDir) (Proto.putBuildResult wireStoreDir),
       runTestM "a keyed build result reads back as far as each version carries it"
-        $ codecProperty
+        $ quickCheckPasses
         $ QC.conjoin
           [ QC.counterexample (show version) $
               QC.forAll ((,) <$> (genDerivedPath `QC.suchThat` spellable version) <*> genBuildResult) $ \(derived, result) ->
@@ -769,7 +763,7 @@ testDaemonProtocol = do
                 (wireRefusal "Invalid optional tag from remote")
                 (void (decodeWhole (Proto.getBuildResult wireStoreDir (protoVersion 37)) (builtBytes (Wire.putNum (0 :: Word64) <> Wire.putBytes "" <> foldMap Wire.putNum [0, 0, 0, 0 :: Word64] <> Wire.putNum (2 :: Word64))))),
       runTestM "a build mode, a trust flag, a collection's action and its paths read back as themselves"
-        $ codecProperty
+        $ quickCheckPasses
         $ QC.forAll
           ( (,,,)
               <$> QC.elements [Proto.BuildNormal, Proto.BuildRepair, Proto.BuildCheck]
@@ -785,7 +779,7 @@ testDaemonProtocol = do
               decodeWhole (Proto.getGCPaths wireStoreDir) (builtBytes (Proto.putGCPaths wireStoreDir paths)) QC.=== Right paths
             ],
       runTestM "a request reads back, at every version and with every feature, as what the version carries of it, and one it cannot carry is refused in upstream's words" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll (QC.elements requestVersions) $
             \version -> QC.forAll (genRequest version) $ \request ->
               QC.counterexample (show version) $ case Ops.putRequest wireStoreDir version request of
@@ -811,11 +805,11 @@ testDaemonProtocol = do
                     `andThen` assertEqual "POSIX" (refused "/home/user/result") (rootedLink "/home/user/result")
                     `andThen` assertEqual "no UTF-8 reading" (refused "C:\\\xff") (rootedLink "C:\\\xff"),
       runTestM "a client's settings read back as themselves" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll genClientSettings $ \settings ->
             decodeWhole Ops.getClientSettings (builtBytes (Ops.putClientSettings settings)) QC.=== Right settings,
       runTestM "what realising paths would take, a collection's result, a derivation's outputs and the roots read back as themselves" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll ((,,,) <$> genMissing <*> genGCResult <*> genOutputMap <*> genRoots) $ \(missing, collected, outputs, roots) ->
             QC.conjoin
               [ decodeWhole (Proto.getMissing wireStoreDir) (builtBytes (Proto.putMissing wireStoreDir missing)) QC.=== Right missing,
@@ -824,7 +818,7 @@ testDaemonProtocol = do
                 decodeWhole (Proto.getRoots wireStoreDir) (builtBytes (Proto.putRoots wireStoreDir roots)) QC.=== Right roots
               ],
       runTestM "build results with the paths they answer read back as far as each version carries them"
-        $ codecProperty
+        $ quickCheckPasses
         $ QC.conjoin
           [ QC.counterexample (show version) $
               QC.forAll (QC.resize 3 (QC.listOf (Proto.KeyedBuildResult <$> (genDerivedPath `QC.suchThat` spellable version) <*> genBuildResult))) $ \results ->
@@ -835,7 +829,7 @@ testDaemonProtocol = do
           | version <- gateVersions
           ],
       runTestM "a daemon's message to its client reads back as far as each version carries it"
-        $ codecProperty
+        $ quickCheckPasses
         $ roundTripsAtEveryVersion (const genStderrMessage) carriedStderrMessage Proto.getStderrMessage Proto.putStderrMessage,
       runTest "a daemon's messages, its errors and a collection's paths are laid out as upstream writes them" $
         let word = Wire.putNum :: Word64 -> BB.Builder
@@ -1897,7 +1891,7 @@ testDaemonServer = do
         assertSession Proto.Trusted 40 (startingStore fx) [reqPath 1 fooPath] (msgLast <> le64 1) Conn.ClientClosed (const Pass)
           `andThen` assertSession Proto.NotTrusted 37 (startingStore fx) [reqPath 1 fooPath] (msgLast <> le64 1) Conn.ClientClosed (const Pass),
       runTestM "however a client's bytes are split into reads, the daemon writes the same bytes, and each reply reads back as what the store answered" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll genQuerySession $ \(known, queries) ->
             let input = clientHello 38 <> foldMap queryBytes queries
                 fake = Fake known [] [] Nothing Nothing
@@ -2102,13 +2096,13 @@ testDaemonAuth = do
                   `andThen` assertEqual "any other client trusts its own account too" True (Auth.trustsPipeOwner other other)
           _ -> Fail "the tests' SIDs do not read as SIDs",
       runTestM "a client trusts a pipe's owner exactly when it is its own account, among the accounts of users" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll genUserSidText $ \(clientText, ownerText) ->
             case (sidFromText clientText, sidFromText ownerText) of
               (Just client, Just owner) -> Auth.trustsPipeOwner client owner QC.=== (client == owner) QC..&&. Auth.trustsPipeOwner client client QC.=== True
               _ -> QC.counterexample "a generated SID does not read as one" False,
       runTestM "a service's SID reads as a SID of five subauthorities after S-1-5-80, whatever its name" $
-        codecProperty $
+        quickCheckPasses $
           QC.forAll (QC.listOf1 (QC.elements (['A' .. 'Z'] <> ['a' .. 'z'] <> ['0' .. '9'] <> "-_"))) $ \name ->
             case T.splitOn "-" (sidText (serviceSid (T.pack name))) of
               "S" : "1" : "5" : "80" : rest -> QC.counterexample (show rest) (length rest == 5)
@@ -2411,7 +2405,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
               Ops.storeActivity defaultStoreDir (Proto.ActivityId 8) Proto.noParentActivity (Checking builtDrvPath)
             ],
         runTestM "the activity a store starts reads back from what the daemon sends of it" $
-          codecProperty $
+          quickCheckPasses $
             QC.forAll ((,) <$> genActivityStart <*> QC.arbitrary) $ \(start, number) ->
               Ops.activityStart defaultStoreDir (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) Proto.noParentActivity start) QC.=== Just start,
         runTest "an upstream daemon's build on a machine reads as one there, and a repair as a build, and an activity of another kind, or that names nothing the store holds, reads as none" $
@@ -2553,7 +2547,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
                   (TransferTimeouts 3 300, ["warning: ignoring the client-specified setting 'stalled-download-timeout', because it is a restricted setting and you are not a trusted user\n"])
                   (timeoutsFor Proto.NotTrusted),
         runTestM "for any machine count, 0 and nothing give it and a positive count is the build's" $
-          codecProperty $ \machine (QC.Positive count) ->
+          quickCheckPasses $ \machine (QC.Positive count) ->
             let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} OpeningsPerRun defaultNixConfig {ncCores = cores} defaultStoreDir)
              in QC.conjoin [buildCores Nothing QC.=== machine, buildCores (Just 0) QC.=== machine, buildCores (Just count) QC.=== count],
         runTest "a client's cores of 0 replaces the daemon's own count, so a build takes the machine's default as upstream's does, and a count it sends is the build's" $

@@ -23,9 +23,6 @@ module Test.Archive
     longLink,
     paxBytes,
     endMark,
-
-    -- * Properties
-    property,
   )
 where
 
@@ -70,15 +67,9 @@ import Numeric (showOct)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOIn, evalNixIOStore, fetchedStorePath, fileUrlOf, forceRemoveIfExists, runTest, runTestM, testSessionStore, textLogger, whileUnreadable, withEnvVar)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOIn, evalNixIOStore, fetchedStorePath, fileUrlOf, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, testSessionStore, textLogger, whileUnreadable, withEnvVar)
 import qualified Test.QuickCheck as QC
 import Test.Zip (deflated, directoryMember, gitArchive, stored, withMode, zipOf)
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Driving the reader over bytes in memory
@@ -629,12 +620,12 @@ testArchiveProperties :: IO [Bool]
 testArchiveProperties = do
   putStrLn "fetch/archive-properties"
   unpacks <-
-    property $
+    quickCheckPasses $
       QC.forAll (genTree 2) $ \tree ->
         QC.forAll (QC.listOf1 (QC.choose (1, 2000))) $ \sizes ->
           let archive = BL.toStrict (archiveOf (entriesOf tree))
            in snd (unpackChunks (chunked sizes archive)) == Right (dereferenceSingleton tree)
-  pieces <- property (QC.forAll (genTree 2) (\tree -> narOfPieces tree == NAR.serialise (narEntryOf tree)))
+  pieces <- quickCheckPasses (QC.forAll (genTree 2) (\tree -> narOfPieces tree == NAR.serialise (narEntryOf tree)))
   let largeRun = dir [(BC.pack (show index), TreeSymlink "t") | index <- [1 .. largeRunEntries]]
   joined <- timeout largeRunMicroseconds (evaluate (case narPieces (fromIntegral . BS.length) largeRun of [NarBytes bytes] -> BS.length bytes; other -> negate (length other)))
   sequence

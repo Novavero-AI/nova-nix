@@ -72,7 +72,7 @@ import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hPutStrLn, stderr)
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, censusStoreHash, compiledBindings, decodeFormals, evalNix, evalNixIO, inTestSession, runTest, runTestM, setLayerRhsMax, setMaxLayers, sitesAdded, testOrigin, testPos, testVar)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, censusStoreHash, compiledBindings, decodeFormals, evalNix, evalNixIO, inTestSession, quickCheckPasses, runTest, runTestM, setLayerRhsMax, setMaxLayers, sitesAdded, testOrigin, testPos, testVar)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -668,9 +668,6 @@ testCAttrSet = do
   where
     -- A new cell per call, so a lookup's answer identifies the entry it found.
     textCell text = unThunk <$> evaluated (mkStr text)
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     entryPositions set = Map.fromList . map (\(name, PosIdx pos, _) -> (name, pos)) <$> walkedEntries set
     genValuedInserts pool values = QC.listOf ((,,) <$> QC.elements pool <*> (PosIdx <$> QC.arbitrary) <*> QC.elements values)
     buildValued inserts = do
@@ -842,9 +839,6 @@ testCThunk = do
     pendingEnv = case emptyEnv of Env envPtr -> castPtr envPtr
     takenArgument (Left n) = pure (ArgForced (VInt n))
     takenArgument (Right n) = ArgDeferred . Thunk <$> cthunkNewComputedInt n
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | A builtin and the arguments a partial application of it holds: each
 -- an integer taken forced ('Left') or held in a cell of its own
@@ -1267,9 +1261,6 @@ testBytecodeTags = do
       NamedBinding _ (DynamicKey _) _ -> 0
       Inherit {} -> 1
       InheritFrom _ inherited -> length inherited
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     genName = QC.elements ["a", "b", "x", "self", "args"]
     genChild =
       QC.oneof
@@ -1923,8 +1914,7 @@ testBytecodeCompile = do
             property =
               QC.forAll (SrcPos <$> genOrigin <*> genCoordinate <*> genCoordinate) $ \pos ->
                 QC.ioProperty (recordPos recorder pos >>= lookupPos <&> (QC.=== expected pos))
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        quickCheckPasses property,
       -- Upstream's Pos::print with its origin (position.cc) writes a file
       -- by its path, standard input as stdin in guillemets and other text
       -- with no file as string in guillemets, then the line and the

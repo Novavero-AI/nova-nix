@@ -43,7 +43,7 @@ import qualified Nix.Pc.State as Pc
 import Nix.Profile.Generation (Changes (..), EpochSeconds (..), GenerationNumber (..))
 import Nix.Store.Path (StoreDir (..), storePathBasename, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickCheckPassesOver, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 testPcRun :: IO [Bool]
@@ -600,9 +600,7 @@ contentHash = ContentHash . sha256Hex
 -- | A property as a test's result, over enough cases for the rarer meetings
 -- of two changes.
 holds :: QC.Property -> IO TestResult
-holds property = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = cases} property
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+holds = quickCheckPassesOver cases
   where
     cases = 400
 

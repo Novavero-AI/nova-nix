@@ -31,7 +31,7 @@ import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFil
 import Nix.Store.Path.Internal (StorePath (..))
 import System.Exit (ExitCode (..))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, genJson, pureDepGraph, runTest, runTestM, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, genJson, pureDepGraph, quickCheckPasses, runTest, runTestM, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1054,24 +1054,22 @@ testRealise = do
          in assertEqual "closure" Realise.ClosureReferenceFailed (evalState (Realise.substituteClosure fakeSubst [helloOut]) world)
               `andThen` assertEqual "realise" (Left (Realise.SubstitutesFailed helloDrv), []) (stopped, realiseWork events)
               `andThen` assertEqual "under fallback" (Right (), [EvBuilt "hello-out"]) (fallenBack, realiseWork fallbackEvents),
-      runTestM "a closure lands exactly when all of it is cached, and stays closed" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genClosureCase $ \(references, absent) ->
-              let paths = Map.keys references
-                  root = maximum (0 : paths)
-                  closure seen node
-                    | Set.member node seen = seen
-                    | otherwise = foldl closure (Set.insert node seen) (Map.findWithDefault [] node references)
-                  path = fakePath . ("p" <>) . T.pack . show
-                  cache = Map.fromList [(path node, map path refs) | (node, refs) <- Map.toList references, node `notElem` absent]
-                  (outcome, final) =
-                    runState (Realise.substituteClosure fakeSubst [path root]) (fakeWorld [] []) {fwCache = cache}
-                  valid = fwValid final
-                  closed = all (\sp -> all (`Set.member` valid) (Map.findWithDefault [] sp cache)) valid
-                  wholeOnCache = all (`notElem` absent) (closure Set.empty root)
-               in (outcome == Realise.ClosureComplete, closed) QC.=== (wholeOnCache, True)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a closure lands exactly when all of it is cached, and stays closed" $
+        quickCheckPasses $
+          QC.forAll genClosureCase $ \(references, absent) ->
+            let paths = Map.keys references
+                root = maximum (0 : paths)
+                closure seen node
+                  | Set.member node seen = seen
+                  | otherwise = foldl closure (Set.insert node seen) (Map.findWithDefault [] node references)
+                path = fakePath . ("p" <>) . T.pack . show
+                cache = Map.fromList [(path node, map path refs) | (node, refs) <- Map.toList references, node `notElem` absent]
+                (outcome, final) =
+                  runState (Realise.substituteClosure fakeSubst [path root]) (fakeWorld [] []) {fwCache = cache}
+                valid = fwValid final
+                closed = all (\sp -> all (`Set.member` valid) (Map.findWithDefault [] sp cache)) valid
+                wholeOnCache = all (`notElem` absent) (closure Set.empty root)
+             in (outcome == Realise.ClosureComplete, closed) QC.=== (wholeOnCache, True),
       runTest "valid outputs need no cache at all" $
         let (result, events, _) =
               runRealise Set.empty [fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])], fakeNode "gcc" ["gcc-out"] []] [] ["hello-out"] "hello"
@@ -1482,20 +1480,20 @@ testRealise = do
          in assertEqual "requests" (Left (Realise.FailedWith refusal), []) (requested, realiseWork events)
               `andThen` assertEqual "check" (Left refusal) checked,
       runTestM "in the environment only 1 allows substitutes" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.oneof [pure "1", BS.pack <$> QC.listOf QC.arbitrary]) $ \value ->
             heeding (Map.singleton "allowSubstitutes" value)
               QC.=== Right (if value == "1" then Realise.MaySubstitute else Realise.MustBuild),
       runTestM "always-allow-substitutes allows a derivation whatever the options its attributes give" $
-        property $
+        quickCheckPasses $
           QC.forAll genAttributes $ \attrs ->
             all ((== Realise.MaySubstitute) . Realise.substitutesAllowed Realise.AlwaysAllowSubstitutes) (Options.derivationOptions attrs),
       runTestM "substitute = false forbids a derivation whatever the options its attributes give" $
-        property $
+        quickCheckPasses $
           QC.forAll genAttributes $ \attrs ->
             all ((== Realise.MustBuild) . Realise.substitutesAllowed Realise.NoSubstitutes) (Options.derivationOptions attrs),
       runTestM "a structured allowSubstitutes is read when it is a Boolean and refused naming its type otherwise" $
-        property $
+        quickCheckPasses $
           QC.forAll (genJson 2) $ \value ->
             Options.derivationOptions (Options.AttrsInJson (JsonObject (Map.singleton "allowSubstitutes" value)))
               QC.=== case value of
@@ -2086,14 +2084,14 @@ testRealise = do
       -- caches, valid sets and faults, with each class of case it speaks
       -- about held to a share of the cases generated.
       runTestM "a check builds the root again only once it and its inputs are valid, and never otherwise" $
-        property (QC.checkCoverage (QC.forAll genCheckCase checkLaw)),
+        quickCheckPasses (QC.checkCoverage (QC.forAll genCheckCase checkLaw)),
       -- 'realiseLaw', over the same graphs, where an input is asked for
       -- some of its outputs.
       runTestM "a build waits for the outputs it wants of its inputs and leaves the root's outputs valid" $
-        property (QC.checkCoverage (QC.forAll genCheckCase realiseLaw)),
+        quickCheckPasses (QC.checkCoverage (QC.forAll genCheckCase realiseLaw)),
       -- 'loneRequestLaw', over the same graphs.
       runTestM "a request for every output of the root realises it as a build of the root does" $
-        property (QC.checkCoverage (QC.forAll genCheckCase loneRequestLaw)),
+        quickCheckPasses (QC.checkCoverage (QC.forAll genCheckCase loneRequestLaw)),
       runTest "the caches are asked once about all that a generation wants, a derivation's outputs among it, and never again about a path" $
         let cache = fakeCache [("lib-out", []), ("a-out", ["c-out", "d-out"]), ("c-out", []), ("d-out", ["c-out", "e-out"]), ("e-out", [])]
             top = (DepGraph.dnDerivation (snd (fakeNode "top" ["top-out", "top-dev"] []))) {drvInputDrvs = Map.singleton (fakePath "lib.drv") ["lib-out"]}
@@ -2111,7 +2109,7 @@ testRealise = do
               (isRight planned, map (map spName) (reverse calls)),
       -- 'planLaw', over the same graphs.
       runTestM "what realising would take is what looking at one path after another finds, or the first failure of the paths asked about" $
-        property (QC.checkCoverage (QC.forAll genCheckCase planLaw))
+        quickCheckPasses (QC.checkCoverage (QC.forAll genCheckCase planLaw))
     ]
   where
     forbidding = Map.singleton "allowSubstitutes" ""
@@ -2196,10 +2194,6 @@ testRealise = do
           Options.AttrsInJson . JsonObject . Map.singleton "allowSubstitutes" <$> genJson 2,
           Options.AttrsInEnvironment . maybe Map.empty (Map.singleton "allowSubstitutes" . BS.pack) <$> QC.arbitrary
         ]
-    property :: (QC.Testable prop) => prop -> IO TestResult
-    property prop = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Tests: DependencyGraph (Phase 3, Batch 5)

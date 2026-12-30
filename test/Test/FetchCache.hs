@@ -38,14 +38,8 @@ import System.FilePath (normalise, splitDirectories, takeDirectory, (</>))
 import System.IO (IOMode (WriteMode), withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
-import Test.Harness (TestResult (..), assertEqual, forceRemoveIfExists, runTest, runTestM, testEvalState, textLogger, withEnvVar)
+import Test.Harness (TestResult (..), assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM, testEvalState, textLogger, withEnvVar)
 import qualified Test.QuickCheck as QC
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | An entry of any time, validator and digest the format holds.
 genEntry :: QC.Gen Entry
@@ -94,17 +88,17 @@ testFetchCacheExpiry = do
           "unwrapped"
           [False, True]
           [entryExpired maxBound maxBound (storedAt maxBound), entryExpired maxBound maxBound (storedAt minBound)],
-      runTestM "a ttl of 0 expires every entry" . property $
+      runTestM "a ttl of 0 expires every entry" . quickCheckPasses $
         QC.forAll ((,) <$> genEntry <*> QC.arbitrary) $
           \(entry, now) -> entryExpired 0 now entry,
-      runTestM "an entry is fresh at the age of its ttl and expired a second later" . property $
+      runTestM "an entry is fresh at the age of its ttl and expired a second later" . quickCheckPasses $
         QC.forAll ((,,) <$> genTime <*> QC.choose (1, 100000) <*> genEntry) $ \(time, ttl, entry) ->
           let stored = entry {entryTime = time}
            in not (entryExpired ttl (time + fromIntegral ttl) stored) && entryExpired ttl (time + fromIntegral ttl + 1) stored,
-      runTestM "an entry expired at a time is expired at every later one" . property $
+      runTestM "an entry expired at a time is expired at every later one" . quickCheckPasses $
         QC.forAll ((,,,) <$> genEntry <*> genTtl <*> genTime <*> QC.choose (0, 4000000000)) $ \(entry, ttl, now, later) ->
           not (entryExpired ttl now entry) || entryExpired ttl (now + later) entry,
-      runTestM "an entry expired under a longer ttl is expired under a shorter one" . property $
+      runTestM "an entry expired under a longer ttl is expired under a shorter one" . quickCheckPasses $
         QC.forAll ((,,,) <$> genEntry <*> genTtl <*> genTtl <*> genTime) $ \(entry, first, second, now) ->
           let (shorter, longer) = (min first second, max first second)
            in not (entryExpired longer now entry) || entryExpired shorter now entry,
@@ -134,12 +128,12 @@ testFetchCacheEntries = do
       -- A file as 'encodeEntry' writes one, whose validator line is given.
       withValidatorLine line = BS8.unlines ["nova-nix-download-cache 1", "1700000000", hexOf (BS.replicate 32 7), line]
   sequence
-    [ runTestM "an entry is decoded as it was encoded" . property $
+    [ runTestM "an entry is decoded as it was encoded" . quickCheckPasses $
         QC.forAll genEntry $
           \held -> decodeEntry (encodeEntry held) == Just held,
-      runTestM "a file that is an entry with one thing wrong with it is none" . property $
+      runTestM "a file that is an entry with one thing wrong with it is none" . quickCheckPasses $
         QC.forAll (genEntry >>= genNearMiss) (isNothing . decodeEntry),
-      runTestM "a file that is cut short is none" . property $
+      runTestM "a file that is cut short is none" . quickCheckPasses $
         QC.forAll genEntry $ \held ->
           let whole = encodeEntry held
            in all (\cut -> isNothing (decodeEntry (BS.take cut whole))) [0 .. BS.length whole - 1],
@@ -147,7 +141,7 @@ testFetchCacheEntries = do
         assertEqual "validator" (Just entry) (decodeEntry (withValidatorLine (hexOf "\"abc\""))),
       runTest "a file whose validator holds a line break is none" $
         assertEqual "validator" [Nothing, Nothing] [decodeEntry (withValidatorLine (hexOf "a\nb")), decodeEntry (withValidatorLine (hexOf "a\rb"))],
-      runTestM "a validator is bytes with no line break, and is its bytes" . property $
+      runTestM "a validator is bytes with no line break, and is its bytes" . quickCheckPasses $
         QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) $ \bytes ->
           let broken = BS.null bytes || BS.any (`elem` [10, 13]) bytes
            in case etagFromBytes bytes of
@@ -159,7 +153,7 @@ testFetchCacheEntries = do
         assertEqual "magic" Nothing (decodeEntry (BS.drop 1 (encodeEntry entry))),
       runTest "a digest of another length is none" $
         assertEqual "digest" Nothing (decodeEntry (encodeEntry entry {entryDigest = BS.replicate 31 7})),
-      runTestM "keys that differ in a part are named differently" . property $
+      runTestM "keys that differ in a part are named differently" . quickCheckPasses $
         QC.forAll ((,) <$> genKey <*> genKey) $
           \(left, right) -> (left == right) == (keyFileName left == keyFileName right),
       runTest "a key's file name is a fixed-length name of lowercase hex digits" $

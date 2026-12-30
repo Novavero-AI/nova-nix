@@ -31,7 +31,7 @@ import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import qualified System.Info as SI
 import Test.Daemon (withSocketDaemon)
-import Test.Harness (TestResult (..), allFailures, assertEqual, forceRemoveIfExists, runTest, runTestM)
+import Test.Harness (TestResult (..), allFailures, assertEqual, forceRemoveIfExists, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 #if defined(mingw32_HOST_OS)
@@ -212,15 +212,11 @@ testStoreChoice = do
       runTestM "the store setting a daemon is sent reads back as itself, so sending it again changes nothing" $
         if SI.os == "mingw32"
           then pure Pass
-          else do
-            result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll absolutePath renderedSettingIsStable)
-            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+          else quickCheckPasses (QC.forAll absolutePath renderedSettingIsStable),
       runTestM "a unix:// path read back from the name a store is given is the path" $
         if SI.os == "mingw32"
           then pure Pass
-          else do
-            result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll absolutePath namedPathRoundTrips)
-            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+          else quickCheckPasses (QC.forAll absolutePath namedPathRoundTrips)
     ]
   where
     posix = parseStoreTargetOn PosixPaths

@@ -68,7 +68,7 @@ import Nix.Store.Access
   )
 import Numeric (showHex)
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -196,12 +196,12 @@ testDevices = do
             `andThen` assertEqual "an unreadable entry" False (holdsCapabilityEntry (listed [UnknownEntry 0x11 0]))
             `andThen` assertEqual "a null list" False (holdsCapabilityEntry (DirSecurity Nothing Nothing)),
       runTestM "an entry for the capability with the device's mask, after entries for accounts that are not the two, grants the access that list lacked, whatever the entries are" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.elements allDevices) $ \device -> QC.forAll (QC.listOf genBystander) $ \entries ->
             let mask = deviceMask device
              in not (grantsAccess mask (listed entries)) QC..&&. grantsAccess mask (listed (entries <> [AllowEntry 0 mask storeCapability])),
       runTestM "the rights of the two accounts are a union: the access is granted where the rights the capability and the group hold together cover it, and not where one right is missing from both" $
-        property $
+        quickCheckPasses $
           QC.forAll (QC.elements allDevices) $ \device -> QC.forAll (QC.choose (0, maxBound)) $ \portion ->
             let mask = deviceMask device
                 capabilityPart = mask .&. portion
@@ -245,12 +245,6 @@ stepOf kind device = kind .|. ((fromIntegral (fromEnum device) + 1) `shiftL` byt
 -- | The bits of a byte.
 byteBits :: Int
 byteBits = 8
-
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | What ensuring the access reads and starts, from a script: the answers
 -- each read of the lists gives in turn, and what a start of the service
@@ -421,7 +415,7 @@ testDevicesIO = do
           runTestM "the SID the C derives from the capability's name is nova-nix's store capability" $
             assertEqual "the bytes" (Right (sidBytes storeCapability)) <$> capabilityBytes,
           runTestM "the C and the Haskell decide alike whether a list grants a container each device's access, over generated lists" $
-            property (QC.forAll (QC.resize 7 (QC.listOf genSpec)) (QC.ioProperty . agree)),
+            quickCheckPasses (QC.forAll (QC.resize 7 (QC.listOf genSpec)) (QC.ioProperty . agree)),
           runTestM "a null list grants, and a list of entries of a layout the C does not read counts as one that names either account, where the Haskell reads their accounts" $ do
             nulled <- decisionOf BS.empty (deviceMask NullDevice)
             let grantEntry = specBytes (Spec 0 0 (deviceMask NullDevice) allRestrictedPackages)

@@ -647,6 +647,8 @@ import Test.Harness
     positionJson,
     positionsFile,
     purePolicy,
+    quickCheckPasses,
+    quickCheckPassesOver,
     removeIfExists,
     repeatedMarker,
     restrictedPolicy,
@@ -1124,11 +1126,9 @@ testEvalComparison = do
           "eq-drv-outpath-first"
           "{ type = \"derivation\"; outPath = \"/a\"; x = throw \"x\"; } == { type = \"derivation\"; outPath = \"/a\"; }"
           (VBool True),
-      runTestM "== on two sets answers as a comparison of their names, then their values by name, whenever both answer" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genSetPair setEqualityAgrees
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "== on two sets answers as a comparison of their names, then their values by name, whenever both answer"
+        $ quickCheckPasses
+        $ QC.forAll genSetPair setEqualityAgrees
     ]
   where
     -- Two sets over a pool of names new to each case, so the left set's
@@ -1876,9 +1876,6 @@ testSharedEmptySet = do
         pure (assertEqual "size and keys" (0, []) (size, keys))
     ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     -- Each side's values are its own integer, so a merged entry shows
     -- which side it came from.
     operandSet :: Int64 -> UpdateOperand -> IO AttrSet
@@ -1928,9 +1925,6 @@ testValuePrinter = do
       -- A function a dynamic attribute binds under a, then under b, and
       -- printed through a's set.
       renamedLater = "let mk = n: { ${n} = x: x; }; a = mk \"a\"; b = mk \"b\"; in builtins.seq a.a (builtins.seq b.b (builtins.toString a.a))"
-      quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
   sequence
     [ -- Values print as upstream's printValue prints them under
       -- errorPrintOptions (print.cc and print-options.hh at 2.24.9), each
@@ -2198,13 +2192,11 @@ testValuePrinter = do
       -- upstream's default options.
       runTestM "a float prints in full as trace prints it" $
         assertEqual "print-full-float" "1.23457e+06" <$> printValue PrintInFull (VFloat 1234567.0),
-      runTestM "a string printed in full reads back as itself" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genEscapable $ \text -> QC.ioProperty $ do
-              printed <- printValue PrintInFull (mkStr text)
-              pure (evalNix printed QC.=== Right (mkStr text))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "a string printed in full reads back as itself" $
+        quickCheckPasses $
+          QC.forAll genEscapable $ \text -> QC.ioProperty $ do
+            printed <- printValue PrintInFull (mkStr text)
+            pure (evalNix printed QC.=== Right (mkStr text))
     ]
 
 -- | Text built from what the string printer escapes (quotes, backslashes,
@@ -2403,9 +2395,6 @@ testResultPrinter = do
     readsBack printed expected = case TE.decodeUtf8' printed of
       Left _ -> QC.counterexample "the printed bytes are not UTF-8" False
       Right source -> evalNix source QC.=== Right expected
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     -- Upstream unary minus is 0 - x, so -0.0 written as a literal is
     -- positive zero there; fromJSON yields a negative one.
     floatCases =
@@ -3100,9 +3089,6 @@ testCensus = do
       Just (n, rest) | BS.null rest -> Just n
       _ -> Nothing
     lists reach = fromMaybe 0 (figuresCount (kindLists reach))
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     sampleCensus =
       Census
         { censusAllocated = (pure (Figures (Just 3) 48)) {kindEnvs = Figures Nothing 96},
@@ -3678,9 +3664,6 @@ testUpdateChains = do
               QC.=== (Right (VBool True), printedModel, printedModel)
     ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     genChain = QC.chooseInt (1, 12) >>= \n -> QC.vectorOf n genOperand
     genOperand = QC.chooseInt (0, 20) >>= \size -> Map.fromList <$> QC.vectorOf size ((,) <$> QC.elements chainNames <*> QC.chooseInt (0, 9))
     chainNames = [T.pack ("p" <> show i) | i <- [0 .. 23 :: Int]]
@@ -3982,9 +3965,6 @@ testAllocSites = do
         []
     ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     sitesTest name source envs sets =
       runTestM name $ do
         tmpBase <- getTemporaryDirectory
@@ -4207,10 +4187,6 @@ testEnvLayout = do
         held <- envWithScopesRaw closure
         pure (assertEqual "with-scopes" seen held)
     ]
-  where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | A pending thunk holds the C pointer of the env its code runs in, and a
 -- recursive frame (a @let@, a @rec@ set, a formals set) is built before
@@ -4338,9 +4314,6 @@ testFrameKnots = do
             ]
             (EApp (testVar "toString") (EList [testVar "a", testVar "c"]))
             NoCaptureInfo
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     genSlotRead = QC.resize 6 ((,,) <$> QC.listOf QC.arbitrary <*> QC.arbitrary <*> QC.listOf QC.arbitrary)
     -- Bindings come out in dependency order, each naming only bindings
     -- before it there, so no binding depends on itself; their declaration
@@ -4449,21 +4422,19 @@ testEvalLists = do
         assertEvalError "length-int" "builtins.length 1" "expected a list but found an integer: 1",
       runTest "length of null" $
         assertEvalError "length-null" "builtins.length null" "expected a list but found null: null",
-      runTestM "drop and index on a C list agree with the materialized list" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genCase $ \(values, drops, index) ->
-              QC.ioProperty $ do
-                ptrs <- mapM cthunkNewComputedInt values
-                initial <- clistFromThunks ptrs
-                dropped <- foldM (flip clistDrop) initial drops
-                observed <- (,,) <$> clistThunks dropped <*> clistLen dropped <*> clistIndex dropped index
-                let model = foldl' (flip drop) ptrs drops
-                    modelAt i
-                      | i < 0 = Nothing
-                      | otherwise = listToMaybe (drop i model)
-                pure (observed QC.=== (model, length model, modelAt index))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "drop and index on a C list agree with the materialized list" $
+        quickCheckPasses $
+          QC.forAll genCase $ \(values, drops, index) ->
+            QC.ioProperty $ do
+              ptrs <- mapM cthunkNewComputedInt values
+              initial <- clistFromThunks ptrs
+              dropped <- foldM (flip clistDrop) initial drops
+              observed <- (,,) <$> clistThunks dropped <*> clistLen dropped <*> clistIndex dropped index
+              let model = foldl' (flip drop) ptrs drops
+                  modelAt i
+                    | i < 0 = Nothing
+                    | otherwise = listToMaybe (drop i model)
+              pure (observed QC.=== (model, length model, modelAt index))
     ]
   where
     -- Short lists and a few drops, so the drops and the index land on
@@ -4720,9 +4691,6 @@ testListCoercion = do
   putStrLn "eval/list-coercion"
   let joins label source expected = runTest label (assertEval label ("builtins.toString " <> source) (mkStr expected))
       bytes = BS.pack <$> QC.listOf QC.arbitrary
-      quickCheckPasses property = do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
   sequence
     [ joins "elements are joined with spaces" "[ 1 \"a\" 2 ]" "1 a 2",
       joins "an empty list element takes no space after it" "[ [ ] 1 ]" "1",
@@ -5644,20 +5612,14 @@ testBatch4 = do
             ("", "", "")
           ],
       runTestM "parseDrvName rejoins to its input, splitting at no earlier dash than the first a non-letter follows" $
-        propertyResult (QC.forAll genDrvNameInput parseDrvNameLaws),
+        quickCheckPasses (QC.forAll genDrvNameInput parseDrvNameLaws),
       runTestM "a profile names an element by the name parseDrvName gives its path's name" $
-        propertyResult $
+        quickCheckPasses $
           QC.forAll genDrvNameInput $ \input ->
             fmap fst (parsedDrvName input) QC.=== Right (TE.encodeUtf8 (Manifest.drvNameName input))
     ]
   where
     quoted text = "\"" <> text <> "\""
-
--- | Run a property quietly, its report as the failure.
-propertyResult :: (QC.Testable prop) => prop -> IO TestResult
-propertyResult prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | Derivation-name-like text over what a split reads: letters of both
 -- cases, digits, separators, dashes weighted to appear often, and a
@@ -10784,14 +10746,6 @@ testUpstreamConformance = do
           QC.forAll (QC.elements [minBound .. maxBound] >>= \host -> (,) host <$> genRootedPathText host) $ \(host, path) ->
             joinComponents host (pathComponents host path) QC.=== canonPathValueOn host path
     ]
-  where
-    quickCheckPasses :: (QC.Testable prop) => prop -> IO TestResult
-    quickCheckPasses = quickCheckPassesOver (QC.maxSuccess QC.stdArgs)
-    -- The same over the number of inputs given.
-    quickCheckPassesOver :: (QC.Testable prop) => Int -> prop -> IO TestResult
-    quickCheckPassesOver tries property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = tries} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | Rooted path text, as a path value is, on a host: led by a separator,
 -- or on Windows by a drive and its root and spelled with a backslash
@@ -11294,11 +11248,10 @@ testFromTOML = do
           ],
       runTest "a refusal says its line" $
         assertEqual "message" (Left "line 3: expected a value") (parseTOML "a = 1\n\nb = @\n"),
-      runTestM "a document is read back as what it was written from" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 1000} $
+      runTestM "a document is read back as what it was written from" $
+        quickCheckPassesOver 1000 $
           QC.forAll genTomlDocument $ \(expected, written) ->
             QC.counterexample (show written) (parseTOML written QC.=== Right expected)
-        pure $ if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))
     ]
   where
     tomlReads document expected = assertEqual document (Right expected) (parseTOML document)
@@ -13191,8 +13144,7 @@ testForgeRules = do
                       -- A percent sign of a GitLab owner's is its own escape.
                       readBack gitLab {Forge.frOwner = plain, Forge.frName = repo} QC.=== Just [plain <> "/" <> repo]
                     ]
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll ((,) <$> name <*> name) holds)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        quickCheckPasses (QC.forAll ((,) <$> name <*> name) holds),
       runTest "the commit a ref names is asked of GitHub and GitLab in one page, and of SourceHut in its list of refs, after its HEAD where the ref is HEAD" $
         assertEqual
           "commits and pages"
@@ -13362,11 +13314,10 @@ testGitSubmoduleRules = do
         let segment = QC.elements [".", "..", "a", "b.git", ""]
             relative = (<>) <$> QC.elements ["./", "../"] <*> (BS.intercalate "/" <$> QC.listOf segment)
             base = (<>) <$> QC.elements ["https://h/", "file:///", "/", "C:/", "ssh://git@h/"] <*> (BS.intercalate "/" <$> QC.listOf (QC.elements ["x", "y", "z.git"]))
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+        quickCheckPasses $
           QC.forAll ((,) <$> base <*> relative) $ \(from, url) -> case Submodule.submoduleUrl (Just from) url of
             Nothing -> QC.property True
-            Just followed -> QC.counterexample (show followed) (not (any (`elem` [".", ".."]) (BS8.split '/' followed)))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+            Just followed -> QC.counterexample (show followed) (not (any (`elem` [".", ".."]) (BS8.split '/' followed))),
       runTest "a submodule's URL is followed from its repository's where it is relative, and stands as it is where it is not" $
         assertEqual
           "URLs"
@@ -14789,26 +14740,22 @@ testRealiseContext = do
         assertEqual "plan" (Right (Plan True [] [] Nothing)) (planRealisation AllowImportFromDerivation ReadWrite (computed [src]) Set.empty Map.empty (plainRequest src)),
       -- Carried out, a plan leaves nothing pending: what it adds and builds
       -- the store then holds.
-      runTestM "a plan carried out leaves nothing to add or build" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) <$> QC.sublistOf [drv, src] <*> QC.sublistOf [drv, src, out, dev]) $ \(pending, valid) ->
-              case planned ReadWrite pending valid of
-                Left _ -> QC.property True
-                Right plan ->
-                  planRealisation AllowImportFromDerivation ReadWrite Map.empty (Set.fromList (pending <> valid <> planOutputs plan)) outputPaths request
-                    QC.=== Right (Plan False [] (planOutputs plan) Nothing)
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a plan carried out leaves nothing to add or build" $
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.sublistOf [drv, src] <*> QC.sublistOf [drv, src, out, dev]) $ \(pending, valid) ->
+            case planned ReadWrite pending valid of
+              Left _ -> QC.property True
+              Right plan ->
+                planRealisation AllowImportFromDerivation ReadWrite Map.empty (Set.fromList (pending <> valid <> planOutputs plan)) outputPaths request
+                  QC.=== Right (Plan False [] (planOutputs plan) Nothing),
       -- A read-write session adds whatever a read-only one reads, so it
       -- refuses nothing the read-only one would read.
-      runTestM "whatever a read-only session can read, a read-write session can" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,) . Map.fromList <$> QC.listOf ((,) <$> QC.elements [drv, src] <*> origins) <*> QC.sublistOf [drv, src, out, dev]) $ \(pending, valid) ->
-              case planRealisation AllowImportFromDerivation ReadOnly pending (Set.fromList valid) outputPaths request of
-                Left _ -> QC.property True
-                Right _ -> QC.property (either (const False) (const True) (planRealisation AllowImportFromDerivation ReadWrite pending (Set.fromList valid) outputPaths request))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "whatever a read-only session can read, a read-write session can" $
+        quickCheckPasses $
+          QC.forAll ((,) . Map.fromList <$> QC.listOf ((,) <$> QC.elements [drv, src] <*> origins) <*> QC.sublistOf [drv, src, out, dev]) $ \(pending, valid) ->
+            case planRealisation AllowImportFromDerivation ReadOnly pending (Set.fromList valid) outputPaths request of
+              Left _ -> QC.property True
+              Right _ -> QC.property (either (const False) (const True) (planRealisation AllowImportFromDerivation ReadWrite pending (Set.fromList valid) outputPaths request)),
       -- realiseContext refuses once every path is valid and before it
       -- builds (primops.cc), naming the first Built element of its set,
       -- so a valid output is refused too.
@@ -14826,13 +14773,11 @@ testRealiseContext = do
       runTest "a traced context that names no output plans no warning" $
         assertEqual "warning" (Right Nothing) (planWarning <$> planRealisation TraceImportFromDerivation ReadOnly Map.empty (Set.singleton src) Map.empty (plainRequest src)),
       -- The trace setting changes nothing but the warning.
-      runTestM "a traced plan is the allowed one with its warning" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll ((,,) <$> QC.elements [ReadOnly, ReadWrite] <*> QC.sublistOf [drv, src] <*> QC.sublistOf [drv, src, out, dev]) $ \(mode, pending, valid) ->
-              let plan imports = planRealisation imports mode (computed pending) (Set.fromList valid) outputPaths request
-               in fmap (\traced -> traced {planWarning = Nothing}) (plan TraceImportFromDerivation) QC.=== plan AllowImportFromDerivation
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "a traced plan is the allowed one with its warning" $
+        quickCheckPasses $
+          QC.forAll ((,,) <$> QC.elements [ReadOnly, ReadWrite] <*> QC.sublistOf [drv, src] <*> QC.sublistOf [drv, src, out, dev]) $ \(mode, pending, valid) ->
+            let plan imports = planRealisation imports mode (computed pending) (Set.fromList valid) outputPaths request
+             in fmap (\traced -> traced {planWarning = Nothing}) (plan TraceImportFromDerivation) QC.=== plan AllowImportFromDerivation,
       runTest "a refusal reads as upstream's" $
         assertEqual
           "messages"
@@ -16587,9 +16532,6 @@ testSharedVariableCellsIO = do
       NoDefault -> pure ("none", 0)
       Default code -> ("default",) <$> cbcArg2 code
       SharedDefault code -> ("shared",) <$> cbcArg2 code
-    quickCheckPasses property = do
-      outcome <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess outcome then Pass else Fail (T.pack (QC.output outcome)))
     -- A frame of up to six slots, each binding a name of its own, in any
     -- symbol order, and each holding either a variable naming one of the
     -- frame's slots, itself included, or some other value.
@@ -17239,9 +17181,6 @@ testCallErrorsIO = do
           pure (result QC.=== expected)
     ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     -- Formals, each with a default or without, whether an ellipsis
     -- follows them, and the names of the attributes passed, all drawn
     -- from one pool and written in any order.

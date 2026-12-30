@@ -30,7 +30,7 @@ import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), Par
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
 import Nix.Flake.Registry (RegistryEntry (..), RegistrySource (..), globalRegistrySource, lookupInRegistries, readRegistry, showInput)
 import Nix.HostPath (hostPathFromBytes)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, evalNixIOIn, evalNixIOStoreDir, runTest, runTestM, testBaseDir, testLogger, testSessionStore)
+import Test.Harness (andThen, assertEqual, assertEval, assertEvalError, evalNixIOIn, evalNixIOStoreDir, quickCheckPasses, runTest, runTestM, testBaseDir, testLogger, testSessionStore)
 import qualified Test.QuickCheck as QC
 
 -- | A URL parsed strictly.
@@ -88,12 +88,6 @@ leftOver =
     "::"
   ]
 
--- | A QuickCheck property as a test result.
-property :: (QC.Testable prop) => prop -> IO TestResult
-property prop = do
-  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
-  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-
 -- | A context with flakes on, under POSIX paths.
 flakesOn :: InputContext
 flakesOn = InputContext (parseFeatures "flakes") PosixPaths
@@ -110,8 +104,8 @@ featuresOff = InputContext noFeatures PosixPaths
 testFetchUrls :: IO [Bool]
 testFetchUrls = do
   putStrLn "fetch/urls"
-  roundTrip <- property (QC.forAll genUrl (\url -> fst (runChecked (parseUrl Strict (renderUrl url))) == Right url))
-  percentRoundTrip <- property (QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) (\bytes -> fst (runChecked (percentDecode (percentEncode "" bytes))) == Right bytes))
+  roundTrip <- quickCheckPasses (QC.forAll genUrl (\url -> fst (runChecked (parseUrl Strict (renderUrl url))) == Right url))
+  percentRoundTrip <- quickCheckPasses (QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) (\bytes -> fst (runChecked (percentDecode (percentEncode "" bytes))) == Right bytes))
   sequence
     [ runTest "a rendered URL parses back to itself" roundTrip,
       runTest "a URL's parts decode" $
@@ -336,7 +330,7 @@ strings = Map.fromList . map (fmap AttrString)
 testFlakeRefs :: IO [Bool]
 testFlakeRefs = do
   putStrLn "fetch/flake-refs"
-  githubRoundTrip <- property (QC.forAll genForgeAttrs (\attrs -> fmap fst (readRef . snd =<< rendered attrs) == Right attrs))
+  githubRoundTrip <- quickCheckPasses (QC.forAll genForgeAttrs (\attrs -> fmap fst (readRef . snd =<< rendered attrs) == Right attrs))
   sequence
     [ runTest "a forge reference that renders reads back to its attributes" githubRoundTrip,
       runTest "a flake ID with a ref and a revision, its empty segments skipped" $
