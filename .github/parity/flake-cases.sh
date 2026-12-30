@@ -234,7 +234,8 @@ writing() {
 }
 
 # The commands each side runs before the one a row compares, one to a line,
-# where that one runs and with nothing of theirs compared.
+# where that one runs and with nothing of theirs compared.  A cp is run as it
+# is, for a flake that changes between them.
 earlier=""
 after() {
   local earlier=$earlier$1$newline
@@ -261,7 +262,11 @@ runEarlier() {
   while IFS= read -r words; do
     # No word of these commands holds a space.
     # shellcheck disable=SC2086
-    [ -z "$words" ] || ownCommand "$1" $words </dev/null
+    case $words in
+    "") ;;
+    "cp "*) $words ;;
+    *) ownCommand "$1" $words </dev/null ;;
+    esac
   done <<<"$earlier"
 }
 
@@ -1572,6 +1577,59 @@ builds() {
   row "$1" sameNames
 }
 
+# A flake whose package changes with its flake.nix, and which has a file beside
+# that, with the commands that change either.  Each writes over a file, since a
+# new one would give the directory a time of its own.
+toSecond="cp -p second.nix tool/flake.nix"
+beside="cp -p second.nix tool/note"
+toImporting="cp -p importing.nix tool/flake.nix"
+toTaking="cp -p taking.nix tool/flake.nix"
+makeUpgradable() {
+  local version file
+  mkdir -p "$flakes/upgradable/tool"
+  for version in 1 2; do
+    file=$flakes/upgradable/second.nix
+    [ "$version" = 2 ] || file=$flakes/upgradable/tool/flake.nix
+    cat >"$file" <<EOF
+{
+  outputs = { self }: {
+    packages.x86_64-linux.hello = derivation {
+      name = "hello-$version";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "echo $version > \$out" ];
+    };
+  };
+}
+EOF
+  done
+  # The interpolations are Nix's, not the shell's.
+  # shellcheck disable=SC2016
+  printf '%s\n' '{
+    outputs = { self }:
+      let
+        made = name: script: derivation { inherit name; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" script ]; };
+        version = builtins.readFile (made "version" "printf 3 > $out");
+      in
+      { packages.x86_64-linux.hello = made "hello-${version}" "echo 3 > $out"; };
+  }' >"$flakes/upgradable/importing.nix"
+  cat >"$flakes/upgradable/taking.nix" <<EOF
+{
+  inputs.leaf.url = "path:$flakes/leaf";
+  outputs = { self, leaf }: {
+    packages.x86_64-linux.hello = derivation {
+      name = "hello-of-\${leaf.value}";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "echo leaf > \$out" ];
+    };
+  };
+}
+EOF
+  echo note >"$flakes/upgradable/tool/note"
+  settle "$flakes/upgradable"
+}
+
 nameCases() {
   makeInputs
   makeNamed
@@ -1709,6 +1767,31 @@ nameCases() {
     if upstreamAtLeast 2.34.9; then
       adds "profile add of a flake's package" "$named#hello"
       adds "profile add of a package's other output" "$named#two^dev"
+      # What an upgrade leaves: the profile's generation and its manifest, and
+      # the flake's lock file where it has one.
+      upgraded() {
+        readlink profile && manifest
+        [ ! -e tool/flake.lock ] || cat tool/flake.lock
+      }
+      # A profile with a package of a flake, which the commands given change
+      # before the upgrade that is compared.
+      upgrades() {
+        upstreamCommand=("${upstreamNix[@]}" profile upgrade --profile ./profile "${@:4}")
+        novaCommand=("$novaBin" profile upgrade --profile ./profile --store "$novaStore" "${@:4}")
+        inCopyOf "$flakes/upgradable" after "profile add --profile ./profile path:$work/tool#hello" after "$2" writing upgraded row "$1" "$3"
+      }
+      makeUpgradable
+      upgrades "profile upgrade of a package whose flake is the same" "" sameProduct --all
+      upgrades "profile upgrade of a package whose flake has changed" "$toSecond" sameProduct --all
+      upgrades "profile upgrade by a package's name" "$toSecond" sameProduct hello
+      upgrades "profile upgrade of a package whose flake has changed beside it" "$beside" sameProduct --all
+      upgrades "profile upgrade of a package whose flake has an input it did not have" "$toTaking" sameProduct --all
+      if upstreamAtLeast 2.36.1; then
+        upgrades "profile upgrade --dry-run of a package whose flake is the same" "" sameAnswer --all --dry-run
+        upgrades "profile upgrade --dry-run of a package whose flake has changed" "$toSecond" sameAnswer --all --dry-run
+        upgrades "profile upgrade --dry-run of a package that imports from a derivation" "$toImporting" sameProduct --all --dry-run
+        upgrades "profile upgrade --dry-run of a package whose flake has an input it did not have" "$toTaking" sameProduct --all --dry-run
+      fi
     fi
     if upstreamAtLeast 2.36.1; then
       fails "build of an output a package has not" build "$named#two^absent"
