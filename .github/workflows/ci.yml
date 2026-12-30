@@ -5702,10 +5702,11 @@ jobs:
         uses: ./.github/actions/apt-sources
 
       # An install by the program and one by the installer's script, each
-      # removed by the installed program, on the runner's own /nix.
-      - name: nova-nix self install and self uninstall for one user (Linux, macOS)
+      # removed by the installed program, and the script's install for every
+      # user, on the runner's own /nix.
+      - name: nova-nix self install and self uninstall (Linux, macOS)
         if: runner.os != 'Windows'
-        timeout-minutes: 15
+        timeout-minutes: 20
         shell: bash
         run: .github/posix-exe/check-self.sh staged
 

@@ -287,6 +287,9 @@ data Command
     -- uninstall --remove-store --owner UID@: root's part on macOS, for the
     -- user with this id.
     CmdSelfStorePart !StorePart !Word32 !Confirmation !Changes
+  | -- | @self uninstall --daemon [--remove-store] --owner UID@: root's part on
+    -- Linux and macOS, for the store of the user with this id.
+    CmdSelfDaemonPart !StoreFate !Word32 !Confirmation !Changes
   | -- | @self uninstall [--daemon] [--remove-store] [--yes] [--dry-run]@:
     -- remove the install for one user, or with @--daemon@ for every user,
     -- asking first unless @--yes@ is given.
@@ -306,6 +309,7 @@ commandQuestion :: Command -> Maybe Confirmation
 commandQuestion = \case
   CmdSelfInstall _ _ confirmation MakeChanges -> Just confirmation
   CmdSelfStorePart _ _ confirmation MakeChanges -> Just confirmation
+  CmdSelfDaemonPart _ _ confirmation MakeChanges -> Just confirmation
   CmdSelfUninstall _ _ confirmation MakeChanges -> Just confirmation
   _ -> Nothing
 
@@ -376,6 +380,7 @@ storeFlagOf (CmdSelfUpgrade {}) = ValueFlag
 storeFlagOf (CmdSelfUninstall {}) = ValueFlag
 storeFlagOf (CmdSelfInstall {}) = ValueFlag
 storeFlagOf (CmdSelfStorePart {}) = ValueFlag
+storeFlagOf (CmdSelfDaemonPart {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -1208,18 +1213,22 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     -- Root owns no store of one user.
     ownerId value =
       userId value >>= \case
-        0 -> Left "--owner takes the id of a user other than root here"
+        0 -> Left ownerIsRoot
         user -> Right user
+    ownerIsRoot = "--owner takes the id of a user other than root here"
     goSelfUninstall opts audience store owner confirmation changes [] = case owner of
       Nothing -> Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
       Just user
-        | audience == OneUser, store == RemoveStore -> Right opts {optCommand = CmdSelfStorePart TakeDownStore user confirmation changes}
-        | otherwise -> Left "self uninstall: --owner goes with --remove-store, and not with --daemon"
+        -- Root logged in as root owns the store of an install for every user.
+        | audience == EveryUser -> Right opts {optCommand = CmdSelfDaemonPart store user confirmation changes}
+        | user == 0 -> Left ownerIsRoot
+        | store == RemoveStore -> Right opts {optCommand = CmdSelfStorePart TakeDownStore user confirmation changes}
+        | otherwise -> Left "self uninstall: --owner goes with --remove-store or --daemon"
     goSelfUninstall opts _ _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelfUninstall opts _ store owner confirmation changes ("--daemon" : rest) = goSelfUninstall opts EveryUser store owner confirmation changes rest
     goSelfUninstall opts audience _ owner confirmation changes ("--remove-store" : rest) = goSelfUninstall opts audience RemoveStore owner confirmation changes rest
     goSelfUninstall opts audience store _ confirmation changes ("--owner" : value : rest) =
-      ownerId value >>= \user -> goSelfUninstall opts audience store (Just user) confirmation changes rest
+      userId value >>= \user -> goSelfUninstall opts audience store (Just user) confirmation changes rest
     goSelfUninstall opts audience store owner _ changes ("--yes" : rest) = goSelfUninstall opts audience store owner AssumeYes changes rest
     goSelfUninstall opts audience store owner confirmation _ ("--dry-run" : rest) = goSelfUninstall opts audience store owner confirmation DryRun rest
     goSelfUninstall _ _ _ _ _ _ ["--owner"] = Left ownerNeedsValue

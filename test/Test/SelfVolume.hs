@@ -51,6 +51,7 @@ import Control.Monad (void, when)
 import Data.Bits ((.&.))
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isHexDigit)
+import Data.Either (isRight)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (elemIndex, find, isPrefixOf)
@@ -64,6 +65,9 @@ import qualified Nix.Cli.Self.Posix.InstallPlan as Installing
 import qualified Nix.Cli.Self.Posix.Plan as Uninstalling
 import Nix.Cli.Daemon.Posix.Darwin (darwinHost)
 import Nix.Cli.Daemon.Posix.Host (Host (..))
+import qualified Nix.Cli.Daemon.Posix.Host as Host
+import qualified Nix.Cli.Self.Posix.Daemon as EveryUser
+import qualified Nix.Cli.Self.Posix.DaemonPlan as EveryUser
 import Nix.Cli.Self.Posix.Volume (Looker (..), System (..), lookVolume, macSystem, systemAt, volumeMachine)
 import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
 import Nix.Store.Tree (removeTree)
@@ -76,6 +80,7 @@ import qualified System.Posix.Files as Posix
 import qualified System.Posix.Temp as Temp
 import System.Posix.Types (UserID)
 import qualified System.Posix.User as User
+import Test.DaemonTree (noAccounts, placesIn, writeNode)
 import Test.Harness (allFailures, andThen, assertEqual, runTest, runTestM)
 import Text.Read (readMaybe)
 #else
@@ -111,7 +116,7 @@ line = fstabLine "/nix" storeUuid
 scriptLine = "UUID=68A027F7-ABEC-4621-AB52-391E6311B96C /nix apfs rw,noauto,nobrowse,suid,owners"
 
 held :: Whose -> Held
-held whose = Held True whose False
+held whose = Held True whose False False
 
 theirs :: Volume
 theirs = Volume storeUuid (Just "/nix") Plain (Just (held Theirs))
@@ -128,9 +133,9 @@ setUps =
     ("an update removed every record", ready {factSyntheticFile = False, factFstab = [], factBoot = Boot False Nothing}, Right [MakeNixFolder, RecordVolume, StartAtBoot]),
     ("an unmounted volume a user sees", ready {factVolumes = [Volume storeUuid Nothing Plain Nothing]}, Right [MountVolume]),
     ("root's and empty", ready {factVolumes = [theirs {volumeHeld = Just (held Unclaimed)}]}, Right [MountVolume]),
-    ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True)}]}, Right []),
+    ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True False)}]}, Right []),
     ("FileVault on, and nothing there", nothing {factFileVault = True}, Right [MakeNixFolder, CreateVolume, RecordVolume, MountVolume, EncryptVolume, StartAtBoot]),
-    ("FileVault on, and a plain volume that is there", ready {factFileVault = True, factVolumes = [theirs {volumeHeld = Just (Held True Theirs False)}]}, Right [EncryptVolume, StartAtBoot]),
+    ("FileVault on, and a plain volume that is there", ready {factFileVault = True, factVolumes = [theirs {volumeHeld = Just (Held True Theirs False False)}]}, Right [EncryptVolume, StartAtBoot]),
     ("encrypted, with its password", ready {factFileVault = True, factPassword = True, factVolumes = [theirs {volumeEncryption = Unlocked}]}, Right []),
     ("encrypted, with no password", ready {factVolumes = [theirs {volumeEncryption = Unlocked}]}, Left [PasswordMissing storeUuid]),
     ("locked, with no password", ready {factVolumes = [Volume storeUuid Nothing Locked Nothing]}, Left [PasswordMissing storeUuid]),
@@ -142,13 +147,13 @@ setUps =
       nothing
         { factNix = NixIsLink,
           factFstab = ["LABEL=Nix\\040Store /nix apfs rw"],
-          factOther = Just (Held False Anothers False),
+          factOther = Just (Held False Anothers False False),
           factVolumes = [theirs {volumeHeld = Just (held Anothers)}, Volume secondUuid Nothing Plain (Just (held RootsOwn))],
           factEveryUser = True
         },
       Left [NixLinked, FstabMounts "LABEL=Nix\\040Store /nix apfs rw", AnotherAtNix, OwnershipOff "/nix", EveryUserStore, TwoVolumes [storeUuid, secondUuid], VolumeAnothers storeUuid, VolumeRootsOwn secondUuid]
     ),
-    ("ownership off", ready {factVolumes = [theirs {volumeHeld = Just (Held False Theirs False)}]}, Left [OwnershipOff storeUuid])
+    ("ownership off", ready {factVolumes = [theirs {volumeHeld = Just (Held False Theirs False False)}]}, Left [OwnershipOff storeUuid])
   ]
   where
     whole = [MakeNixFolder, CreateVolume, RecordVolume, MountVolume, StartAtBoot]
@@ -164,7 +169,7 @@ removals =
     ("another's line in fstab stays", nothing {factSyntheticFile = True, factFstab = [line]}, Right []),
     ("another account's volume", ready {factVolumes = [theirs {volumeHeld = Just (held Anothers)}]}, Left [VolumeAnothers storeUuid]),
     ("root's volume that holds something", ready {factVolumes = [theirs {volumeHeld = Just (held RootsOwn)}]}, Left [VolumeRootsOwn storeUuid]),
-    ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True)}]}, Left [UpstreamStore storeUuid]),
+    ("upstream's store on the volume", ready {factVolumes = [theirs {volumeHeld = Just (Held True Theirs True False)}]}, Left [UpstreamStore storeUuid]),
     ("the password goes after its volume", ready {factPassword = True}, Right [StopBootJob, ForgetNixFolder, ForgetVolume [line], DeleteVolume storeUuid, RemoveSupport]),
     ("a password that was left", nothing {factSupport = True, factPassword = True}, Right [RemoveSupport]),
     ("a folder that was left", nothing {factSupport = True}, Right [RemoveSupport]),
@@ -258,7 +263,7 @@ testSelfVolume = do
                        ["self", "install", "--store-only", "--owner"],
                        ["self", "install", "--owner", "501"],
                        ["self", "uninstall", "--owner", "501"],
-                       ["self", "uninstall", "--daemon", "--remove-store", "--owner", "501"]
+                       ["self", "uninstall", "--remove-store", "--owner", "0"]
                      ]
                  ]
           )
@@ -540,7 +545,29 @@ testSelfVolumeIO :: IO [Bool]
 testSelfVolumeIO = do
   putStrLn "the store's volume on a model of a Mac:"
   sequence
-    [ runTestM "the volume is set up for root where the user has none" . onMac emptyWorld $ \_ world system -> do
+    [ runTestM "the volume of an install for every user is looked at as root's, and one user's as theirs" $ do
+        let program = "var/nova-nix/bin/nova-nix"
+        answers <- for [("nix", root, Just program), ("nix", root, Nothing), ("nix", user, Just program), ("elsewhere", root, Just ".nova-nix-daemon")] $ \(at, owner, there) ->
+          onMac emptyWorld $ \base world system -> do
+            let nix = systemNix system
+            Dir.createDirectoryIfMissing True (base </> at </> "store")
+            modifyIORef' world (\now -> now {worldVolumes = [store owner [("store", owner)] (Just (base </> at))]})
+            for_ there $ \file -> writeNode (base </> at </> file) 0o755
+            (daemon, _) <- placesIn base
+            let places = EveryUser.Places (noAccounts daemon) {Host.placeNix = nix, Host.placeMounts = pure [(base </> at, "apfs")]} (Just system) (\_ -> pure True)
+            found <- EveryUser.look places RemoveStore (fromIntegral user)
+            pure ((\volume -> (EveryUser.volumeUser volume, isRight (EveryUser.volumeSteps volume), EveryUser.volumeTakesStore volume)) <$> EveryUser.foundVolume found)
+        pure (assertEqual "looked" [Just (0, True, True), Just (501, False, False), Just (501, True, True), Just (0, True, False)] answers),
+      runTestM "a volume that holds the daemon's record or program says so, wherever it is mounted" $ do
+        answers <- for [Nothing, Just ".nova-nix-daemon", Just "var/nova-nix/bin/nova-nix"] $ \there ->
+          onMac emptyWorld $ \base world system -> do
+            let at = base </> "elsewhere"
+            Dir.createDirectoryIfMissing True at
+            for_ there $ \file -> writeNode (at </> file) 0o644
+            modifyIORef' world (\now -> now {worldVolumes = [store root [] (Just at)]})
+            fmap (map (fmap heldEveryUser . volumeHeld) . factVolumes) <$> lookVolume system AsRoot user
+        pure (assertEqual "held" [Right [Just False], Right [Just True], Right [Just True]] answers),
+      runTestM "the volume is set up for root where the user has none" . onMac emptyWorld $ \_ world system -> do
         let make = hostMakeNix (darwinHost system)
         first <- make 501
         ended <- either (pure . Left) (performAll . map snd) first

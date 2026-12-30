@@ -12,9 +12,12 @@ module Nix.Cli.Self.StartupFile
     lineMark,
     installerLine,
     installerLines,
+    systemInstallerLines,
     withInstallerLine,
+    withoutLines,
     withoutInstallerLines,
     strayLines,
+    strayNotes,
   )
 where
 
@@ -22,6 +25,9 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrdOn)
 import Data.Maybe (fromMaybe, maybeToList)
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
 import System.FilePath.Posix ((</>))
 
@@ -96,14 +102,27 @@ installerLine = \case
 -- nova-nix's programs and one for those of the user's profile.  Each names the
 -- home folder by its variable.
 installerLines :: Dialect -> [ByteString]
-installerLines dialect = installerLine dialect : map line [".nova-nix/bin", ".nix-profile/bin"]
+installerLines dialect = installerLine dialect : map (homeLine dialect) [".nova-nix/bin", ".nix-profile/bin"]
+
+-- | Every line of the installer's script in a startup file of the system,
+-- given the folder of the daemon's programs: one for those, and one for those
+-- of the user's profile.
+systemInstallerLines :: Dialect -> ByteString -> [ByteString]
+systemInstallerLines dialect programs = [scriptLine dialect programs, homeLine dialect ".nix-profile/bin"]
+
+-- | The script's line for a folder in the home folder.
+homeLine :: Dialect -> ByteString -> ByteString
+homeLine dialect folder = scriptLine dialect $ case dialect of
+  PosixShell -> "${HOME}/" <> folder
+  Fish -> "$HOME/" <> folder
+
+-- | The script's line that adds a folder, as it is named there, to @PATH@.
+scriptLine :: Dialect -> ByteString -> ByteString
+scriptLine dialect named = case dialect of
+  PosixShell -> "case \":${PATH}:\" in *\":" <> named <> ":\"*) ;; *) export PATH=\"" <> named <> ":${PATH}\" ;; esac " <> lineMark
+  Fish -> "if not contains -- " <> quoted <> " $PATH; set -gx PATH " <> quoted <> " $PATH; end " <> lineMark
   where
-    line folder =
-      let named = "${HOME}/" <> folder
-          fishNamed = "\"$HOME/" <> folder <> "\""
-       in case dialect of
-            PosixShell -> "case \":${PATH}:\" in *\":" <> named <> ":\"*) ;; *) export PATH=\"" <> named <> ":${PATH}\" ;; esac " <> lineMark
-            Fish -> "if not contains -- " <> fishNamed <> " $PATH; set -gx PATH " <> fishNamed <> " $PATH; end " <> lineMark
+    quoted = "\"" <> named <> "\""
 
 -- | A file's lines, each with its newline where it has one.
 linesKeepingEnds :: ByteString -> [ByteString]
@@ -121,7 +140,11 @@ body line = fromMaybe line (BS.stripSuffix (BS.singleton newline) line)
 
 -- | A file with every line of the installer's taken out.
 withoutInstallerLines :: Dialect -> ByteString -> ByteString
-withoutInstallerLines dialect = BS.concat . filter ((`notElem` installerLines dialect) . body) . linesKeepingEnds
+withoutInstallerLines = withoutLines . installerLines
+
+-- | A file with every line that is one of these taken out.
+withoutLines :: [ByteString] -> ByteString -> ByteString
+withoutLines ours = BS.concat . filter ((`notElem` ours) . body) . linesKeepingEnds
 
 -- | A file with the line of @self install@, at its end where it has none, and
 -- with no line of the installer's script.
@@ -136,11 +159,17 @@ withInstallerLine dialect bytes
       | BS.null text || BS.singleton newline `BS.isSuffixOf` text = text
       | otherwise = text <> BS.singleton newline
 
--- | The lines that end as the installer's do and are none of them.
-strayLines :: Dialect -> ByteString -> [ByteString]
-strayLines dialect bytes =
+-- | The lines that end as the installer's do and are none of those given.
+strayLines :: [ByteString] -> ByteString -> [ByteString]
+strayLines ours bytes =
   [ line
   | line <- map body (linesKeepingEnds bytes),
     lineMark `BS.isSuffixOf` line,
-    line `notElem` installerLines dialect
+    line `notElem` ours
   ]
+
+-- | What is said of each of the 'strayLines' of the file at a path.
+strayNotes :: [ByteString] -> FilePath -> ByteString -> [Text]
+strayNotes ours path = map stray . strayLines ours
+  where
+    stray line = T.pack path <> " keeps a line that ends with '" <> TE.decodeUtf8Lenient lineMark <> "' and is not the installer's: " <> TE.decodeUtf8Lenient line

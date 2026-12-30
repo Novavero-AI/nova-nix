@@ -163,9 +163,9 @@ import Nix.Cli.Release
   )
 import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
 import Nix.Cli.Self.Install (installOn, storePartOn)
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, StorePart, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
-import Nix.Cli.Self.Uninstall (selfDeleteFinish, uninstallOn)
+import Nix.Cli.Self.Uninstall (handedToRoot, removingCopy, rootPartOn, selfDeleteFinish, uninstallOn)
 import Nix.Cli.Self.Windows.Plan (otherAccountText)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -779,9 +779,10 @@ runCommand = withUtf8Console $ \console -> do
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdSelfUpgrade named changes -> selfUpgradeCommand config named changes
-    CmdSelfUninstall audience fate confirmation changes -> selfUninstallCommand audience fate confirmation changes
+    CmdSelfUninstall audience fate confirmation changes -> removingCopy (selfUninstallCommand audience fate confirmation changes)
     CmdSelfInstall scope asked confirmation changes -> selfInstallCommand scope asked confirmation changes
-    CmdSelfStorePart part owner confirmation changes -> selfStorePartCommand part owner confirmation changes
+    CmdSelfStorePart part owner confirmation changes -> rootPartCommand (storePartOn part owner) confirmation changes
+    CmdSelfDaemonPart fate owner confirmation changes -> removingCopy (rootPartCommand (rootPartOn fate owner) confirmation changes)
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -793,6 +794,7 @@ commandSettings :: CliOpts -> IO (NixConfig, Config.AssignedSettings)
 commandSettings opts = case optCommand opts of
   CmdSelfInstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfStorePart {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
+  CmdSelfDaemonPart {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdSelfUninstall {} -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdDaemonInstall {} | isJust posixInstall -> pure (Config.defaultNixConfig, Config.assignedSettings [])
   CmdDaemonUninstall {} | isJust posixUninstall -> pure (Config.defaultNixConfig, Config.assignedSettings [])
@@ -1017,11 +1019,11 @@ selfInstallCommand :: Scope -> EncryptAsked -> Confirmation -> Changes -> IO ()
 selfInstallCommand scope asked confirmation changes =
   installOn scope asked version (toStdout . TIO.putStrLn) reportWarnings >>= preparedCommand confirmation changes
 
--- | Root's part for the store's volume on macOS, which a run of the user's
--- starts.  It ends with a status of its own where it was not done.
-selfStorePartCommand :: StorePart -> Word32 -> Confirmation -> Changes -> IO ()
-selfStorePartCommand part owner confirmation changes =
-  (storePartOn part owner (toStdout . TIO.putStrLn) >>= preparedCommand confirmation changes)
+-- | A part of a @self@ command that is done as root, which a run of the
+-- user's starts.  It ends with a status of its own where it was not done.
+rootPartCommand :: ((T.Text -> IO ()) -> IO (Either T.Text (Prepared Again))) -> Confirmation -> Changes -> IO ()
+rootPartCommand prepare confirmation changes =
+  (prepare (toStdout . TIO.putStrLn) >>= preparedCommand confirmation changes)
     `catch` \case
       ExitSuccess -> exitSuccess
       ExitFailure _ -> exitWith (ExitFailure storePartFailed)
@@ -1030,7 +1032,11 @@ selfStorePartCommand part owner confirmation changes =
 -- user ("Nix.Cli.Self.Uninstall").
 selfUninstallCommand :: Audience -> StoreFate -> Confirmation -> Changes -> IO ()
 selfUninstallCommand audience fate confirmation changes =
-  uninstallOn audience fate (toStdout . TIO.putStrLn) >>= preparedCommand confirmation changes
+  handedToRoot audience fate changes say >>= \case
+    Just done -> either (failWith . ("error: " <>)) pure done
+    Nothing -> uninstallOn audience fate say >>= preparedCommand confirmation changes
+  where
+    say = toStdout . TIO.putStrLn
 
 -- | Carry out what was prepared, or say why nothing was.
 preparedCommand :: Confirmation -> Changes -> Either T.Text (Prepared Again) -> IO ()

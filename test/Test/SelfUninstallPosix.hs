@@ -210,8 +210,8 @@ testSelfUninstallPosix = do
       runTest "Linux and macOS, for one user" $
         assertEqual
           "refused"
-          [False, True, False, True]
-          (map (/= Nothing) [systemRefusal system (ToUninstall audience) | (system, audience) <- [("linux", OneUser), ("linux", EveryUser), ("darwin", OneUser), ("freebsd", OneUser)]]),
+          [False, False, False, True, True]
+          (map (/= Nothing) [systemRefusal system (ToUninstall audience) | (system, audience) <- [("linux", OneUser), ("linux", EveryUser), ("darwin", OneUser), ("freebsd", OneUser), ("freebsd", EveryUser)]]),
       runTest "what an install's folder is" $
         assertEqual
           "places"
@@ -232,7 +232,7 @@ testSelfUninstallPosix = do
         assertEqual "lines" (installerLine PosixShell : shLines, installerLine Fish : fishLines) (installerLines PosixShell, installerLines Fish),
       runTestM "exactly the installer's lines go, and the rest is the same bytes" (quickly prop_onlyOursGoes),
       runTest "a line with the mark that the installer does not write is named" $
-        assertEqual "strays" ["x # added by the nova-nix installer"] (strayLines Fish (BS.intercalate "\n" (fishLines <> ["x # added by the nova-nix installer", "y"]))),
+        assertEqual "strays" ["x # added by the nova-nix installer"] (strayLines (installerLines Fish) (BS.intercalate "\n" (fishLines <> ["x # added by the nova-nix installer", "y"]))),
       runTest "the startup files" $
         let paths zdotdir configHome = map startupPath (startupFiles BothZshFiles "/h" zdotdir configHome)
             inHome = ["/h/.profile", "/h/.bash_profile", "/h/.bash_login", "/h/.bashrc", "/h/.zshenv", "/h/.zprofile"]

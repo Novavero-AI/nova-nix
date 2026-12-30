@@ -5356,6 +5356,7 @@ cliSelects name parsed = case (name, parsed) of
   -- --owner makes either command root's part alone.
   (Ref.SelfInstallCommand, Cli.CmdSelfStorePart (Plan.SetUpStore _) _ _ _) -> True
   (Ref.SelfUninstallCommand, Cli.CmdSelfStorePart Plan.TakeDownStore _ _ _) -> True
+  (Ref.SelfUninstallCommand, Cli.CmdSelfDaemonPart {}) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what

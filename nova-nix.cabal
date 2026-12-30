@@ -554,6 +554,7 @@ library cli
     Nix.Cli.Self.Elevate
     Nix.Cli.Self.Install
     Nix.Cli.Self.Plan
+    Nix.Cli.Self.Posix.DaemonPlan
     Nix.Cli.Self.Posix.InstallPlan
     Nix.Cli.Self.Posix.Plan
     Nix.Cli.Self.Posix.VolumePlan
@@ -614,6 +615,7 @@ library cli
         Nix.Cli.Daemon.Posix.Host
         Nix.Cli.Daemon.Posix.Linux
         Nix.Cli.Self.Posix
+        Nix.Cli.Self.Posix.Daemon
         Nix.Cli.Self.Posix.Files
         Nix.Cli.Self.Posix.Install
         Nix.Cli.Self.Posix.Volume
@@ -777,6 +779,7 @@ test-suite nova-nix-test
     Test.SelfInstall
     Test.SelfInstallPosix
     Test.SelfUninstall
+    Test.SelfUninstallDaemon
     Test.SelfUninstallPosix
     Test.SelfVolume
     Test.SlotWait

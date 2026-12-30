@@ -123,8 +123,8 @@ data Asked
 systemRefusal :: String -> Asked -> Maybe Text
 systemRefusal system asked = case asked of
   ToInstall (WholeInstall EveryUser) -> instead "install does not install for every user" (posixScript <> " with --daemon")
-  ToUninstall EveryUser -> instead "uninstall does not remove the install for every user" (posixScriptUninstall <> " --daemon")
   _ | system `elem` ["linux", "darwin"] -> Nothing
+  ToUninstall EveryUser -> instead "uninstall does not remove the install for every user" (posixScriptUninstall <> " --daemon")
   ToInstall StoreOnly -> instead installsHere (posixScript <> " with --store-only")
   ToInstall (WholeInstall OneUser) -> instead installsHere posixScript
   ToUninstall OneUser -> instead "uninstall does not remove an install on this system" posixScriptUninstall
@@ -237,7 +237,7 @@ posixScript = "install.sh of https://github.com/Novavero-AI/install-nova-nix"
 -- | Why the store of a POSIX machine is not one user's where there is an
 -- install for every user.
 posixEveryUserText :: Text
-posixEveryUserText = "nova-nix is installed for every user of this machine, and the store is that install's; " <> posixScriptUninstall <> " --daemon removes it"
+posixEveryUserText = "nova-nix is installed for every user of this machine, and the store is that install's; nova-nix self uninstall --daemon removes it"
 
 -- | Why nothing is done for a home folder that is not the user's, given which
 -- account to run as.

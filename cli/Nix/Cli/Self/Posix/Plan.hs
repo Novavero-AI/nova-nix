@@ -203,7 +203,7 @@ uninstallPlan fate found = maybe (Right (Plan steps notes hasOwnInstall)) Left (
         <> catMaybes [only (removesStore && foundRunsFromStore found) RunsFromStore]
     notes =
       catMaybes
-        [ only (foundEveryUser found) ("nova-nix is installed for every user of this machine; " <> posixScriptUninstall <> " --daemon removes that install."),
+        [ only (foundEveryUser found) "nova-nix is installed for every user of this machine; nova-nix self uninstall --daemon removes that install.",
           only (not removesStore && not (foundEveryUser found) && foundStore found) ("The store in " <> T.pack (foundStoreDir found) <> " is kept; nova-nix self uninstall --remove-store removes it, or " <> posixScriptUninstall <> " --remove-store once nova-nix is gone.")
         ]
         <> [why | removesStore, NixRootStays why <- [foundNixRoot found]]

@@ -283,7 +283,10 @@ data Held = Held
   { heldOwnership :: !Bool,
     heldWhose :: !Whose,
     -- | Whether upstream Nix keeps a store on the volume too.
-    heldUpstream :: !Bool
+    heldUpstream :: !Bool,
+    -- | Whether the daemon of an install for every user has its record or its
+    -- program on the volume.
+    heldEveryUser :: !Bool
   }
   deriving (Eq, Show)
 

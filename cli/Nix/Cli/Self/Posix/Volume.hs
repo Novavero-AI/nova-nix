@@ -34,6 +34,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (for)
+import Nix.Cli.Exchange (posixDaemonFolder, posixDaemonRecord)
 import Nix.Cli.Self.Plan (EncryptAsked (..), StorePart)
 import Nix.Cli.Self.Posix.Files (attempt, kindOf, renameOver, statusAt)
 import Nix.Cli.Self.Posix.Plan (everyUserMarks)
@@ -284,7 +285,7 @@ lookFacts system looker owner = do
             whose <- liftIO (whoseAt system owner nix)
             -- A filesystem that diskutil does not know has no ownership to turn
             -- on.
-            pure (Just (Held (maybe True diskOwnership mounted) whose False))
+            pure (Just (Held (maybe True diskOwnership mounted) whose False False))
   fstab <- maybe [] (fstabLines nix) <$> liftIO (contents (systemFstab system))
   gone <- filterM (fmap isNothing . diskInfo system . T.unpack) [uuid | Just uuid <- map lineUuid fstab, uuid `notElem` named]
   boot <- lookBoot system [(volumeUuid volume, volumeEncryption volume) | volume <- volumes]
@@ -351,9 +352,10 @@ heldAt :: System -> UserID -> Text -> FilePath -> ExceptT Text IO Held
 heldAt system owner uuid at = do
   whose <- liftIO (whoseAt system owner at)
   upstream <- liftIO (keepsUpstream system at)
+  everyUser <- liftIO (or <$> traverse (fmap isJust . statusAt . (at </>) . makeRelative "/nix") [posixDaemonRecord, posixDaemonFolder])
   diskInfo system at >>= \case
     -- Ownership is said of a mounted volume alone.
-    Just mounted | diskUuid mounted == uuid -> pure (Held (diskOwnership mounted) whose upstream)
+    Just mounted | diskUuid mounted == uuid -> pure (Held (diskOwnership mounted) whose upstream everyUser)
     _ -> throwError ("the volume " <> uuid <> " is not what is mounted at " <> T.pack at <> "; unmount what is there, then run this again")
 
 -- | Mount a volume read-only on a private folder of root's to see whose it

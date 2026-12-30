@@ -469,6 +469,7 @@ import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.SelfInstall (testSelfInstall, testSelfInstallIO)
 import Test.SelfInstallPosix (testSelfInstallPosix, testSelfInstallPosixIO)
 import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
+import Test.SelfUninstallDaemon (testSelfUninstallDaemon, testSelfUninstallDaemonIO)
 import Test.SelfUninstallPosix (testSelfUninstallPosix, testSelfUninstallPosixIO)
 import Test.SelfVolume (testSelfVolume, testSelfVolumeIO)
 import Test.SlotWait (testSlotWait)
@@ -1009,6 +1010,7 @@ runSuite = do
           testDaemonUninstallPosix,
           testDaemonInstallPosix,
           testDaemonDarwin,
+          testSelfUninstallDaemon,
           testSelfInstallIO,
           testSelfInstallPosixIO,
           testSelfUninstallIO,
@@ -1017,6 +1019,7 @@ runSuite = do
           testDaemonUninstallPosixIO,
           testDaemonInstallPosixIO,
           testDaemonDarwinIO,
+          testSelfUninstallDaemonIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

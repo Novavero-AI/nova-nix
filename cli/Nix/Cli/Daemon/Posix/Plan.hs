@@ -74,6 +74,8 @@ module Nix.Cli.Daemon.Posix.Plan
     planInstalled,
     Refusal (..),
     uninstallPlan,
+    newOwnerNotes,
+    programNotes,
 
     -- * The words
     describeStep,
@@ -93,7 +95,6 @@ import Data.Word (Word32, Word64)
 import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Cli.Exchange (posixDaemonFolder, posixDaemonRecord)
 import Nix.Cli.Reference (shellQuote)
-import Nix.Cli.Self.Plan (posixScriptUninstall)
 import Nix.Profile.Generation (Changes (..))
 import Nix.Store.DB (metaDirName)
 import System.FilePath.Posix (splitDirectories, takeFileName, (</>))
@@ -608,16 +609,22 @@ data Refusal
   deriving (Eq, Show)
 
 -- | Whether anything of an install for every user is there: its service, its
--- record, a build user, or the build users' group with no one in it.
+-- record, a build user, or the build users' group with no one in it but build
+-- users that are gone.
 installTraces :: Found -> Bool
 installTraces found =
   foundService found
     || foundRecord found /= NoRecord
     || any (uncurry (isOurAccount convention)) (foundUsers found)
     || not (null (foundUnfinished found))
-    || any (\group -> groupId group == conventionGroupId convention && null (groupMembers group)) (foundGroup found)
+    || any (\group -> groupId group == conventionGroupId convention && all (`elem` goneUsers found) (groupMembers group)) (foundGroup found)
   where
     convention = foundConvention found
+
+-- | The names of build users that no account has.  A removal cut short leaves
+-- them in the group, and on macOS every removal of a user does.
+goneUsers :: Found -> [Text]
+goneUsers found = [buildUserName (foundConvention found) number | number <- buildUserNumbers, number `notElem` map fst (foundUsers found)]
 
 -- | The plan of an uninstall, or every reason there is to refuse it.  Where
 -- there is nothing of an install, there is nothing to
@@ -648,14 +655,8 @@ uninstallPlan found
         <> surveyRefusals (foundSurvey found)
         <> map Mounted (foundMounts found)
         <> [NoSystemd | foundService found, not (foundSystemd found)]
-    -- An owner who is not root could put a program of their own where the
-    -- startup files of every user, root's too, look for the daemon's.
-    held owner = ownerUser owner /= foundRootUser found && not (null (foundHolds found))
     -- The group goes once no one is in it but the build users that go.
-    -- A build user's name with no account is what a removal cut short
-    -- leaves in the group.
-    gone = [userName number | number <- buildUserNumbers, number `notElem` map fst (foundUsers found)]
-    strangers = maybe [] (filter (`notElem` (ours <> gone)) . groupMembers) (foundGroup found)
+    strangers = maybe [] (filter (`notElem` (ours <> goneUsers found)) . groupMembers) (foundGroup found)
     removesGroup = fmap groupId (foundGroup found) == Just (conventionGroupId convention) && null strangers
     stateStays = maybe [] (filter (`notElem` map (takeFileName . ($ nix)) [socketDirIn, poolDirIn])) (foundState found)
     ownMount folder = folder `elem` foundOwnMounts found
@@ -674,32 +675,14 @@ uninstallPlan found
           <> [RemoveEmptyDir (stateDirIn nix) | removesState]
           <> [RemoveEmptyDir (varDirIn nix) | removesVar]
           <> [ GiveNixDir nix owner
-             | not (held owner),
+             | not (held found owner),
                Just dir <- [foundNix found],
                dir /= NixDir (ownerUser owner) (ownerGroup owner) nixRootMode
              ]
-          <> [RemoveRecord (recordIn nix) | isJust (foundNix found), not (held owner)]
-    holding = T.intercalate ", " (map T.pack (foundHolds found))
-    scriptRemoves = posixScriptUninstall <> " --daemon"
-    programNotes = case foundOwner found of
-      _ | null (foundHolds found) -> []
-      Just owner
-        | held owner,
-          isJust (foundNix found) ->
-            [ T.pack nix
-                <> " stays root's, since its new owner could put a program of their own where every user's PATH leads: "
-                <> holding
-                <> ". To finish, run "
-                <> scriptRemoves
-                <> " as that user."
-            ]
-      _ -> ["The daemon's program and PATH lines stay: " <> holding <> ". " <> scriptRemoves <> " removes them."]
+          <> [RemoveRecord (recordIn nix) | isJust (foundNix found), not (held found owner)]
     notes =
-      [ "The new owner can change every program in the store, those in root's and other users' profiles included."
-      | Just owner <- [foundOwner found],
-        ownerUser owner /= foundRootUser found
-      ]
-        <> programNotes
+      newOwnerNotes found
+        <> programNotes found
         <> [ "The store on the volume at " <> T.pack nix <> " stays root's until the volume is mounted and this command is run again."
            | foundUnmounted found
            ]
@@ -719,6 +702,40 @@ uninstallPlan found
       | otherwise = Nothing
     left what why = "Left " <> what <> " in place: " <> why <> "."
     nixRootMode = 0o755
+
+-- | Whether the folder of the store stays root's: an owner who is not root
+-- could put a program of their own where the startup files of every user,
+-- root's too, look for the daemon's.
+held :: Found -> Owner -> Bool
+held found owner = ownerUser owner /= foundRootUser found && not (null (foundHolds found))
+
+-- | What a plan says where an owner other than root is given the store.
+newOwnerNotes :: Found -> [Text]
+newOwnerNotes found =
+  [ "The new owner can change every program in the store, those in root's and other users' profiles included."
+  | Just owner <- [foundOwner found],
+    ownerUser owner /= foundRootUser found
+  ]
+
+-- | What a plan says of the daemon's program and @PATH@ lines, which it
+-- leaves.
+programNotes :: Found -> [Text]
+programNotes found = case foundOwner found of
+  _ | null (foundHolds found) -> []
+  Just owner
+    | held found owner,
+      isJust (foundNix found) ->
+        [ T.pack (foundNixPath found)
+            <> " stays root's, since its new owner could put a program of their own where every user's PATH leads: "
+            <> holding
+            <> ". To finish, run "
+            <> removes
+            <> " as that user."
+        ]
+  _ -> ["The daemon's program and PATH lines stay: " <> holding <> ". " <> removes <> " removes them."]
+  where
+    holding = T.intercalate ", " (map T.pack (foundHolds found))
+    removes = "nova-nix self uninstall --daemon"
 
 -- ---------------------------------------------------------------------------
 -- The words

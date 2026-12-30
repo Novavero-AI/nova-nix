@@ -11,6 +11,8 @@ module Test.DaemonUninstallPosix
 
     -- * What the tests of the install use too
     bare,
+    installed,
+    applied,
     ourAccount,
   )
 where
@@ -39,7 +41,7 @@ import System.FilePath ((</>))
 import System.IO.Error (isUserError)
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.User as User
-import Test.DaemonTree (nodeAt, onFolder, otherGroup, placesIn, writeNode)
+import Test.DaemonTree (noAccounts, nodeAt, onFolder, otherGroup, placesIn, writeNode)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 #else
 import Test.Harness (allFailures, assertEqual, quickly, runTest, runTestM)
@@ -133,6 +135,11 @@ plans =
       bare {foundGroup = Just (Group 30000 [] [])},
       Right [MarkRemoving "/nix/.nova-nix-daemon", RemoveGroup, GiveNixDir "/nix" installer, RemoveRecord "/nix/.nova-nix-daemon"]
     ),
+    ( "and one that lists build users no account has",
+      bare {foundGroup = Just (Group 30000 ["nixbld1", "nixbld32"] ["nixbld1", "nixbld32"])},
+      Right [MarkRemoving "/nix/.nova-nix-daemon", RemoveGroup, GiveNixDir "/nix" installer, RemoveRecord "/nix/.nova-nix-daemon"]
+    ),
+    ("and not one that lists anyone else", bare {foundGroup = Just (Group 30000 ["nixbld1", "me"] ["nixbld1", "me"])}, Right []),
     ("a unit alone", bare {foundService = True}, Right [MarkRemoving "/nix/.nova-nix-daemon", RemoveService, GiveNixDir "/nix" installer, RemoveRecord "/nix/.nova-nix-daemon"]),
     ( "cut short before the last step",
       bare {foundRecord = RecordedRemoving, foundNix = Just (NixDir 1000 1000 0o755)},
@@ -191,6 +198,7 @@ applied found = \case
   MarkRemoving _ -> found {foundRecord = RecordedRemoving}
   RemoveService -> found {foundService = False}
   GiveStore _ _ -> found {foundSurvey = cleanSurvey}
+  -- userdel takes a user out of the group too, and dscl on macOS does not.
   RemoveUsers gone ->
     found
       { foundUsers = filter ((`notElem` gone) . fst) (foundUsers found),
@@ -550,7 +558,7 @@ testDaemonUninstallPosixIO = do
         pure (assertEqual "holds" [[], [program, base </> "bashrc"]] [none, both]),
       runTestM "a machine with no install changes nothing" $ onFolder $ \base -> do
         (places, programs) <- placesIn base
-        found <- lookedFor places {placeAccounts = (placeAccounts places) {accountNamed = \_ -> pure Nothing}}
+        found <- lookedFor (noAccounts places)
         ran <- programs
         pure $
           assertEqual "steps" (Right []) (stepsOf found)
