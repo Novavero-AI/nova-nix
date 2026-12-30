@@ -65,9 +65,11 @@ module Nix.Eval.Policy
     WalkStop (..),
     walkPath,
     walkHostPath,
+    symlinkFollowLimit,
     symlinkedAncestor,
     ExprPath (..),
     followExprLinks,
+    directoryExpression,
     forbiddenPathMessage,
 
     -- * Allowed URIs
@@ -605,6 +607,10 @@ symlinkedAncestor host isLink path = case unsnoc ancestors of
 -- | Upstream's bound on symlinks followed while resolving one path.
 symlinkFollowLimit :: Int
 symlinkFollowLimit = 1024
+
+-- | The file that stands for a directory where an import is given one.
+directoryExpression :: Text
+directoryExpression = "default.nix"
 
 -- | Where the links an import follows leave its path ('followExprLinks').
 data ExprPath = ExprPath

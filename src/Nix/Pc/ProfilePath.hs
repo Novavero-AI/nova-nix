@@ -10,14 +10,13 @@ module Nix.Pc.ProfilePath
   )
 where
 
-import Data.Char (isControl)
 import Data.List (inits, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Pc.AnyCase (AnyCase (..))
+import Nix.Pc.AnyCase (AnyCase (..), namesNoWindowsFile)
 
 -- | The names that lead from the profile folder to a file, or to a folder
 -- one is in.
@@ -54,24 +53,9 @@ profilePath text = case T.split (`elem` ['/', '\\']) text of
   first : rest
     | T.any (== ':') text -> refused "is not a path below the profile folder, such as .config/app.toml"
     | any (`elem` ["", ".", ".."]) (first : rest) -> refused "has an empty name, a . or a .. in it"
-    | any unusable (first : rest) -> refused "has a name in it that Windows gives no file"
+    | any namesNoWindowsFile (first : rest) -> refused "has a name in it that Windows gives no file"
     | ownFolder `isPrefixOf` map AnyCase (first : rest) -> refused "is in the folder where nova-nix keeps what it records"
     | otherwise -> Right (ProfilePath (AnyCase <$> first :| rest))
   where
     refused reason = Left ("the file '" <> text <> "' " <> reason)
     ownFolder = map AnyCase ["AppData", "Local", "nova-nix"]
-
--- | Whether Windows gives no file a name: it holds a character that is not
--- for names, ends with a dot or a space, which Windows drops, or is a
--- device's, whatever follows its first dot.
-unusable :: Text -> Bool
-unusable name =
-  T.any (\c -> isControl c || c `elem` ("<>\"|?*" :: String)) name
-    || any (`T.isSuffixOf` name) [".", " "]
-    || AnyCase (T.dropWhileEnd (== ' ') (T.takeWhile (/= '.') name)) `elem` deviceNames
-
-deviceNames :: [AnyCase]
-deviceNames =
-  map AnyCase $
-    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
-      <> [port <> T.singleton number | port <- ["COM", "LPT"], number <- "123456789\185\178\179"]

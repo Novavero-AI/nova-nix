@@ -85,6 +85,8 @@ library
     Nix.Eval.CanonPath
     Nix.Eval.Context
     Nix.Eval.DirEntry
+    Nix.Eval.TreeFile
+    Nix.Eval.TreePath
     Nix.Eval.Types
     Nix.Eval.IO
     Nix.Eval.Policy
@@ -818,6 +820,7 @@ test-suite nova-nix-test
     Test.SyscallFilter
     Test.SystemTrust
     Test.Timeout
+    Test.TreePath
     Test.TreeRemoval
     Test.TreeWalk
     Test.Trust
