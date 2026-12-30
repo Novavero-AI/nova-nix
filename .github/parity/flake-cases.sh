@@ -2171,9 +2171,11 @@ commandsCases() {
   local derived='derivation { name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }'
   # A row of a flake with the outputs given, in which x is that derivation: the
   # row's label, the flake's name, its outputs and the command.
-  ofOutputs() {
-    flake "$2" "{ outputs = { self }: let x = $derived; in $3; }"
-    running sameAnswer "$1" "${@:4}" "path:$flakes/$2"
+  ofOutputs() { comparingOutputs sameAnswer "$@"; }
+  # The same, after the comparison its two answers must pass.
+  comparingOutputs() {
+    flake "$3" "{ outputs = { self }: let x = $derived; in $4; }"
+    running "$1" "$2" "${@:5}" "path:$flakes/$3"
   }
   flake no-app '{ outputs = { self }: { apps.x86_64-linux.default = { program = "/bin/x"; }; }; }'
   fails "flake show of an app that is none" flake show --json "path:$flakes/no-app"
@@ -2211,10 +2213,18 @@ commandsCases() {
       ofOutputs "flake show of $1" "$2" "$3" flake show
       ofOutputs "flake show --json of $1" "$2" "$3" flake show --json
     }
-    # The interpolations are Nix's, not the shell's.
+    # nova-nix prints a control character as an escape, in a name and in a
+    # description.  Upstream prints most as they are, and to no terminal
+    # leaves an escape sequence out.  The JSON of both has escapes.
     # shellcheck disable=SC2016
-    shows "names and descriptions with an escape sequence and a line feed" show-escape '(let esc = builtins.fromJSON "\"\\u001b\""; in { templates."a${esc}[31m\nb" = { path = ./.; description = "c${esc}[31md\ne"; }; })'
-    shows "names and descriptions with a tab and a carriage return" show-tab '{ templates."a\tb\rc" = { path = ./.; description = "d\te\rf"; }; }'
+    local escaped='(let esc = builtins.fromJSON "\"\\u001b\""; in { templates."a${esc}[31m\nb" = { path = ./.; description = "c${esc}[31md\ne"; }; })'
+    apart $'0:*"a\\\\nb": template: cd\ne\n' '0:*"a\\u001b\[31m\\nb": template: c\\u001b\[31md\\u000ae'"$newline" \
+      comparingOutputs bothAsMeant "flake show of names and descriptions with an escape sequence and a line feed" show-escape "$escaped" flake show
+    ofOutputs "flake show --json of names and descriptions with an escape sequence and a line feed" show-escape "$escaped" flake show --json
+    local tabbed='{ templates."a\tb\rc" = { path = ./.; description = "d\te\rf"; }; }'
+    apart $'0:*"a\\\\tb\\\\rc": template: d\te\rf\n' '0:*"a\\tb\\rc": template: d\\u0009e\\u000df'"$newline" \
+      comparingOutputs bothAsMeant "flake show of names and descriptions with a tab and a carriage return" show-tab "$tabbed" flake show
+    ofOutputs "flake show --json of names and descriptions with a tab and a carriage return" show-tab "$tabbed" flake show --json
     shows "outputs that are empty sets" show-empty '{ packages = { x86_64-linux.a = x; aarch64-linux = { }; }; checks.x86_64-linux = { }; overlays = { }; templates = { }; hydraJobs = { }; }'
     shows "a package that is an integer" show-integer '{ packages.x86_64-linux = { a = x; b = 1; }; }'
     shows "outputs that import from a derivation" show-imports '{ checks.x86_64-linux.a = import x; hydraJobs = { b = import x; c = x; }; }'
@@ -2231,6 +2241,8 @@ commandsCases() {
     printf 'foo\n' >"$flakes/legacy-unbound/unbound.nix"
     ofOutputs "flake show --legacy of an import of a file with a variable nothing binds, beside a package" legacy-unbound \
       '{ legacyPackages.x86_64-linux = { a = import ./unbound.nix; b = x; }; }' flake show --legacy
+    ofOutputs "flake show --legacy of a hash of no algorithm there is, beside a package" legacy-hash \
+      '{ legacyPackages.x86_64-linux = { a = builtins.hashString "none" ""; b = x; }; }' flake show --legacy
     ofOutputs "flake show --legacy of a string that is no JSON, beside a package" legacy-json \
       '{ legacyPackages.x86_64-linux = { a = builtins.fromJSON "{"; b = x; }; }' flake show --legacy
     showsLegacy "a derivation with no name" legacy-nameless '{ type = "derivation"; }'
@@ -2359,9 +2371,15 @@ commandsCases() {
     mkdir -p "$flakes/check-link/real/inner"
     ln -s real "$flakes/check-link/link"
     printf 'inner\n' >"$flakes/check-link/real/inner/file"
-    checks "a template below a directory that is a link" check-link '{ templates.t = { path = ./link/inner; description = "d"; }; }'
+    # nova-nix names the link where its own store keeps the source, of a
+    # repository too, whose files upstream reads where they are.
+    local stops="' (or its ancestor) is a symlink"
+    apart "1:error: path '/nix/store/*-source/link$stops" "1:error: path '$novaStore/*-source/link$stops" \
+      comparingOutputs bothAsMeant "flake check of a template below a directory that is a link" check-link \
+      '{ templates.t = { path = ./link/inner; description = "d"; }; }' flake check --no-build
     committed check-link
-    running sameAnswer "flake check of a template below a directory that is a link, in a Git repository" flake check --no-build "git+file://$fixture/check-link"
+    apart "1:error: path '$fixture/check-link/link$stops" "1:error: path '$novaStore/*-source/link$stops" \
+      running bothAsMeant "flake check of a template below a directory that is a link, in a Git repository" flake check --no-build "git+file://$fixture/check-link"
   fi
   echo
 
