@@ -36,9 +36,9 @@ nova-nix profile add .
 nova-nix profile add . -A hello
 ```
 
-A package of a flake is named by the flake's reference and an attribute, with
-the experimental feature `flakes` turned on in `nix.conf`
-(`extra-experimental-features = flakes`):
+A package of a flake, as in [Build a project with a flake](flakes.md), is named
+by the flake's reference and an attribute, with the experimental feature `flakes`
+turned on in `nix.conf` (`extra-experimental-features = flakes`):
 
 ```sh
 nova-nix profile add '.#hello'

@@ -78,8 +78,8 @@ the same way.
 
 ## Get the hash
 
-nova-nix has no command that prints the hash of an archive. A build with the
-placeholder prints it. In the project folder:
+A build with the placeholder prints the hash. With the experimental feature
+`flakes` on, `nova-nix flake prefetch URL` prints it too. In the project folder:
 
 ```sh
 nova-nix build .
@@ -122,6 +122,8 @@ installs other versions.
 
 ## Where to go next
 
+- [Build a project with a flake](flakes.md): nova-nix writes the versions and the
+  hashes for you.
 - [Manage a profile](profiles.md): keep what you built on your `PATH`.
 - [Run a program on a PC without nova-nix](run-without-a-store.md): on Windows,
   make a folder to copy to another PC.
