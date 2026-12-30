@@ -11,6 +11,7 @@ module Test.FlakeCli
     testFlakeProfileCLI,
     testFlakeLockCLI,
     testFlakeCheckCLI,
+    testFlakeShowCLI,
   )
 where
 
@@ -33,7 +34,7 @@ import Data.Traversable (for)
 import HttpFixture (Reply (..), httpResponse, withCountedDirectoryServer, withHttpServer)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Flake (FlakeCommand (..))
-import Nix.Cli.FlakeOutputs (CheckFlags (..), ChecksBuilt (..), PathsPrinted (..))
+import Nix.Cli.FlakeOutputs (CheckFlags (..), ChecksBuilt (..), PathsPrinted (..), ShowFlags (..), ShownAs (..))
 import Nix.Cli.Locking (LockFlag (..))
 import Nix.Eval (currentSystemStr)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -45,6 +46,7 @@ import Nix.Flake.Check.Build (AfterFailure (..))
 import Nix.Flake.Lock (LockedNode (..), NodeInput (..), inputPathText, inputsByPath, readLockFile)
 import Nix.Flake.Output (Coverage (..))
 import Nix.Flake.Ref (flakeRefToString)
+import Nix.Flake.Show (LegacyPackages (..))
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
@@ -128,14 +130,25 @@ testFlakeArguments = do
           (map parsed [["flake", "check"], ["flake", "check", "--no-build", "--all-systems", "./x", "--keep-going", "--print-out-paths", "--out-link", "r"]])
           `andThen` assertEqual "short" (parsed ["flake", "check", "--out-link", "r"]) (parsed ["flake", "check", "-o", "r"])
           `andThen` assertEqual "no value" (Left "--out-link requires a value") (parsed ["flake", "check", "--out-link"]),
-      runTest "flake check takes what an evaluation takes, purely, and flake lock does not" $
-        assertEqual "taken" (Right True) (purely ["flake", "check", "--no-allow-import-from-derivation"])
+      runTest "flake show lists the packages of this system, unless a flag says otherwise" $
+        assertEqual
+          "listings"
+          [ Right (Cli.CmdFlake (FlakeShow Nothing (ShowFlags LocalSystem OmitLegacyPackages ShownAsLines Cli.IndentedOnTerminal))),
+            Right (Cli.CmdFlake (FlakeShow (Just "./x") (ShowFlags AllSystems ShowLegacyPackages ShownAsJson Cli.Indented)))
+          ]
+          (map parsed [["flake", "show"], ["flake", "show", "--json", "--pretty", "--legacy", "./x", "--all-systems"]]),
+      runTest "flake check and flake show take what an evaluation takes, purely, and flake lock does not" $
+        assertEqual "taken" (replicate 2 (Right True)) (map purely [["flake", "check", "--no-allow-import-from-derivation"], ["flake", "show", "--no-allow-import-from-derivation"]])
           `andThen` assertEqual "lock" (Right False) (purely ["flake", "lock"]),
-      runTest "flake check takes one flake, and no flag of another command" $
+      runTest "a flag of one of them is not the other's, and each takes one flake" $
         assertEqual
           "refused"
-          [Left "unknown flake check flag: --json", Left "flake check takes one FLAKE, not two"]
-          (map parsed [["flake", "check", "--json"], ["flake", "check", ".", "."]])
+          [ Left "unknown flake check flag: --json",
+            Left "unknown flake show flag: --keep-going",
+            Left "flake check takes one FLAKE, not two",
+            Left "flake show takes one FLAKE, not two"
+          ]
+          (map parsed [["flake", "check", "--json"], ["flake", "show", "--keep-going"], ["flake", "check", ".", "."], ["flake", "show", ".", "."]])
     ]
   where
     flake = Cli.FromFlake ".#a^dev"
@@ -914,7 +927,7 @@ testFlakeLockCLI =
     ctx = InputContext (parseFeatures "flakes") hostPathRules TrustForgeArchives
 
 -- ---------------------------------------------------------------------------
--- Checking the outputs
+-- Checking and showing the outputs
 -- ---------------------------------------------------------------------------
 
 -- | A flake whose outputs are given, with a function that builds with the
@@ -1152,3 +1165,53 @@ testFlakeCheckCLI = withTestShell $ \shell -> do
     chunksOf size items = case splitAt size items of
       (_, []) -> [items | not (null items)]
       (chunk, rest) -> chunk : chunksOf size rest
+
+-- | @flake show@: the lines and the JSON it prints, and what of the
+-- configuration it takes.
+testFlakeShowCLI :: IO [Bool]
+testFlakeShowCLI = withTestShell $ \shell -> do
+  let flake name outputs = (name, [("flake.nix", outputsFlake shell outputs)])
+  withFlakes
+    "flake-show"
+    [ flake "listed" "{ packages = { ${system}.default = good \"listed\"; a-b.default = 1; }; legacyPackages.${system}.old = good \"old\"; lib.f = throw \"unread\"; }",
+      flake "importing" "{ checks.${system}.a = import (good \"1\"); }",
+      ("searching", [("flake.nix", "{ outputs = { self }: { templates = import <found>; }; }"), ("found.nix", "{ t = { path = ./.; description = \"found\"; }; }")]),
+      ("asking", [("flake.nix", "{ nixConfig.allow-import-from-derivation = \"yes?\"; outputs = { self }: { templates.\"a\\nb\" = { path = ./.; description = \"c\\nd\"; }; }; }")])
+    ]
+    $ \root run -> do
+      let listing name config args = run name config (["flake", "show"] ++ args)
+          onSystem = T.replace "SYSTEM" currentSystemStr
+          drawn = map (T.replace "|   " "\x2502   " . T.replace "`---" "\x2514\x2500\x2500\x2500" . T.replace "|---" "\x251C\x2500\x2500\x2500" . onSystem)
+          below (code, out, err) = (code, drop 1 out, err)
+      sequence
+        [ runTestM "the flake is named by the tree that was read, over its outputs" $ do
+            (code, out, err) <- listing "listed" "" []
+            pure $
+              assertEqual "status" (ExitSuccess, []) (code, err)
+                `andThen` assertEqual "flake" ["path:" <> urlPathOf (root </> "listed")] (map (T.takeWhile (/= '?')) (take 1 out))
+                `andThen` assertEqual "lines" (sortedDrawn drawn) (Set.fromList (drop 1 out)),
+          runTestM "the JSON is on one line, or indented when that is asked for" $ do
+            (code, out, err) <- listing "listed" "" ["--json", "--all-systems"]
+            (_, indented, _) <- listing "listed" "" ["--json", "--pretty"]
+            pure $
+              assertEqual "failed" (ExitSuccess, 1, [onSystem "warning: legacyPackages.SYSTEM omitted (use '--legacy' to show)", "warning: packages.a-b.default.name is not a derivation"]) (code, length out, err)
+                `andThen` assertEqual "indented" True (length indented > 1),
+          runTestM "an import from derivation is not built, unless a setting says that it may be" $ do
+            left <- below <$> listing "importing" "" []
+            built <- below <$> listing "importing" "allow-import-from-derivation = true\n" []
+            pure $
+              assertEqual "left" (ExitSuccess, drawn ["`---checks", "    `---SYSTEM", "        `---a omitted due to use of import from derivation"], []) left
+                `andThen` assertEqual "built" (drawn ["`---checks", "    `---SYSTEM"], [onSystem "warning: checks.SYSTEM.a.name is not a derivation"]) ((\(_, out, err) -> (out, filter ("warning: " `T.isPrefixOf`) err)) built),
+          runTestM "the flake's nixConfig is not read, whatever flag is given for it, and a control character is escaped" $ do
+            listed <- traverse (fmap below . listing "asking" "") [[], ["--accept-flake-config"], ["--no-accept-flake-config"]]
+            pure (assertEqual "lines" (replicate 3 (ExitSuccess, drawn ["`---templates", "    `---\"a\\nb\": template: c\\u000ad"], [])) listed),
+          runTestM "what a listing fetched is in the store, and a second one asks for nothing" $
+            fetchesOnce root run [("listed-once", ["show"])],
+          runTestM "an impure listing finds what the command line puts on the search path" $ do
+            listed <- below <$> listing "searching" "" ["--impure", "-I", "found=" <> (root </> "searching" </> "found.nix")]
+            pure (assertEqual "lines" (ExitSuccess, drawn ["`---templates", "    `---t: template: found"], []) listed)
+        ]
+  where
+    sortedDrawn drawn =
+      Set.fromList . drawn $
+        ["|---legacyPackages", "|   `---SYSTEM omitted (use '--legacy' to show)", "|---lib: unknown", "`---packages", "    |---a-b", "    |   `---default omitted (use '--all-systems' to show)", "    `---SYSTEM", "        `---default: package 'listed'"]

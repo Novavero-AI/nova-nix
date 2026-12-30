@@ -5,6 +5,7 @@ module Command.Flake
 where
 
 import Command.FlakeCheck (checkFlakeOutputs)
+import Command.FlakeShow (showFlakeOutputs)
 import Command.Locking (LockOptions, lockFlakeWith, readLockFlags, readWholeFlake, updating)
 import Command.NamedFlake (NamedFlake, openNamedFlake, settleFlake)
 import Command.Session (CommandStore, cliLogger, commandLineBytes, commandStoreDir, evalOrExit, failError, withFetchingSession, withReadOnlySession)
@@ -30,6 +31,7 @@ flakeCommand config opts assigned chosenStore openings dataDir command = do
     FlakeLock given -> lockedAs options given
     FlakeUpdate given inputs -> inputsToUpdate inputs >>= \updates -> lockedAs (updating updates options) given
     FlakeCheck given flags -> reading given $ \named store -> checkFlakeOutputs config opts assigned store openings dataDir options flags named
+    FlakeShow given flags -> reading given $ \named store -> showFlakeOutputs config opts assigned store openings dataDir options flags named
   where
     lockedAs options given = reading given (\named store -> lockGivenFlake config opts store openings dataDir options named)
     reading given action = do

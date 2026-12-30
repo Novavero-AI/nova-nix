@@ -678,6 +678,7 @@ executable nova-nix
   other-modules:
     Command.Flake
     Command.FlakeCheck
+    Command.FlakeShow
     Command.Locking
     Command.NamedFlake
     Command.Registries
