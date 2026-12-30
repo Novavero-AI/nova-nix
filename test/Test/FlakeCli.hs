@@ -27,6 +27,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import qualified Nix.Cli.Args as Cli
+import Nix.Cli.Locking (LockFlag (..))
 import Nix.Eval (currentSystemStr)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.Policy (ForgeArchives (..), hostPathRules)
@@ -92,6 +93,15 @@ testFlakeArguments = do
       runTest "-A is refused beside a flake, in either order, and beside the flake a command reads by default" $
         assertEqual "refused" [True, True, True] (map (isLeft . parsed) [["build", ".#", "-A", "a"], ["build", "-A", "a", "path:."], ["develop", "-A", "a"]])
           `andThen` assertEqual "message" (Left "build: -A selects from a file or an expression; name an attribute of a flake after its #, as in path:.#a") (parsed ["build", "-A", "a", "path:."]),
+      runTest "a flag about a lock file is kept for a flake, wherever it is, and refused beside any other target" $
+        assertEqual
+          "flags"
+          [Right [NoWriteLockFile], Right [OverrideInput "a/b" "github:o/r", NoUpdateLockFile], Right [CommitLockFile]]
+          (map (fmap Cli.optLockFlags . Cli.parseArgs) [["build", ".#a", "--no-write-lock-file"], ["eval", "--override-input", "a/b", "github:o/r", ".#a", "--no-update-lock-file"], ["develop", "--commit-lock-file"]])
+          `andThen` assertEqual
+            "refused"
+            [Left (word <> ": a flag about a lock file, such as --no-write-lock-file, goes with a flake, as in '.#', and this target is not one") | word <- ["build", "build", "eval", "build"]]
+            (map parsed [["build", ".", "--no-write-lock-file"], ["build", "--no-write-lock-file"], ["eval", "--no-update-lock-file", "--expr", "1"], ["build", "--file", "f.nix", "--commit-lock-file"]]),
       runTest "one target is taken, a flake or not" $
         assertEqual "two" (Left "build takes one FLAKE#ATTRIBUTE, PATH, <NAME> or -, not two") (parsed ["build", ".#a", "."])
           `andThen` assertEqual "eval" True (isLeft (parsed ["eval", ".#a", ".#b"])),
@@ -250,6 +260,7 @@ testFlakeEvalCLI = withTestShell $ \shell ->
       ("named" </> "below", [("nothing", "")]),
       ("latin", [("flake.nix", "{ outputs = { self }: { read = [ (builtins.readFile ./word) ]; }; }")]),
       ("cursed", [("flake.nix", "{ outputs = { self }: let or = 1; same = x: x; in { value = builtins.length [ same or ]; }; }")]),
+      ("other", [("flake.nix", "{ outputs = { self }: { set.a = 2; }; }")]),
       ("empty", [("nothing", "")])
     ]
     $ \root run -> do
@@ -265,6 +276,9 @@ testFlakeEvalCLI = withTestShell $ \shell ->
           pathUrl = "path:" <> T.unpack (urlPathOf named)
           notProvided attributes = "error: flake '" <> T.pack pathUrl <> "' does not provide attribute " <> attributes
           onSystem = T.replace "SYSTEM" currentSystemStr
+          lockWritten = doesFileExist (root </> "needy" </> "flake.lock")
+          -- A run, with whether a line of its standard error holds the words.
+          saying text (code, out, err) = (code, out, any (text `T.isInfixOf`) err)
       dirtied <- eval "tracked" ["--json", ".#files"]
       _ <- fixtureGit (root </> "tracked") ["add", "-N", "loose"]
       changed <- eval "tracked" ["--json", ".#files"]
@@ -293,10 +307,24 @@ testFlakeEvalCLI = withTestShell $ \shell ->
           fails "no registry names a flake" (eval "empty" ["absent#set"]) ["error: cannot find flake 'flake:absent' in the flake registries"],
           fails "flakes have to be turned on" (run "named" "experimental-features =\n" ["eval", ".#set"]) ["warning: Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled", "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"],
           fails "an outputs specifier that does not read is refused" (eval "named" [".#two^"]) ["error: invalid extended outputs specifier '.#two^'"],
-          runTestM "a flake whose lock file lacks an input is refused, naming the input" $ do
-            (code, out, err) <- eval "needy" ["--json", ".#value"]
-            written <- doesFileExist (root </> "needy" </> "flake.lock")
-            pure (assertEqual "refused" (ExitFailure 1, [], True, False) (code, out, any ("has to change, which 'nova-nix flake lock' does:" `T.isSuffixOf`) err && any ("Added input 'leaf'" `T.isInfixOf`) err, written)),
+          runTestM "--no-update-lock-file refuses a lock file that has to change, and --no-write-lock-file and --override-input leave it as it is" $ do
+            refused <- eval "needy" ["--json", "--no-update-lock-file", ".#value"]
+            kept <- eval "needy" ["--json", ".#value", "--no-write-lock-file"]
+            overridden <- eval "needy" ["--json", "--override-input", "leaf", "path:" <> T.unpack (urlPathOf (root </> "other")), ".#value"]
+            written <- lockWritten
+            pure $
+              assertEqual "refused" (ExitFailure 1, [], True) (saying "requires lock file changes but they're not allowed due to '--no-update-lock-file'" refused)
+                `andThen` assertEqual "kept" (ExitSuccess, ["1"], True) (saying "not writing modified lock file of flake" kept)
+                `andThen` assertEqual "overridden" (ExitSuccess, ["2"], True) (saying "not writing modified lock file of flake" overridden)
+                `andThen` assertEqual "written" False written,
+          runTestM "an input that a flake's lock file lacks is locked and the file written, and nothing is said of it after" $ do
+            first <- eval "needy" ["--json", ".#value"]
+            written <- lockWritten
+            again <- eval "needy" ["--json", "--no-update-lock-file", ".#value"]
+            pure $
+              assertEqual "first" (ExitSuccess, ["1"], True) (saying "Added input 'leaf'" first)
+                `andThen` assertEqual "written" True written
+                `andThen` assertEqual "again" (ExitSuccess, ["1"], []) again,
           runTestM "a flake.nix that Git does not track is told of with the command that has it tracked, and one that is not there as such" $ do
             _ <- makeGitFixture (root </> "forgotten") [("other", "")]
             (_, _, missing) <- eval "forgotten" ["--json", "git+file://" <> T.unpack (urlPathOf (root </> "forgotten")) <> "#value"]
@@ -787,6 +815,24 @@ testFlakeLockCLI =
           pure $
             failsWith ("cannot write modified lock file of flake '" <> pathTo stored <> "'") refused
               `andThen` assertEqual "written" False written,
+        runTestM "a command that evaluates a flake commits its lock file as flake lock does, and evaluates the flake as it was before" $ do
+          worktree "seeing" ("{ inputs.leaf.url = \"" <> pathTo "leaf" <> "\"; nixConfig.commit-lock-file-summary = \"lock: bump\"; outputs = { self, leaf }: { seen = [ (self ? rev) (builtins.pathExists ./flake.lock) ]; }; }")
+          (code, out, _) <- run "seeing" "" ["eval", "--json", "--commit-lock-file", ".#seen"]
+          shown <- fixtureGit (root </> "seeing") ["show", "--format=%s", "--name-only", "HEAD"]
+          pure $
+            assertEqual "seen" (ExitSuccess, ["[true,false]"]) (code, out)
+              `andThen` assertEqual "commit" ["lock: bump", "flake.lock"] (filter (not . T.null) (T.lines shown)),
+        runTestM "with an input that is not locked it warns and keeps the lock file from being written, unless it is allowed" $ do
+          worktree "shifting" (leafAt "1")
+          put "shifting" (leafAt "2")
+          put "using" ("{ inputs.leaf.url = \"" <> gitTo "shifting" <> "\"; outputs = { self, leaf }: { inherit (leaf) value; }; }")
+          (code, out, warned) <- run "using" "" ["eval", "--json", ".#value"]
+          before <- isThere "using"
+          (allowed, again, _) <- run "using" "" ["eval", "--json", "--allow-dirty-locks", ".#value"]
+          after <- isThere "using"
+          pure $
+            assertEqual "not written" (ExitSuccess, ["2"], True, False) (code, out, any (("warning: not writing lock file of flake '" <> pathTo "using" <> "' because it has an unlocked input ('" <> gitTo "shifting") `T.isPrefixOf`) warned, before)
+              `andThen` assertEqual "allowed" (ExitSuccess, ["2"], True) (allowed, again, after),
         runTestM "an input's flake ID is not looked up where the registries are turned off" $ do
           put "by-name" (taking [("known", "known")])
           failsWith "'flake:known' is an indirect flake reference, but registry lookups are not allowed" <$> run "by-name" "use-registries = false\n" ["flake", "lock"],
