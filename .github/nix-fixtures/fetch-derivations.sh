@@ -38,11 +38,11 @@ fi
 #
 # curl waits a second before its first retry and twice as long before each
 # later one, so eight retries wait four minutes in all, to outlast a rate
-# limit.
+# limit.  On its own --retry leaves out a connection that is reset.
 fetch() {
   local got
   mkdir -p "$dest/$(dirname "$2")"
-  curl --fail --silent --show-error --location --retry 8 --output "$dest/$2" "$RAW/$1"
+  curl --fail --silent --show-error --location --retry 8 --retry-all-errors --output "$dest/$2" "$RAW/$1"
   got=$(git hash-object --no-filters "$dest/$2")
   if [ "$got" != "$3" ]; then
     echo "::error::$1 at $NIX_COMMIT is git blob $got, and upstream's tree has $3" >&2
