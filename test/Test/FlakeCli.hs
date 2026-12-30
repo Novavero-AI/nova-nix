@@ -790,6 +790,32 @@ testFlakeLockCLI =
         runTestM "an input's flake ID is not looked up where the registries are turned off" $ do
           put "by-name" (taking [("known", "known")])
           failsWith "'flake:known' is an indirect flake reference, but registry lookups are not allowed" <$> run "by-name" "use-registries = false\n" ["flake", "lock"],
+        runTestM "a name is what a flag maps it to, for a flake's inputs too, and the first flag that maps it is the one" $ do
+          put "by-known" (taking [("known", "known")])
+          let leafAs flags = (\(code, out, _) -> (code, out)) <$> run "empty" "" (["eval", "--json"] ++ flags ++ ["known#value"])
+          mapped <- leafAs ["--override-flake", "known", "../leaf"]
+          first <- leafAs ["--override-flake", "known", "../other", "--override-flake", "known", "../leaf"]
+          (code, _, _) <- flake "by-known" ["lock", "--override-flake", "known", "../leaf"]
+          held <- lockedIn (lockOf "by-known")
+          pure $
+            assertEqual "mapped" [(ExitSuccess, ["1"]), (ExitSuccess, ["2"])] [mapped, first]
+              `andThen` assertEqual "locked" (ExitSuccess, [("known", pathTo "leaf")]) (code, map (fmap (T.takeWhile (/= '?'))) held),
+        runTestM "the inputs of a flake are what it locks them to, whatever their references name now, and its lock file stays as it is" $ do
+          worktree "source-of" (leafAt "1")
+          put "having" (taking [("known", gitTo "source-of"), ("unlocked", pathTo "leaf")])
+          _ <- flake "having" ["lock"]
+          put "having" (taking [("known", gitTo "source-of"), ("unlocked", pathTo "leaf"), ("also", pathTo "other")])
+          before <- BS.readFile (lockOf "having")
+          put "source-of" (leafAt "2")
+          _ <- fixtureGit (root </> "source-of") ["commit", "--quiet", "--all", "-m", "2"]
+          let named name flags = (\(code, out, _) -> (code, out)) <$> run "empty" "" (["eval", "--json"] ++ flags ++ [name <> "#value"])
+          locked <- named "known" ["--inputs-from", "../having"]
+          added <- named "also" ["--inputs-from", "../having"]
+          overridden <- named "known" ["--override-flake", "known", "../other", "--inputs-from", "../having"]
+          after <- BS.readFile (lockOf "having")
+          pure $
+            assertEqual "values" [(ExitSuccess, ["1"]), (ExitSuccess, ["2"]), (ExitSuccess, ["2"])] [locked, added, overridden]
+              `andThen` assertEqual "lock file" before after,
         fails
           "flake update is given inputs, and a flake by --flake"
           (flake "leaf" ["update", "./leaf"])

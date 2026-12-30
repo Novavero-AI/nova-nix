@@ -65,6 +65,7 @@ import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Cli.Flake (FlakeCommand, flakeArgument, flakeCommands, flakeLocker)
 import Nix.Cli.Locking (LockFlag, lockFlag)
+import Nix.Cli.RegistryFlag (RegistryFlag, registryFlag)
 import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), DaemonPart (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
@@ -72,6 +73,7 @@ import Nix.Daemon.Protocol (ContentAddressMethod (..))
 import Nix.Daemon.StoreChoice (StoreFlag (..))
 import Nix.Develop.Shell (EnvironmentBase (..), NameMatching, nameMatchingFor, sameVariable)
 import Nix.Eval.Print (XmlLocations (..))
+import Nix.Flake.Registry (RegistryEntry)
 import Nix.Hash (FileIngestionMethod (..), parseHashAlgo, sha256Algo)
 import Nix.Host (currentHost)
 import Nix.Init (Overwrite (..))
@@ -128,6 +130,12 @@ data CliOpts = CliOpts
     optAcceptFlakeConfig :: !(Maybe Bool),
     -- | The flags that say how a flake is locked, in the order given.
     optLockFlags :: ![LockFlag],
+    -- | The flags that map flakes to others, in the order given.
+    optRegistryFlags :: ![RegistryFlag],
+    -- | The registry entries those flags come to: none as the command line is
+    -- parsed, since reading them takes the disk, and for a flake's inputs a
+    -- fetch ("Command.Registries").
+    optRegistryEntries :: ![RegistryEntry],
     -- | @--trace-verbose@: upstream's trace-verbose, turned on for this run.
     optTraceVerbose :: !Bool,
     -- | @--no-allow-import-from-derivation@: upstream's
@@ -999,7 +1007,7 @@ parseArgs = parseArgsMatching (nameMatchingFor currentHost)
 -- are one variable as the matching says: the shell's environment holds one
 -- variable for each, so the refusals are made for the names it would join.
 parseArgsMatching :: NameMatching -> [String] -> Either String CliOpts
-parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged Nothing [] False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
+parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged Nothing [] [] [] False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -1088,6 +1096,8 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       goTarget kind (opts {optTrustedKey = Just key}) targetArgs rest
     goTarget kind opts targetArgs args
       | Just (apply, rest) <- lookupPathFlag args = goTarget kind (apply opts) targetArgs rest
+      | Just given <- registryFlag args =
+          given >>= \(flag, rest) -> goTarget kind (withRegistryFlag flag opts) targetArgs rest
     goTarget kind opts targetArgs (flag : features : rest)
       | flag == extraFeaturesFlag = goTarget kind (withFeatures features opts) targetArgs rest
     goTarget kind opts targetArgs (flag : name : value : rest)
@@ -1258,6 +1268,8 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goFlakeCommand command opts args
       | Just given <- lockFlag (flakeLocker command) args =
           given >>= \(flag, rest) -> goFlakeCommand command (opts {optLockFlags = optLockFlags opts ++ [flag]}) rest
+      | Just given <- registryFlag args =
+          given >>= \(flag, rest) -> goFlakeCommand command (withRegistryFlag flag opts) rest
     goFlakeCommand _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goFlakeCommand command opts (argument : rest) =
@@ -1719,6 +1731,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     -- value to the configured ones.
     extraFeaturesFlag = "--extra-experimental-features"
     withFeatures features opts = opts {optExtraExperimentalFeatures = optExtraExperimentalFeatures opts ++ [features]}
+    withRegistryFlag flag opts = opts {optRegistryFlags = optRegistryFlags opts ++ [flag]}
     -- The result link, under both of nix-build's spellings.
     outLinkFlags = ["-o", "--out-link"]
     -- The folder of a bundle, whose short spelling is that of the link of a

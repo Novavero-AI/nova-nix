@@ -2604,6 +2604,48 @@
       ]
     },
     {
+      "argument": "FROM TO",
+      "commands": [
+        "nova-nix eval",
+        "nova-nix instantiate",
+        "nova-nix build",
+        "nova-nix bundle",
+        "nova-nix develop",
+        "nova-nix print-dev-env",
+        "nova-nix trust",
+        "nova-nix derivation show",
+        "nova-nix flake lock",
+        "nova-nix flake update",
+        "nova-nix profile add"
+      ],
+      "description": "Take what refers to the flake `FROM`, such as `nixpkgs`, for the flake `TO` refers to, before any flake registry is looked at",
+      "name": "--override-flake",
+      "spellings": [
+        "--override-flake"
+      ]
+    },
+    {
+      "argument": "FLAKE",
+      "commands": [
+        "nova-nix eval",
+        "nova-nix instantiate",
+        "nova-nix build",
+        "nova-nix bundle",
+        "nova-nix develop",
+        "nova-nix print-dev-env",
+        "nova-nix trust",
+        "nova-nix derivation show",
+        "nova-nix flake lock",
+        "nova-nix flake update",
+        "nova-nix profile add"
+      ],
+      "description": "Take each input of the flake `FLAKE` refers to, by its name, for what that flake locks it to, before any flake registry is looked at",
+      "name": "--inputs-from",
+      "spellings": [
+        "--inputs-from"
+      ]
+    },
+    {
       "argument": "FLAKE",
       "commands": [
         "nova-nix flake update"

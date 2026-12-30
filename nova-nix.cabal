@@ -586,6 +586,7 @@ library cli
     Nix.Cli.Locking
     Nix.Cli.Missing
     Nix.Cli.Reference
+    Nix.Cli.RegistryFlag
     Nix.Cli.Release
     Nix.Cli.Self.Elevate
     Nix.Cli.Self.Install
@@ -675,6 +676,7 @@ executable nova-nix
     Command.Flake
     Command.Locking
     Command.NamedFlake
+    Command.Registries
     Command.Session
     Command.Target
     Paths_nova_nix

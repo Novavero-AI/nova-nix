@@ -5442,6 +5442,7 @@ cliLine name flagName spelling values = case flagName of
 cliShortfall :: Ref.FlagName -> Text -> [String] -> String
 cliShortfall flagName spelling values = case (flagName, values) of
   (Ref.ShellCommandFlag, _) -> "error: --command requires at least one argument"
+  (Ref.OverrideFlakeFlag, _) -> "--override-flake requires two flake references"
   (Ref.OverrideInputFlag, _) -> "--override-input requires an input path and a flake reference"
   (_, [_, _]) -> T.unpack spelling <> " requires a name and a value"
   _ -> T.unpack spelling <> " requires a value"

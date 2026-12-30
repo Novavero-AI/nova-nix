@@ -1,0 +1,1 @@
+- **`--override-flake FROM TO` and `--inputs-from FLAKE` say what a flake's name means for one command.** The commands that evaluate and those on a flake take them. The first maps one flake to another, and the second each input of a flake to what that flake locks it to, before any flake registry is looked at.
