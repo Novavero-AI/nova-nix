@@ -268,6 +268,12 @@ lockFile() {
   if [ -e flake.lock ]; then cat flake.lock; else echo "no flake.lock"; fi
 }
 
+# The lock file a flag names, and the flake's own.
+otherLockFile() {
+  if [ -e other.lock ]; then cat other.lock; else echo "no other.lock"; fi
+  lockFile
+}
+
 # Run one side's command, keeping its status, its standard output and
 # error and its product, each in a file named for the side.  Each row has a
 # cache directory of its own on each side, so none is answered by what an
@@ -1928,10 +1934,6 @@ lockCases() {
   echo
 
   echo "== flake lock with its flags =="
-  otherLockFile() {
-    if [ -e other.lock ]; then cat other.lock; else echo "no other.lock"; fi
-    lockFile
-  }
   inCopyOf "$flakes/one" writing otherLockFile prints "flake lock with --output-lock-file" flake lock --output-lock-file other.lock
   inCopyOf "$flakes/one" writing lockFile prints "flake lock with --reference-lock-file" flake lock --reference-lock-file "$flakes/gaining/flake.lock"
   if upstreamAtLeast 2.34.9; then
@@ -1965,8 +1967,6 @@ lockCases() {
     inCopyOf "$versioned" writing status prints "flake lock of a revision of a Git work tree writes to the work tree" \
       flake lock "git+file://$work?rev=$(git -C "$versioned" rev-parse HEAD)"
     locks "flake lock with --commit-lock-file of a flake that is in no repository" one lock --commit-lock-file
-    inCopyOf "$flakes/a" writing otherLockFile prints "flake metadata with --no-write-lock-file and --output-lock-file of a locked flake" \
-      flake metadata --json --no-write-lock-file --output-lock-file other.lock
     # The second flake is the first as an override of its relative input
     # leaves it.
     flake above "$(ofInputs 'sub.url = "path:./sub";')" "$(lockOf "$(relativeNode sub ./sub),$(rootNode '{"sub":"sub"}')")"
@@ -2098,6 +2098,8 @@ commandsCases() {
     prints "flake metadata --json of a flake with no inputs" flake metadata --json "path:$flakes/leaf"
     prints "flake metadata --json of a locked flake" flake metadata --json "path:$flakes/deep"
     prints "flake info, which is flake metadata" flake info --json "path:$flakes/leaf"
+    inCopyOf "$flakes/a" writing otherLockFile prints "flake metadata with --no-write-lock-file and --output-lock-file of a locked flake" \
+      flake metadata --json --no-write-lock-file --output-lock-file other.lock
   fi
   if upstreamAtLeast 2.36.1; then
     prints "flake metadata --json of a Git flake" flake metadata --json "git+file://$gitFlake"
