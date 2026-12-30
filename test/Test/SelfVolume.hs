@@ -1010,7 +1010,12 @@ testSelfVolumeIO = do
         pure $
           assertEqual "failed" (ExitFailure 1, "out\nerr\n") failed
             `andThen` assertEqual "passed" (ExitSuccess, "out\n") passed
-            `andThen` assertEqual "long" (4000 * 41) (BS.length much)
+            `andThen` assertEqual "long" (4000 * 41) (BS.length much),
+      -- The input is more than a pipe holds, so its write is under way as
+      -- the program ends.
+      runTestM "a program that ends before it has read its input is answered with why it ended" $ do
+        ended <- systemRun (macSystem (\_ -> pure ())) "/bin/sh" ["-c", "echo the volume is busy >&2; exit 3"] (BS.replicate (1024 * 1024) 0x78)
+        pure (assertEqual "answer" (ExitFailure 3, "the volume is busy\n") ended)
     ]
   where
     performAll = \case
