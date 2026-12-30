@@ -9,8 +9,7 @@ Nix installation, a compiler or git.
 
 - Linux on x86_64 with glibc 2.38 or newer, and the GMP and zlib libraries
   (`libgmp.so.10` and `libz.so.1`).
-- `curl`, and `sudo` to create `/nix`. The installer asks for your password
-  when it needs root.
+- `curl`, and `sudo` to create `/nix`, which asks for your password.
 - No other Nix installation. Where upstream Nix manages `/nix/store`, nova-nix
   needs a store of its own, which this page does not set up.
 
@@ -18,16 +17,15 @@ Nix installation, a compiler or git.
 
 In a terminal, as yourself:
 
-```console
-$ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
 ```
 
-The installer checks the release against its published checksums, puts
-nova-nix in `~/.nova-nix`, creates the store at `/nix` owned by you, and adds
-nova-nix to `PATH` in `~/.profile`, the bash startup files you have,
-`~/.zshenv` when zsh is installed and fish's `conf.d` when fish is. Open a new
-terminal, so your shell reads the changed startup files, and check that
-nova-nix runs:
+This checks the release against its published checksums and runs it. nova-nix
+says what it will do and asks before it does it: it puts itself in
+`~/.nova-nix`, creates the store in `/nix`, which it makes yours, and adds a
+line to your shells' startup files that puts nova-nix on `PATH`. Open a new
+terminal, so your shell reads them, and check that it runs:
 
 ```console
 $ nova-nix eval --expr '1 + 2'
@@ -76,20 +74,22 @@ as `history` numbers them.
 
 ## Uninstall
 
-Run the installer with `--uninstall` and `--remove-store`. That removes
-nova-nix, the lines the installer added to your startup files, the store and
-your profiles. It may ask for your password again, to
-remove `/nix`:
-
-```console
-$ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --remove-store
+```sh
+nova-nix self uninstall
 ```
 
-Leave out `--remove-store` to keep the store, so a later install finds
-everything you built or downloaded.
+It says what it would remove and asks before it does. It keeps the store in
+`/nix`, so a later install finds everything you built or downloaded. To remove
+the store, your profiles and what nova-nix has downloaded as well:
 
-The `result` link the build left in the current folder leads into the store
-that is gone. `rm result` removes the link alone:
+```sh
+nova-nix self uninstall --remove-store
+```
+
+`nova-nix self uninstall --help` says what each removes and what it leaves.
+
+After `--remove-store`, the `result` link the build left in the current folder
+leads into a store that is gone. This removes the link alone:
 
 ```console
 $ rm result
