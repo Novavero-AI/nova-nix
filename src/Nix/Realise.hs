@@ -142,7 +142,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..), transitiveDeps)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), derivationType)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), absentOutputMessage, derivationType)
 import Nix.Derivation.Options (DerivationOptions (..), attributeRefusal, derivationAttrs, derivationOptions)
 import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText)
 import System.Exit (ExitCode (..))
@@ -784,7 +784,7 @@ realiseFailureMessage realDir failure = case failure of
   MissingDerivation drvPath ->
     TE.encodeUtf8 ("cannot build missing derivation '" <> logical drvPath <> "'")
   MissingOutputs drvPath names ->
-    TE.encodeUtf8 ("derivation '" <> logical drvPath <> "' does not have wanted outputs '" <> NE.head names <> "'")
+    TE.encodeUtf8 (absentOutputMessage drvPath (NE.head names))
   MissingSource source drvPath ->
     TE.encodeUtf8 ("dependency '" <> logical source <> "' of '" <> logical drvPath <> "' does not exist, and substitution is disabled")
   SourcesFailed drvPath drv sources -> TE.encodeUtf8 (cannotBuildMessage drvPath (Just drv) (dependenciesFailed (length sources)))

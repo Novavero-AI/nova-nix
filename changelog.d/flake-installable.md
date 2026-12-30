@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Installable` says what an attribute of a flake names to a command that builds, installs or shows it, and `Nix.Eval.DerivedPath.singleDerivedTarget` takes the line of context its refusals are given. `Nix.Derivation` exports `absentOutputMessage`.

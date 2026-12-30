@@ -427,6 +427,7 @@ import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.FileRead (testFileRead)
 import Test.FileWrite (testFileWrite)
 import Test.Flake (testCallFlake, testFlakeFiles, testFlakeTree, testGetFlake)
+import Test.FlakeInstallable (testFlakeInstallables)
 import Test.FlakeLock (testLockFileChanges, testLockFileInputs, testLockFileReading, testLockFileWriting)
 import Test.FlakeLocking (testLockPlan, testLockWalk)
 import Test.FlakeOutputs (testFlakeCheck, testFlakeShow)
@@ -963,6 +964,7 @@ runSuite = do
           testLockWalk,
           testLockPlan,
           testFlakeLook,
+          testFlakeInstallables,
           testTarReader,
           testTarSink,
           testTarTimes,

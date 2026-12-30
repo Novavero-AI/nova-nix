@@ -59,6 +59,7 @@ module Nix.Derivation
     DerivationOutput (..),
     DerivationType (..),
     derivationType,
+    absentOutputMessage,
     fixedOutput,
     impureOutputHash,
 
@@ -591,6 +592,11 @@ drvFile name drv =
   where
     aterm = toATerm drv
     references = drvInputSrcs drv <> Map.keys (drvInputDrvs drv)
+
+-- | The refusal of an output, by its name, that the derivation at a path does
+-- not have.
+absentOutputMessage :: StorePath -> Text -> Text
+absentOutputMessage drvPath name = "derivation '" <> SP.storePathToText SP.defaultStoreDir drvPath <> "' does not have wanted outputs '" <> name <> "'"
 
 -- | What a derivation's file name ends in, after the derivation's name.
 drvExtension :: Text

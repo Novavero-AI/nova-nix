@@ -185,7 +185,7 @@ spellingOf name = "/nix/store/00000000000000000000000000000000-" <> name
 targetOf :: Text -> Either Text (Maybe DerivedTarget)
 targetOf source = case parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> Left (T.pack (show err))
-  Right parsed -> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed >>= singleDerivedTarget Nothing)
+  Right parsed -> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed >>= singleDerivedTarget "")
 
 -- | What a path or a string names as a target, as upstream's installables
 -- read it, in the pure evaluator.
@@ -231,9 +231,10 @@ testDerivedTargetsIO = do
         Left err -> pure (Left (untracedFailure (T.pack (show err))))
         Right parsed -> do
           st <- testEvalState storeDir baseDir
-          runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed >>= singleDerivedTarget attrPath)
+          runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed >>= singleDerivedTarget (namedLine attrPath))
       discarded = "builtins.unsafeDiscardStringContext d.drvPath"
-      namedBy attrPath = ["while evaluating the attribute '" <> fromMaybe "" attrPath <> "'"]
+      namedLine attrPath = "while evaluating the attribute '" <> fromMaybe "" attrPath <> "'"
+      namedBy attrPath = [namedLine attrPath]
       refusedWith label attrPath expectedTrace source expected = runTestM label $ do
         found <- targetIn attrPath source
         pure $ case found of
