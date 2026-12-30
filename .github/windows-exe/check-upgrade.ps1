@@ -73,8 +73,7 @@ $newProgram = Join-Path $new 'bin\nova-nix.exe'
 $extra = 'share\nova-nix\another-release'
 $scope = @(if ($EveryUser) { '--daemon' })
 
-# The installer and the uninstaller run as a user runs them, in Windows
-# PowerShell.
+# The installer runs as a user runs it, in Windows PowerShell.
 function Invoke-Script([string[]]$Arguments) {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File @Arguments | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "$Arguments exited $LASTEXITCODE" }
