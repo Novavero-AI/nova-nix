@@ -40,12 +40,16 @@ module Nix.Fetch.Input
     -- * Final inputs
     isFinalInput,
     finalInput,
+    finalAttr,
     notFinalInput,
     heldToFinal,
 
     -- * Fetched inputs
     FetchedInput (..),
     lockedInput,
+
+    -- * What an input names
+    inputRelativePath,
 
     -- * Git names
     isLegalRefName,
@@ -64,10 +68,11 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
+import Nix.ErrorText (escapedControls)
 import Nix.Eval.Policy (ForgeArchives (..), PathRules)
 import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, flakesFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, attrsJsonText, attrsToQuery, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
-import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), UrlScheme (..), authHost, bytesToTextLossy, fixGitUrl, parseUrl, parseUrlScheme, pathToUrlPath, refuse, renderAuthority, renderUrl, urlPathSegments, urlPathToPath)
+import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), UrlScheme (..), authHost, bytesToTextLossy, fixGitUrl, isRootedHostPath, parseUrl, parseUrlScheme, pathToUrlPath, refuse, renderAuthority, renderUrl, urlPathSegments, urlPathToPath)
 import Nix.Hash (bytesToHexText, parseAnyHash, parseNarHash)
 import Nix.Json (Json (..), parseJson, renderJson)
 import Nix.Refusal (refusalText)
@@ -274,7 +279,7 @@ gitFromAttrs ctx attrs = do
   when (any (`Map.member` attrs) ["verifyCommit", "keytype", "publicKey", "publicKeys"]) $
     either refuse pure (requireFeature verifiedFetchesFeature (icFeatures ctx))
   _ <- maybeBoolAttr "verifyCommit" attrs
-  maybeStrAttr "ref" attrs >>= mapM_ (\ref -> unless (isLegalRefName ref) (refuse ("invalid Git branch/tag name '" <> bytesToTextLossy ref <> "'")))
+  maybeStrAttr "ref" attrs >>= mapM_ (\ref -> unless (isLegalRefName ref) (refuse ("invalid Git branch/tag name '" <> escapedControls (bytesToTextLossy ref) <> "'")))
   url <- strAttr "url" attrs >>= fixGitUrl (icPathRules ctx)
   let fixed = Map.insert "url" (str (renderUrl url)) attrs
   mapM_ (`maybeBoolAttr` fixed) ["shallow", "submodules", "allRefs"]
@@ -318,7 +323,7 @@ forgeFromAttrs features attrs = do
   rev <- maybeStrAttr "rev" attrs
   case (ref, rev) of
     (Just r, Just v) ->
-      refuse ("input " <> attrsJsonText attrs <> " contains both a commit hash ('" <> bytesToTextLossy v <> "') and a branch/tag name ('" <> bytesToTextLossy r <> "')")
+      refuse ("input " <> attrsJsonText attrs <> " contains both a commit hash ('" <> escapedControls (bytesToTextLossy v) <> "') and a branch/tag name ('" <> escapedControls (bytesToTextLossy r) <> "')")
     _ -> pure ()
   mapM_ (parseHashAs features (Just sha1Algo)) rev
   forM_ ref $ \r -> unless (isLegalRefName r) (refuse ("input " <> attrsJsonText attrs <> " contains an invalid branch/tag name"))
@@ -346,7 +351,7 @@ mercurialUrlAttrs url
 mercurialFromAttrs :: Attrs -> Checked Attrs
 mercurialFromAttrs attrs = do
   _ <- strAttr "url" attrs >>= parseUrl Strict
-  maybeStrAttr "ref" attrs >>= mapM_ (\ref -> unless (matchesRefRegex ref) (refuse ("invalid Mercurial branch/tag name '" <> bytesToTextLossy ref <> "'")))
+  maybeStrAttr "ref" attrs >>= mapM_ (\ref -> unless (matchesRefRegex ref) (refuse ("invalid Mercurial branch/tag name '" <> escapedControls (bytesToTextLossy ref) <> "'")))
   pure attrs
 
 -- | The indirect scheme's reading of a @flake:@ URL: an id, then a
@@ -422,7 +427,7 @@ inputFromAttrs ctx attrs = do
       requireSchemeFeature ctx scheme
       forM_ (Map.keys attrs) $ \name ->
         unless (name `elem` ["type", finalAttr] || name `elem` allowedAttrs scheme) $
-          refuse ("input attribute '" <> name <> "' not supported by scheme '" <> schemeName scheme <> "'")
+          refuse ("input attribute '" <> escapedControls name <> "' not supported by scheme '" <> schemeName scheme <> "'")
       Input (Just scheme) <$> schemeFromAttrs ctx scheme attrs
     [] -> pure (Input Nothing attrs)
   input <$ fixupInput input
@@ -474,7 +479,7 @@ schemeFromAttrs ctx scheme attrs = case scheme of
   SchemeMercurial -> mercurialFromAttrs attrs
   SchemeIndirect -> do
     flakeId <- strAttr "id" attrs
-    unless (isFlakeId flakeId) $ refuse ("'" <> bytesToTextLossy flakeId <> "' is not a valid flake ID")
+    unless (isFlakeId flakeId) $ refuse ("'" <> escapedControls (bytesToTextLossy flakeId) <> "' is not a valid flake ID")
     pure attrs
   SchemePath -> attrs <$ strAttr "path" attrs
 
@@ -589,6 +594,13 @@ narHashText digest = "sha256-" <> TE.encodeUtf8 (B64.encode digest)
 -- | The name an input's tree is stored under.
 inputName :: Attrs -> Checked ByteString
 inputName attrs = fromMaybe "source" <$> maybeStrAttr "name" attrs
+
+-- | The path of a path input that starts at no root ('isRootedHostPath'),
+-- which names a place in the tree of the flake that has the input.
+inputRelativePath :: InputContext -> Input -> Maybe ByteString
+inputRelativePath ctx (Input scheme attrs) = case (scheme, Map.lookup "path" attrs) of
+  (Just SchemePath, Just (AttrString path)) | not (isRootedHostPath (icPathRules ctx) path) -> Just path
+  _ -> Nothing
 
 -- | A digest in lower-case hex, as a Git revision is written.
 gitRev :: ByteString -> ByteString

@@ -20010,6 +20010,7 @@ testDrivelessPathsIO = do
       -- against the fixture directory with its drive, or a string that
       -- spells the drive where a fetch takes no path.
       same label drivelessSide qualifiedSide = gives label ("(" <> drivelessSide <> ") == (" <> qualifiedSide <> ")") (VBool True)
+      treeOf path = "(builtins.fetchTree { type = \"path\"; path = " <> path <> "; }).outPath"
       restricted roots = evalPolicyIO restrictedPolicy roots [] dir
       readsUnder label roots source =
         runTestM label $ (\r -> assertRight label r (assertEqual label (mkStr "probe"))) <$> restricted roots source
@@ -20042,6 +20043,9 @@ testDrivelessPathsIO = do
         same "builtins.path" ("builtins.path { path = " <> pathOf "sub" <> "; }") "builtins.path { path = ./sub; }",
         same "filterSource" ("builtins.filterSource (p: t: true) " <> pathOf "sub") "builtins.filterSource (p: t: true) ./sub",
         same "fetchurl of a file URL" ("builtins.fetchurl \"file://" <> driveless <> "/f.txt\"") ("builtins.fetchurl \"file://" <> qualified <> "/f.txt\""),
+        runTestM "a path input" $
+          (\r -> assertRight "a path input" r (assertEqual "a path input" (VBool True)))
+            <$> evalPolicyIO unrestrictedPolicy {epExperimentalFeatures = parseFeatures "fetch-tree flakes"} [] [] dir (treeOf (str "sub") <> " == " <> treeOf (quoted (qualified <> "/sub"))),
         same "fetchGit of a local path" ("(builtins.fetchGit " <> str "repo" <> ").outPath") ("(builtins.fetchGit " <> quoted (qualified <> "/repo") <> ").outPath"),
         readsUnder "a root allowed with no drive admits its drive-qualified spelling" [driveless] ("builtins.readFile " <> quoted (qualified <> "/f.txt")),
         readsUnder "a root allowed with its drive admits the drive-less spelling" [qualified] ("builtins.readFile " <> str "f.txt")

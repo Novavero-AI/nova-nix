@@ -542,6 +542,13 @@ Upstream takes `github.com=` for an empty token, which GitHub refuses, and after
 repository, and not one of `github.com/owner`. A slash between the groups of a
 GitLab owner can be `%2F` in `access-tokens` too.
 
+### Flake lock files
+
+A message about a `flake.lock` shows a control character in a name from it as an
+escape such as `\u001b`, where upstream writes it as it is. The file may be
+someone else's, and a name could hide the next line of what is shown, or end a
+line and begin a false one.
+
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`,

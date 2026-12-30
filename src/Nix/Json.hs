@@ -1,3 +1,5 @@
+{-# LANGUAGE LambdaCase #-}
+
 -- | JSON as upstream Nix writes and reads it.
 --
 -- Upstream serializes through nlohmann::json, so @builtins.toJSON@, the
@@ -25,6 +27,15 @@ module Nix.Json
     expectJson,
     jsonTypeName,
 
+    -- * Conversions
+    jsonAsBool,
+    jsonAsText,
+    jsonAsArray,
+    jsonMembers,
+    jsonItems,
+    versionMember,
+    documentVersion,
+
     -- * Parsing
     IntegerRange (..),
     JsonBuilder (..),
@@ -45,7 +56,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (chr, ord)
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import Data.List (intersperse)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -221,6 +232,75 @@ exponentDigits e
     padded n
       | n < 10 = '0' : show n
       | otherwise = show n
+
+-- ---------------------------------------------------------------------------
+-- Conversions
+-- ---------------------------------------------------------------------------
+
+-- | A value of the type nlohmann converts it to, or its refusal of a value
+-- of another type, given the name it gives the type and the match that
+-- takes the value when it has it.
+convertJson :: Text -> (Json -> Maybe a) -> Json -> Either Text a
+convertJson expected match value =
+  maybe (Left ("[json.exception.type_error.302] type must be " <> expected <> ", but is " <> jsonTypeName value)) Right (match value)
+
+-- | A value converted to a Boolean, which only a Boolean is.
+jsonAsBool :: Json -> Either Text Bool
+jsonAsBool = convertJson "boolean" $ \case
+  JsonBool b -> Just b
+  _ -> Nothing
+
+-- | A value converted to a string, which only a string is.
+jsonAsText :: Json -> Either Text Text
+jsonAsText = convertJson "string" $ \case
+  JsonString s -> Just s
+  _ -> Nothing
+
+-- | A value converted to a list, which only an array is.
+jsonAsArray :: Json -> Either Text [Json]
+jsonAsArray = convertJson "array" $ \case
+  JsonArray elements -> Just elements
+  _ -> Nothing
+
+-- | The members nlohmann's index by a name finds a value among: an
+-- object's, none for null, which the index makes an object, and any other
+-- value refused.
+jsonMembers :: Json -> Either Text (Map Text Json)
+jsonMembers value = case value of
+  JsonObject members -> Right members
+  JsonNull -> Right Map.empty
+  other -> Left ("[json.exception.type_error.305] cannot use operator[] with a string argument with " <> jsonTypeName other)
+
+-- | What nlohmann's iteration over a value's items visits: an object's
+-- members, an array's elements under their indices, none for null, and any
+-- other value once under an empty name.
+jsonItems :: Json -> [(Text, Json)]
+jsonItems value = case value of
+  JsonNull -> []
+  JsonObject members -> Map.toList members
+  JsonArray elements -> zip (map (T.pack . show) [0 :: Int ..]) elements
+  other -> [("", other)]
+
+-- | The member that says which version of its format a document is in.
+versionMember :: Text
+versionMember = "version"
+
+-- | A document's @version@ as a C @int@, 0 when it has none, as nlohmann
+-- converts a value to one: an integer wrapped to 32 bits, two's complement,
+-- so 4294967298 is 2; a fraction truncated toward zero, then wrapped the
+-- same way, where C++ leaves one past an @int@'s range undefined; and a
+-- Boolean 0 or 1.  Any other value, or a document that is no object, is
+-- refused.
+documentVersion :: Json -> Either Text Int32
+documentVersion document = case document of
+  JsonObject members -> maybe (Right 0) (convertJson "number" cInt) (Map.lookup versionMember members)
+  other -> Left ("[json.exception.type_error.306] cannot use value() with " <> jsonTypeName other)
+  where
+    cInt value = case value of
+      JsonInt n -> Just (fromInteger n)
+      JsonFloat d -> Just (fromInteger (truncate d))
+      JsonBool b -> Just (if b then 1 else 0)
+      _ -> Nothing
 
 -- ---------------------------------------------------------------------------
 -- Parsing
@@ -559,7 +639,11 @@ scanString input open = go [] (open + 1) (open + 1)
 -- | A byte a string holds as it is: printable ASCII but the quote and the
 -- backslash.
 isPlainStringByte :: Word8 -> Bool
-isPlainStringByte byte = byte >= 0x20 && byte < 0x80 && byte /= 0x22 && byte /= 0x5C
+isPlainStringByte byte = byte >= 0x20 && byte < firstNonAscii && byte /= 0x22 && byte /= 0x5C
+
+-- | The lowest byte that is not ASCII.
+firstNonAscii :: Word8
+firstNonAscii = 0x80
 
 -- | The byte a one-character escape stands for.
 escapedByte :: Word8 -> Maybe Word8

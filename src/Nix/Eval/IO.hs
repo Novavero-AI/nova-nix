@@ -1261,18 +1261,20 @@ data SourceAt = SourceAt
 
 -- | What is at the path a @path@ input gives, made canonical lexically before
 -- anything is read, as it is, a symlink as a symlink, past the access checks
--- and from the host's file system, or from the store where the store holds
--- it as a source.  A path that cannot be reached is refused as upstream's
--- open of it refuses it ('openingFileMessage').
+-- and from the host's file system, a path with no drive on the store's
+-- ('locatedPath'), or from the store where the store holds it as a source.  A
+-- path that cannot be reached is refused as upstream's open of it refuses it
+-- ('openingFileMessage').
 sourceAt :: Text -> Input -> EvalIO SourceAt
 sourceAt shown input = do
+  st <- EvalIO ask
   declared <- inputAttr (strAttr "path") input
   path <- canonPathValue <$> either (const (throwEvalError ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure (TE.decodeUtf8' declared)
   unless (isAbsolutePath currentHost path) $ throwEvalError ("cannot fetch input '" <> shown <> "' because it uses a relative path")
   stored <- case SP.parseStorePath SP.defaultStoreDir path of
     Just sp | SP.spName sp == "source" -> storePathHeld sp
     _ -> pure False
-  file <- if stored then evalStoreTextPath path else pure (T.unpack path)
+  file <- if stored then evalStoreTextPath path else pure (T.unpack (locatedPath st path))
   wrapIO (try (statSource file)) >>= either (throwEvalError . openingFileMessage path) pure
   pure (SourceAt path file stored)
 
