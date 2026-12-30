@@ -47,10 +47,10 @@ import Foreign.C.Types (CInt (..))
 import Nix.Builder.Sandbox.Spawn (bytesFilePath)
 import Nix.Builder.Settings (bundledFolder, helperBeside)
 import Nix.Cli.Daemon.Posix.Darwin (darwinPlaces)
-import Nix.Cli.Daemon.Posix.Host
-import Nix.Cli.Daemon.Posix.InstallPlan
+import Nix.Cli.Daemon.Posix.Host (Accounts (..), Host (..), Places (..))
+import Nix.Cli.Daemon.Posix.InstallPlan (InstallFound (..))
 import Nix.Cli.Daemon.Posix.Linux (linuxPlaces)
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.Plan (Convention (..), Fault (..), Found (..), Kind (..), NixDir (..), Node (..), Order (..), Owner (..), Record (..), Refusal (..), Rule (..), ServiceFile (..), Should (..), Step (..), Survey (..), buildGroupName, buildUserId, buildUserName, buildUserNumbers, buildsIn, cleanSurvey, covers, entered, faultOf, handBackRule, handBackStore, installTraces, ownMounts, poolDirIn, programDirIn, recordIn, refusalText, refusedMounts, sharedStoreMode, socketDirIn, stateDirIn, storeIn, takeOutsideRule, takeStoreRule, takeStoreTop, takeTop, varDirIn)
 import Nix.Cli.Self.Posix.Files (statusAt)
 import Nix.Store.Tree (flushFile, removeTree)
 import Nix.Store.Upstream (upstreamDatabasePath)

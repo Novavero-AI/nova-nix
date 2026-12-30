@@ -54,7 +54,7 @@ import qualified Data.Text as T
 import Nix.Cli.Exchange (binFolder, lockName, nextName, posixInstallName, programEntry)
 import Nix.Cli.Self.Plan (Place (..), StoreFate (..), StorePart (..), storePartArguments, storePartFailed)
 import Nix.Cli.Self.Posix.Files (attempt, kindAt, kindOf, renameOver, statusAt)
-import Nix.Cli.Self.Posix.Plan
+import Nix.Cli.Self.Posix.Plan (Found (..), NixRoot (..), Step (..), VolumeRemoval (..), VolumeUse (..), everyUserMarks, insideStore, placeOf, takesStore)
 import qualified Nix.Cli.Self.Posix.Volume as Volume
 import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import Nix.Cli.Self.Run (Machine (..))

@@ -29,13 +29,13 @@ import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Cli.Daemon.Command (windowsOnly)
-import Nix.Cli.Daemon.Posix.InstallPlan
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.InstallPlan (InstallFound (..), Platform (..), installPlan, stepsAfterMaking, unitText)
 import Nix.Profile.Generation (Changes (..))
 import Test.DaemonUninstallPosix (bare, ourAccount)
 import Test.Harness (allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Fault (..), Found (..), Group (..), NixDir (..), Owner (..), Record (..), Refusal (..), ServiceFile (..), Step (..), Survey (..), buildUserId, buildUserName, buildsIn, cleanSurvey, linuxConvention)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
@@ -54,6 +54,8 @@ import System.FilePath (takeDirectory, (</>))
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.User as User
 import Test.DaemonTree (nodeAt, onFolder, otherGroup, placesIn, writeNode)
+#else
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Fault (..), Found (..), Group (..), NixDir (..), Owner (..), Record (..), Refusal (..), ServiceFile (..), Step (..), Survey (..), buildUserName, cleanSurvey, linuxConvention)
 #endif
 
 -- ---------------------------------------------------------------------------

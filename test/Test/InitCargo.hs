@@ -14,9 +14,9 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Init.Cargo (cargoDetector)
-import Nix.Init.Recipe
+import Nix.Init.Recipe (Detector (..), Draft (..), Looks (..), Recipe (..), RecipeSource (..), Servers (..))
 import Nix.Json (Json (..))
-import Test.Harness
+import Test.Harness (TestResult, allFailures, assertEqual, quickly, runTest, runTestM)
 import Test.Init (folderOfFiles)
 import qualified Test.QuickCheck as QC
 

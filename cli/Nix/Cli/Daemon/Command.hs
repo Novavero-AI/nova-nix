@@ -25,8 +25,8 @@ import Data.Bifunctor (first)
 import qualified Data.Text as T
 import qualified Nix.Cli.Daemon.Posix as Posix
 import Nix.Cli.Daemon.Posix.Host (Host (..), Places (..))
-import Nix.Cli.Daemon.Posix.InstallPlan
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.InstallPlan (installPlan, stepsAfterMaking)
+import Nix.Cli.Daemon.Posix.Plan (Caller (..), Step, describeStep, ownerAsked, planInstalled, planNotes, planSteps, refusalText, uninstallPlan)
 import Nix.Cli.Self.Plan (EncryptAsked (..), carryOnText, posixScriptUninstall, refusedWith, stoppedWith)
 import Nix.Cli.Self.Run (Ended (..), runSteps)
 import Nix.Store.Tree (removalFailureMessage)

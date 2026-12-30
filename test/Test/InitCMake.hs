@@ -21,12 +21,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Init.CMake (cmakeRecipe)
-import Nix.Init.CMake.Download
-import Nix.Init.CMake.Facts
-import Nix.Init.Library
-import Nix.Init.Recipe
+import Nix.Init.CMake.Download (Checked (..), Commit (..), Download (..), Origin (..), RemoteFile (..), Sources (..), Submodules (..), downloadBindings, downloadCopies, pinContent, pinFile)
+import Nix.Init.CMake.Facts (Build (..), Call (..), Facts (..), Outcome (..), Owner (..), Rule (..), RuleKind (..), Target (..), TargetKind (..), readFacts)
+import Nix.Init.Library (Asked (..), Provider (..), provider, readLibraryNames)
+import Nix.Init.Recipe (FileHashes (..), Folder (..), Looks (..), Recipe (..), Servers (..), definition, hashesOf, letLines, nixString)
 import Nix.Json (Json (..), renderJson)
-import Test.Harness
+import Test.Harness (allFailures, andThen, assertEqual, bytesText, quickly, runTest, runTestM)
 import Test.Init (folderOfFiles, listingOf)
 import qualified Test.QuickCheck as QC
 

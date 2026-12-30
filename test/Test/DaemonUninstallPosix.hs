@@ -22,10 +22,10 @@ import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32)
-import Nix.Cli.Daemon.Posix.Plan
 import Nix.Profile.Generation (Changes (..))
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Caller (..), Fault (..), Found (..), Group (..), Kind (..), NixDir (..), Node (..), Owner (..), Record (..), Refusal (..), Step (..), Survey (..), buildUserId, buildUserName, cleanSurvey, describeStep, faultOf, handBackRule, linuxConvention, mountInfo, ownMounts, ownerAsked, planNotes, planSteps, refusedMounts, uninstallPlan)
 import Control.Exception (IOException, try)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -44,6 +44,7 @@ import qualified System.Posix.User as User
 import Test.DaemonTree (noAccounts, nodeAt, onFolder, otherGroup, placesIn, writeNode)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, quickly, runTest, runTestM)
 #else
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Caller (..), Fault (..), Found (..), Group (..), Kind (..), NixDir (..), Node (..), Owner (..), Record (..), Refusal (..), Step (..), Survey (..), buildUserName, cleanSurvey, describeStep, faultOf, handBackRule, linuxConvention, mountInfo, ownMounts, ownerAsked, planNotes, planSteps, refusedMounts, uninstallPlan)
 import Test.Harness (allFailures, assertEqual, quickly, runTest, runTestM)
 #endif
 

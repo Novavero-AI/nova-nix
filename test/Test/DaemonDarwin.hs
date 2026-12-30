@@ -32,8 +32,8 @@ import Data.Word (Word32)
 import Nix.Cli.Daemon.Posix (Places (..), lookAt, lookToInstall, perform)
 import Nix.Cli.Daemon.Posix.Darwin (darwinHost, darwinPlaces, readBuildUsers)
 import Nix.Cli.Daemon.Posix.Host (Host (..))
-import Nix.Cli.Daemon.Posix.InstallPlan
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.InstallPlan (InstallFound (..), darwinPlist, darwinScript, installPlan)
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Found (..), Owner (..), ServiceFile (..), Step (..), Survey (..), covers, describeStep, isOurAccount, macConvention, planNotes, planSteps, uninstallPlan)
 import Nix.Cli.Self.Posix.Volume (System (..), systemAt)
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))

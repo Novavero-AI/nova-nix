@@ -38,15 +38,15 @@ import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.Hash (bytesToHexText, rawHashWithAlgo, sha256Hex)
 import Nix.Host (Host (..), currentHost)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
-import Nix.Init
+import Nix.Init (InitOptions (..), Initialised (..), Overwrite (..), Pin (..), detect, initProject, initialisedLines, onNetworkShare, pinnedBranch, projectFolder, renderDefaultNix, setCommit)
 import Nix.Init.GitRefs (branchCommit, isDefaultBranch, readRefs, tagCommit)
-import Nix.Init.Recipe
+import Nix.Init.Recipe (Above (..), Detector (..), Draft (..), Folder (..), Recipe (..), RecipeSource (..), definition, fileAlgorithms, nixString, shellWord, storeName, textLines)
 import Nix.Json (Json (..), renderJson)
 import Nix.Parser (parseNix, parseResult)
 import Nix.Store.Path (validStorePathName)
 import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, (</>))
-import Test.Harness
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEval, assertRight, evalNix, evalNixIOStore, evalNixIOStoreDir, forceRemoveIfExists, quickly, runTest, runTestM, symlinksAvailable, testBaseDir, testLogger, testOrigin)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------

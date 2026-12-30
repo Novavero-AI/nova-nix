@@ -25,7 +25,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Cli.Daemon.Posix.InstallPlan (Platform)
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Convention, Group (..), Owner (..), ServiceFile, Should)
 import Nix.Cli.Self.Plan (EncryptAsked)
 import Nix.Cli.Self.Posix.Install (privateGroup)
 import Nix.Process (readCreateProcessWithExitCode)

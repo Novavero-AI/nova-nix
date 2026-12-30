@@ -17,7 +17,7 @@ import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Cli.Daemon.Posix (Accounts (..), Places (..))
 import Nix.Cli.Daemon.Posix.Linux (linuxHost)
-import Nix.Cli.Daemon.Posix.Plan
+import Nix.Cli.Daemon.Posix.Plan (Account (..), Convention (..), Group (..), Owner (..), buildUserId, buildUserNote, linuxConvention)
 import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, (</>))
