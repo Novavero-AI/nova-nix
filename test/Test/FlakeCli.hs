@@ -8,6 +8,7 @@ module Test.FlakeCli
     testFlakeBuildCLI,
     testFlakeShellCLI,
     testFlakeSettingsCLI,
+    testFlakeProfileCLI,
   )
 where
 
@@ -199,6 +200,7 @@ namedFlake shell =
       "      packages.${system} = {",
       "        default = package \"default\";",
       "        hello = package \"hello\" // { meta.priority = 3; };",
+      "        far = package \"far\" // { meta.priority = 4294967299; };",
       "        inherit two;",
       "        man = two // { meta.outputsToInstall = [ \"out\" \"dev\" ]; };",
       "        string = \"${two.dev}\";",
@@ -559,3 +561,64 @@ testFlakeSettingsCLI = withTestShell $ \shell ->
           "  };",
           "}"
         ]
+
+-- ---------------------------------------------------------------------------
+-- Profiles
+-- ---------------------------------------------------------------------------
+
+-- | What @profile add@ records of a flake's package.
+testFlakeProfileCLI :: IO [Bool]
+testFlakeProfileCLI = withTestShell $ \shell ->
+  withFlakes "flake-profile" [("named", [("flake.nix", namedFlake shell), ("data", "data")])] $ \root run -> do
+    links <- symlinksAvailable
+    let profile = root </> "profile"
+        add args = run "named" "" (["profile", "add", "--profile", profile] ++ args)
+        elements = do
+          manifest <- BS.readFile (profile </> "manifest.json")
+          pure $ case parseJson (TE.decodeUtf8Lenient manifest) of
+            Right (JsonObject top) | Just (JsonObject held) <- Map.lookup "elements" top -> held
+            _ -> Map.empty
+        member name element = case element of
+          JsonObject members -> Map.lookup name members
+          _ -> Nothing
+        recorded element = map (`member` element) ["attrPath", "originalUrl", "outputs", "priority", "active"]
+        flakeUrl = "path:" <> urlPathOf (root </> "named")
+        entry attribute outputs priority = map Just [JsonString (onSystem attribute), JsonString flakeUrl, outputs, JsonInt priority, JsonBool True]
+        onSystem = T.replace "SYSTEM" currentSystemStr
+    if not links
+      then [True] <$ putStrLn "  SKIP  a profile is a symlink, which this account may not make"
+      else do
+        _ <- add [".#hello"]
+        _ <- add [".#man^dev", "--priority", "7"]
+        _ <- add [".#"]
+        _ <- add [".#\"dotted.name\""]
+        _ <- add [".#far"]
+        again <- add [".#hello"]
+        held <- elements
+        dotted <- add [".#\"dotted.name\""]
+        other <- add [".#hello", "--priority", "4"]
+        afterOther <- elements
+        sequence
+          [ runTestM "a package is named after its attribute, or its flake, with where it is from, the outputs asked for and the priority it asks for" . pure $
+              assertEqual
+                "elements"
+                ( Map.fromList
+                    [ ("hello", entry "packages.SYSTEM.hello" JsonNull 3),
+                      ("far", entry "packages.SYSTEM.far" JsonNull 3),
+                      ("man", entry "packages.SYSTEM.man" (JsonArray [JsonString "dev"]) 7),
+                      ("named", entry "packages.SYSTEM.default" JsonNull 5),
+                      ("name", entry "packages.SYSTEM.\"dotted.name\"" JsonNull 5)
+                    ]
+                )
+                (Map.map recorded held),
+            runTestM "the reference of the tree it was fetched as is kept" . pure $
+              assertEqual "locked" [True] [(flakeUrl <> "?lastModified=") `T.isPrefixOf` url && "narHash=sha256-" `T.isInfixOf` url | Just (JsonString url) <- [Map.lookup "hello" held >>= member "url"]],
+            runTestM "a priority of more than 32 bits is cut as upstream cuts it, and the profile reads" $ do
+              (code, _, _) <- run "named" "" ["profile", "list", "--profile", profile]
+              pure (assertEqual "list" ExitSuccess code),
+            runTestM "one that is there already is left, with a warning" . pure $
+              assertEqual "warned" (ExitSuccess, [], ["warning: 'hello' is already added"]) again
+                `andThen` assertEqual "with a dot in its name" (ExitSuccess, [], ["warning: 'name' is already added"]) dotted,
+            runTestM "at another priority it is another element" . pure $
+              assertEqual "added" (True, Just (entry "packages.SYSTEM.hello" JsonNull 4)) ((\(code, _, _) -> code == ExitSuccess) other, recorded <$> Map.lookup "hello-1" afterOther)
+          ]

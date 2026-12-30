@@ -652,6 +652,10 @@ A flake is evaluated as the `nix` commands evaluate one, and these differ:
 - a flake whose `flake.lock` does not lock every input is refused, with what
   would have to change, since nova-nix does not write a lock file
 - `develop` starts the `bash` on `PATH` and not one from the flake's nixpkgs
+- a package whose attribute's name holds a dot is recorded in a profile with the
+  name in quotes, though it is named as upstream names it, by what follows the
+  dot. Upstream records it without them, and then looks for another attribute
+  when it upgrades the profile
 
 The settings a flake asks for in its `nixConfig` can give it the user's rights,
 so these are stricter than upstream's:

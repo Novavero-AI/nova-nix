@@ -32,8 +32,10 @@ module Nix.Profile.Manifest
     elementIdentifier,
     flakeAttribute,
     elementName,
+    addedElementName,
     drvNameName,
     addElement,
+    holdsAlready,
 
     -- * What a generation is made of
     manifestPackages,
@@ -323,6 +325,24 @@ elementName element = case elementSource element of
     maybe (Right identifier) (first (const "its name is not UTF-8") . TE.decodeUtf8') (flakeElementName url)
   where
     identifier = elementIdentifier element
+
+-- | 'elementName' of an element that is added.  Its attribute path has a name
+-- that holds a dot in quotes, which upstream leaves out, so they are left out
+-- of the name: such a package goes by what follows its last dot.
+addedElementName :: Element -> Either Text Text
+addedElementName element = elementName element {elementSource = unquoted <$> elementSource element}
+  where
+    unquoted source = source {sourceAttrPath = T.filter (/= '"') (sourceAttrPath source)}
+
+-- | Whether a manifest has an element already, by the name it would go by:
+-- one from the same flake reference and attribute, at the same priority.
+-- Its outputs are not compared, and an element from no flake is never the
+-- same.
+holdsAlready :: Text -> Element -> Manifest -> Bool
+holdsAlready name element (Manifest elements) = maybe False same (Map.lookup name elements)
+  where
+    same held = elementPriority held == elementPriority element && maybe False (\(from, origin) -> named from == named origin) ((,) <$> elementSource held <*> elementSource element)
+    named source = (sourceOriginalUrl source, sourceAttrPath source)
 
 -- | Outputs as upstream spells them: @*@ for every output, else the
 -- names in order.

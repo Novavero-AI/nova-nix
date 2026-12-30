@@ -676,7 +676,7 @@ command name = case name of
             <> foundCalls
             <> " The package is named after the names of its paths without their versions, with `-1`, `-2` and on appended to a name the profile already holds, and has the priority `--priority` gives, 5 unless it gives another. Where two packages hold a file at one path, the profile links the one with the lower number, and two with one number fail the command, which names both files and the commands that would resolve it. "
             <> profileRules
-            <> " A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly." :| flakeTargets,
+            <> " A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly." :| (flakeTargets ++ ["A flake's package is added with the outputs `build` builds of it. The profile records where it is from: the flake's reference as it was given, with a path made absolute, the reference of the very tree it was fetched as, the package's attribute path and the outputs that were asked for. It is named after its attribute, or after the flake where that is a default, and has the priority its `meta.priority` asks for unless `--priority` is given. A package that is there already, from the same reference and attribute at the same priority, is left as it is, with a warning."]),
         commandExamples =
           Example
             "Build GNU Hello for Windows from a clone of nova-pkgs and add it to the default profile, which puts `hello` under `~/.nix-profile/bin`."

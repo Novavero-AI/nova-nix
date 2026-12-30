@@ -64,6 +64,7 @@ import Command.Target
     DeriverUse (..),
     FlakeOutput (..),
     HeldDerivation (..),
+    Origin (..),
     ReadTarget (..),
     SourceTarget (..),
     StoredTarget (..),
@@ -74,6 +75,7 @@ import Command.Target
     evalTargetInstallable,
     installableDrvPaths,
     installedBuilds,
+    installedOrigin,
     installedTargets,
     namedOutputPath,
     readTarget,
@@ -447,11 +449,13 @@ import Nix.Profile.Manifest
     Selection (..),
     Selector (..),
     addElement,
+    addedElementName,
     changeLine,
     defaultPriority,
     elementIdentifier,
     emptyManifest,
     flakeAttribute,
+    holdsAlready,
     manifestChanges,
     manifestErrorText,
     manifestJson,
@@ -2781,15 +2785,17 @@ chosenProfile config selection = do
       pure (absolutePath cwd path)
 
 -- | Add a package to a profile: the store path a file argument leads to,
--- or the target's derivation, built for the outputs it installs, named
--- after its paths and at the priority @--priority@ gives.  A store
+-- or the target's derivation, built for the outputs it installs.  A flake's
+-- package is recorded with where it is from ('installedOrigin'), and is named
+-- after that, and any other after its paths.  Its priority is the one
+-- @--priority@ gives, or else the one it asks for itself.  A store
 -- directory upstream Nix's database also manages is refused before
 -- anything is evaluated, as a build refuses one, when the store is opened
 -- directly.
 profileAddCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> ReadTarget -> ProfileSelection -> Maybe String -> IO ()
 profileAddCommand configured opts chosen openings dataDir given selection priorityArg = do
   refuseUpstreamManaged "profile add" chosen
-  priority <- maybe (pure defaultPriority) priorityValue priorityArg
+  priority <- traverse priorityValue priorityArg
   profile <- chosenProfile configured selection
   -- The profile's store and its manifest are checked before anything is
   -- evaluated, as upstream reads the manifest before it builds
@@ -2801,14 +2807,16 @@ profileAddCommand configured opts chosen openings dataDir given selection priori
   (config, store, target) <- settleTarget configured opts chosen openings dataDir given
   logger <- cliLogger
   outcome <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
-    paths <- addedPaths config opts storeDir dataDir ops target
-    let element = Element paths Active priority Nothing
-        -- A target that names nothing to install adds no element, as
-        -- upstream skips an installable that built nothing.
-        adding manifest
-          | Set.null paths = Unchanged
-          | otherwise = Changed (addElement (elementIdentifier element) element manifest)
-    updateProfile logger ops storeDir profile (pure . adding)
+    added <- addedPaths config opts storeDir dataDir ops target
+    let element = Element (adPaths added) Active (fromMaybe defaultPriority (priority <|> adPriority added)) (adSource added)
+    name <- either (failError . (("the flake reference of '" <> targetName target <> "' gives no name: ") <>)) pure (addedElementName element)
+    let adding manifest
+          -- A target that names nothing to install adds no element, as
+          -- upstream skips an installable that built nothing.
+          | Set.null (adPaths added) = pure Unchanged
+          | holdsAlready name element manifest = Unchanged <$ logWarning logger ("'" <> name <> "' is already added")
+          | otherwise = pure (Changed (addElement name element manifest))
+    updateProfile logger ops storeDir profile adding
   either (failProfile storeDir) (const (pure ())) outcome
   where
     storeDir = commandStoreDir chosen
@@ -2830,15 +2838,24 @@ priorityValue raw = maybe (failError ("'" <> T.pack raw <> "' is not an integer"
       | not (null digits), all isDigit digits = readMaybe digits
       | otherwise = Nothing
 
--- | The store paths @profile add@ adds: the store path a file argument
--- leads to, in itself or through its links, when no attribute is selected,
--- which must be valid; otherwise what the target names as upstream's
--- installables read it ('builtOutputs').
-addedPaths :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> ReadTarget -> IO (Set.Set StorePath)
+-- | What @profile add@ adds.
+data Added = Added
+  { adPaths :: !(Set.Set StorePath),
+    -- | The flake the element is from, when it is from one.
+    adSource :: !(Maybe FlakeSource),
+    -- | The priority the package itself asks for.
+    adPriority :: !(Maybe Int)
+  }
+
+-- | What @profile add@ adds: the store path a file argument leads to, in
+-- itself or through its links, when no attribute is selected, which must be
+-- valid; otherwise what the target names as upstream's installables read it
+-- ('builtOutputs').
+addedPaths :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> ReadTarget -> IO Added
 addedPaths config opts storeDir dataDir ops target = do
   inStore <- traverse (storePathLedTo storeDir) (targetPath target)
   case join inStore of
-    Just path -> Set.singleton path <$ requireValid storeDir ops (Set.singleton path)
+    Just path -> Added (Set.singleton path) Nothing Nothing <$ requireValid storeDir ops (Set.singleton path)
     Nothing -> builtOutputs config opts storeDir dataDir ops target
 
 -- | Refuse a path the store does not hold as valid, as upstream's
@@ -2854,12 +2871,13 @@ requireValid storeDir ops paths = do
 -- path a path or a string names, which must be valid once what evaluation
 -- made is added, and the outputs each derivation installs
 -- ('installedOutputs'), the derivations grouped by their @.drv@ paths.
-builtOutputs :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> ReadTarget -> IO (Set.Set StorePath)
+builtOutputs :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> ReadTarget -> IO Added
 builtOutputs config opts storeDir dataDir ops target = do
-  (named, built, evalObjects) <-
+  (named, built, origin, evalObjects) <-
     evalTargetInstallable config opts storeDir (ReadWriteSession ops) dataDir target $ \st installed -> do
       (named, built) <- installedBuilds st (targetName target) installed
-      (,,) named built <$> sessionObjects st
+      origin <- evalOrExit st (installedOrigin installed)
+      (,,,) named built origin <$> sessionObjects st
   paths <- traverse (\(_, drv, outputs) -> traverse (namedOutputPath drv) (Set.toList outputs)) built
   outcome <- runExceptT $ do
     ExceptT (first AddRefused <$> soAddEvalObjects ops evalObjects)
@@ -2867,7 +2885,7 @@ builtOutputs config opts storeDir dataDir ops target = do
       ExceptT (first BuildStopped <$> soBuild ops [(drvSP, outputs) | (drvSP, _, outputs) <- built])
   either reportStop pure outcome
   requireValid storeDir ops named
-  pure (named `Set.union` Set.fromList (concat paths))
+  pure (Added (named `Set.union` Set.fromList (concat paths)) (ogSource <$> origin) (origin >>= ogPriority))
 
 -- | Take packages off a profile, as the matchers select them.  A store
 -- directory upstream Nix's database also manages is refused first, when

@@ -44,8 +44,9 @@ the experimental feature `flakes` turned on in `nix.conf`
 nova-nix profile add '.#hello'
 ```
 
-The package is named after the names of its store paths without their
-versions, with `-1`, `-2` and so on added to a name the profile already holds.
+A package of a flake is named after its attribute, and any other after the names
+of its store paths without their versions, with `-1`, `-2` and so on added to a
+name the profile already holds.
 
 Where two packages hold a file at one path, the profile links the one with the
 lower priority number. A package has priority 5 unless `--priority` gives
