@@ -5109,6 +5109,9 @@ testCliReference = do
         runTest "store optimise takes upstream's other spelling, and no operand" $
           assertEqual "optimize" (Right Cli.CmdStoreOptimise) (Cli.optCommand <$> Cli.parseArgs ["store", "optimize"])
             `andThen` assertEqual "an operand" (Left "unknown store optimise argument: x") (Cli.optCommand <$> Cli.parseArgs ["store", "optimise", "x"]),
+        runTest "push and store delete take their paths in the order given, flags among them" $
+          assertEqual "store delete" (Right (Cli.CmdStoreDelete ["a", "b", "c"])) (Cli.optCommand <$> Cli.parseArgs ["store", "delete", "a", "b", "--store", "/s", "c"])
+            `andThen` assertEqual "push" (Right (Cli.CmdPush (Cli.PushArgs (Just "u") Nothing Nothing Nothing False ["a", "b", "c"]))) (Cli.optCommand <$> Cli.parseArgs ["push", "a", "--cache", "u", "b", "c"]),
         runTest "a global flag is answered on its own" $
           allPass
             [ case Cli.parseArgs [T.unpack spelling] of

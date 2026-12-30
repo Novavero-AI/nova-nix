@@ -1152,7 +1152,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goDerivation opts ("show" : rest) = goTarget ShowsDerivation opts emptyBuildArgs rest
     goDerivation _ (sub : _) = Left ("unknown derivation subcommand: " ++ sub ++ " (expected: show)")
     -- Sub-parser for push: flags and explicit store paths in any order.
-    goPush opts pushArgs [] = Right opts {optCommand = CmdPush pushArgs}
+    -- The paths are gathered with the last first.
+    goPush opts pushArgs [] = Right opts {optCommand = CmdPush pushArgs {paPaths = reverse (paPaths pushArgs)}}
     goPush opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goPush opts pushArgs ("--store" : dir : rest) =
       goPush (opts {optStore = Just dir}) pushArgs rest
@@ -1170,7 +1171,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goPush _ _ (arg@('-' : _) : _) = Left ("unknown push flag: " ++ arg)
     goPush opts pushArgs (path : rest) =
-      goPush opts (pushArgs {paPaths = paPaths pushArgs ++ [path]}) rest
+      goPush opts (pushArgs {paPaths = path : paPaths pushArgs}) rest
     -- They are gathered with the last first.
     goInit opts initArgs [] = Right opts {optCommand = CmdInit initArgs {iaDefinitions = reverse (iaDefinitions initArgs)}}
     goInit opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -1324,9 +1325,10 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goStoreAddFixed _ _ _ (arg@('-' : _) : _) = Left ("unknown store add-fixed flag: " ++ arg)
     goStoreAddFixed opts method gathered (arg : rest) = goStoreAddFixed opts method (arg : gathered) rest
+    -- store delete's paths are gathered with the last first.
     goStoreDelete opts paths []
       | null paths = Left "store delete: name at least one store path"
-      | otherwise = Right opts {optCommand = CmdStoreDelete paths}
+      | otherwise = Right opts {optCommand = CmdStoreDelete (reverse paths)}
     goStoreDelete opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goStoreDelete opts paths ("--store" : dir : rest) =
       goStoreDelete (opts {optStore = Just dir}) paths rest
@@ -1334,7 +1336,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goStoreDelete _ _ (arg@('-' : _) : _) = Left ("unknown store delete flag: " ++ arg)
     goStoreDelete opts paths (path : rest) =
-      goStoreDelete opts (paths ++ [path]) rest
+      goStoreDelete opts (path : paths) rest
     -- Each of store gc's flags asks for a listing of its own in place of the
     -- collection, so the two together are refused, in the words upstream
     -- refuses a pair of its command's flags in.
