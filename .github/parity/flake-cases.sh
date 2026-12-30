@@ -2,13 +2,14 @@
 # Hold nova-nix's flakes to upstream Nix's, a case at a time, with the
 # experimental features flakes need turned on for both.
 #
-# The cases are in groups, so that the Parity workflow compares those nova-nix
-# holds to while others are still to come:
+# The cases are in groups, so that a run can be of some of them:
 #
 #   lookup    a flake: entry of the search path, by its NAR hash
 #   fetch     builtins.fetchTree, of an input of each scheme but Mercurial's
 #   eval      builtins.getFlake, of locked flakes and of malformed ones
 #   name      a flake named on the command line of eval, build and the rest
+#   unnamed   the flake of the working directory, named by a . or by nothing,
+#             which nova-nix does not hold to yet
 #   lock      the lock files that flake lock, flake update and eval write
 #   commands  the other flake commands, and the registry's
 #   nixpkgs   a flake with a locked nixpkgs, whose package getFlake evaluates
@@ -56,7 +57,7 @@ set +B
 # With it a cd to a relative path may go elsewhere, and prints where.
 unset CDPATH
 
-allGroups="lookup fetch eval name lock commands nixpkgs"
+allGroups="lookup fetch eval name unnamed lock commands nixpkgs"
 
 usage() {
   echo "usage: flake-cases.sh [[--record FILE] [--fixture DIR] | --answers FILE] [GROUP...]" >&2
@@ -1551,9 +1552,29 @@ makeNamed() {
   }'
 }
 
+# A directory with a flake.nix and a default.nix, each with a package that says
+# which of the two it is from.
+makeBothKinds() {
+  # The interpolation is the builder's, not this shell's.
+  # shellcheck disable=SC2016
+  local derived='derivation { name = "NAME"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }'
+  flake both-kinds "{ outputs = { self }: let package = ${derived/NAME/from-flake}; in { packages.x86_64-linux.default = package; packages.aarch64-darwin.default = package; }; }"
+  printf '%s\n' "${derived/NAME/from-default}" >"$flakes/both-kinds/default.nix"
+  settle "$flakes/both-kinds"
+}
+
+# A row of a build, compared by the names of the outputs each side prints: the
+# row's label and what is built.
+builds() {
+  upstreamCommand=("${upstreamNix[@]}" build --no-link --print-out-paths "${@:2}")
+  novaCommand=("$novaBin" build --no-out-link --store "$novaStore" "${@:2}")
+  row "$1" sameNames
+}
+
 nameCases() {
   makeInputs
   makeNamed
+  makeBothKinds
   local named=path:$flakes/named
 
   echo "== an output of a flake, named for eval =="
@@ -1569,7 +1590,6 @@ nameCases() {
   prints "eval is pure of a flake" eval --json "$named#impure"
   prints "eval of a flake with --impure" eval --json --impure "$named#impure"
   inDirectory "$flakes/named" prints "eval of the flake in the working directory" eval --json .#set
-  inDirectory "$flakes/named" prints "eval of the flake in the working directory, unnamed" eval --raw
   inDirectory "$flakes" prints "eval of a flake below the working directory" eval --json ./named#set
   prints "eval of a flake by its absolute path" eval --json "$flakes/named#set"
   prints "eval of an output of a locked flake" eval --json "path:$flakes/deep#value"
@@ -1663,32 +1683,13 @@ nameCases() {
   fi
   echo
 
-  # Upstream's commands take the flake there, named by a . or by nothing,
-  # and never the default.nix.
-  echo "== a directory with both a flake.nix and a default.nix =="
-  # The interpolation is the builder's, not this shell's.
-  # shellcheck disable=SC2016
-  local derived='derivation { name = "NAME"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }'
-  flake both-kinds "{ outputs = { self }: let package = ${derived/NAME/from-flake}; in { packages.x86_64-linux.default = package; packages.aarch64-darwin.default = package; }; }"
-  printf '%s\n' "${derived/NAME/from-default}" >"$flakes/both-kinds/default.nix"
-  settle "$flakes/both-kinds"
-  inDirectory "$flakes/both-kinds" prints "eval of . beside a default.nix" eval --raw .
-  inDirectory "$flakes/both-kinds" prints "eval of nothing named beside a default.nix" eval --raw
-  if upstreamAtLeast 2.34.9; then
-    inDirectory "$flakes/both-kinds" prints "derivation show of . beside a default.nix" derivation show .
-    inDirectory "$flakes/both-kinds" prints "derivation show of nothing named beside a default.nix" derivation show
-  fi
-  echo
-
   echo "== a flake named for the other commands =="
   fails "derivation show of an output that is no derivation" derivation show "$named#lib.answer"
+  if upstreamAtLeast 2.34.9; then
+    inDirectory "$flakes/both-kinds" prints "derivation show of nothing named beside a default.nix" derivation show
+  fi
   # The packages are x86_64-linux's, so only that machine builds them.
   if onX86Linux; then
-    builds() {
-      upstreamCommand=("${upstreamNix[@]}" build --no-link --print-out-paths "${@:2}")
-      novaCommand=("$novaBin" build --no-out-link --store "$novaStore" "${@:2}")
-      row "$1" sameNames
-    }
     builds "build of a flake's package" "$named#hello"
     builds "build of a flake's default package" "$named"
     builds "build of a flake's legacy package" "$named#nested.deep"
@@ -1696,8 +1697,6 @@ nameCases() {
     builds "build of a package's other output" "$named#two^dev"
     builds "build of a package's every output" "$named#two^*"
     builds "build of a package's outputs, one named twice" "$named#two^out,dev,out"
-    inDirectory "$flakes/both-kinds" builds "build of . beside a default.nix" .
-    inDirectory "$flakes/both-kinds" builds "build of nothing named beside a default.nix"
     fails "build of an output that is no derivation" build "$named#lib.answer"
     # What a profile's manifest says a package came from.
     manifest() { cat profile/manifest.json; }
@@ -1724,6 +1723,29 @@ nameCases() {
     prints "derivation show of a flake's package" derivation show "$named#hello"
     prints "derivation show of a flake's default package" derivation show "$named"
     prints "derivation show of a package's other output" derivation show "$named#two^dev"
+  fi
+  echo
+}
+
+# Upstream's commands take the flake of the working directory where they are
+# given a . or nothing, and never a default.nix there.  Nova-nix does not hold
+# to these yet, and looks for a default.nix.
+unnamedCases() {
+  makeNamed
+  makeBothKinds
+
+  echo "== the flake of the working directory, named by a . or by nothing =="
+  inDirectory "$flakes/named" prints "eval of the flake in the working directory, unnamed" eval --raw
+  inDirectory "$flakes/both-kinds" prints "eval of . beside a default.nix" eval --raw .
+  inDirectory "$flakes/both-kinds" prints "eval of nothing named beside a default.nix" eval --raw
+  if upstreamAtLeast 2.34.9; then
+    inDirectory "$flakes/both-kinds" prints "derivation show of . beside a default.nix" derivation show .
+  fi
+  if onX86Linux; then
+    inDirectory "$flakes/both-kinds" builds "build of . beside a default.nix" .
+    inDirectory "$flakes/both-kinds" builds "build of nothing named beside a default.nix"
+  else
+    leaveOut "builds of x86_64-linux's packages: this machine is another"
   fi
   echo
 }
