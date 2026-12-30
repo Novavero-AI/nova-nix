@@ -54,6 +54,9 @@ module Nix.Fetch.Input
     -- * Git names
     isLegalRefName,
     matchesRefRegex,
+
+    -- * Flake names
+    isFlakeId,
   )
 where
 

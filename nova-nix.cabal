@@ -223,6 +223,7 @@ library
     Nix.Flake.Attribute
     Nix.Flake.Check
     Nix.Flake.Directory
+    Nix.Flake.File
     Nix.Flake.Lock
     Nix.Flake.Output
     Nix.Flake.Ref
@@ -783,6 +784,7 @@ test-suite nova-nix-test
     Test.Fetchzip
     Test.FileRead
     Test.FileWrite
+    Test.Flake
     Test.FlakeLock
     Test.FlakeOutputs
     Test.FlakeTarget
