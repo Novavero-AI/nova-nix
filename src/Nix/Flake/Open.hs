@@ -1,3 +1,5 @@
+{-# LANGUAGE LambdaCase #-}
+
 -- | Opening a flake: fetching the tree a reference names, and reading the
 -- flake that is in it.
 --
@@ -23,12 +25,14 @@ module Nix.Flake.Open
     pathBeside,
     openFlake,
     flakeLock,
+    flakeSettings,
   )
 where
 
 import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.Char (isAlphaNum)
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
@@ -38,6 +42,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.ErrorText (escapedControls)
 import Nix.Eval (GitRemote (..), MonadEval (..), PathExistence (..), decodedText, fetchInput, gitRemote, holdUsedTree, inputStep, toStorePath, workTreeIsDirty)
 import Nix.Eval.Policy (hostPathRules)
+import Nix.Eval.RealiseContext (PendingOrigin (..))
 import Nix.Eval.TreeFile (TreeImport (..), foundFile, pathOfTree, treeFile, treeImport)
 import Nix.Eval.TreePath (SourceTree (..), TreeLinks (..), TreePath, belowDirectory, shownTreePath, treeDirectory, treePathFrom, treePathOf, treePathText, treePathValue)
 import Nix.Eval.Types (bytesToTextLossy, warnMessage)
@@ -45,7 +50,7 @@ import Nix.Fetch.Attrs (AttrValue (..), Attrs)
 import Nix.Fetch.Input (FetchedInput (..), Input (..), Scheme (..), finalInput, inputToUrlString, lockedInput)
 import Nix.Flake.Call (FlakePlace (..), FlakeTree (..))
 import Nix.Flake.Directory (flakeFileName)
-import Nix.Flake.File (FlakeFile (..), FlakeSource (..), readFlakeFile)
+import Nix.Flake.File (ConfigSetting (..), FlakeFile (..), FlakeSetting (..), FlakeSource (..), readFlakeFile)
 import Nix.Flake.Lock (LockFile, emptyLockFile, lockFileName, readLockFile)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString)
 import Nix.Flake.Registry (RegistryUse)
@@ -229,6 +234,18 @@ openFlake location = do
   where
     source = flSource location
     tree = fsTree source
+
+-- | Settings a flake asks for as they are used, for whoever uses them: a
+-- path is copied to the store, from the flake's tree alone, and is the path of
+-- the copy.  A path that is a link is what the link leads to in the tree.
+flakeSettings :: (MonadEval m) => OpenFlake -> Map Text FlakeSetting -> m (Map Text ConfigSetting)
+flakeSettings flake = traverse $ \case
+  SettingValue setting -> pure setting
+  SettingPath path -> do
+    found <- pathOfTree tree (treePathOf hostPathRules tree) path >>= treeFile FollowLinks tree
+    ConfigString . TE.encodeUtf8 <$> copyPathToStore Fetched (treePathValue tree found) "source" Set.empty Nothing
+  where
+    tree = fsTree (flSource (ofLocation flake))
 
 -- | What is wrong with a file that is not in the tree of a repository's
 -- checked out files: Git may not track it, or there is none.

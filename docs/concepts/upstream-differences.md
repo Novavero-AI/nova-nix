@@ -603,8 +603,10 @@ passed to its outputs as upstream passes them. These differ:
   changes that are not committed, but not for changes in a submodule's own work
   tree. Upstream evaluates the flake with all of them
   ([Submodules](#submodules-and-the-stored-tree))
-- a path in the `nixConfig` of a flake is not copied to the store when the flake
-  is read, as it is by upstream
+- a path in the `nixConfig` of a flake is copied to the store for a command that
+  uses the setting, and only from the flake's source, where a link is followed.
+  Upstream copies it whenever the flake is read, from anywhere, and a link as a
+  link
 - a `flake.nix` that is a link to `/real.nix`, or that climbs above the flake's
   source with `..`, is the file that is there if the source is the whole file
   system. Upstream looks for that file on the host
