@@ -1,0 +1,1 @@
+- **A cache's URL whose port is over 65535 is refused.** `http://cache.example:65616` reached port 80 of that host, on Linux and through any SOCKS proxy, since each keeps the number's low 16 bits. It fails with upstream's words, `port '65616' is invalid`, and is not retried.
