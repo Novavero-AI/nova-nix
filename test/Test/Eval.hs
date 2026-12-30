@@ -162,6 +162,7 @@ module Test.Eval
     testCallErrorsIO,
     testFirstArgumentOrderIO,
     testEmptyHashIO,
+    testPinMismatchIO,
     testUnimplementedFeaturesIO,
     testTraceVerboseOff,
     testClassIFollowups,
@@ -533,7 +534,7 @@ import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
-import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
+import Nix.Realise (BuildFault (..), hashMismatchStatus, ordinaryFailureStatus)
 import qualified Nix.Realise as Realise
 import Nix.Store
   ( Store (..),
@@ -17580,6 +17581,55 @@ testUnimplementedFeaturesIO = do
       refusal "a hash tagged blake3 is refused as unimplemented with blake3-hashes on" "blake3-hashes" "builtins.convertHash { hash = \"blake3:00\"; toHashFormat = \"sri\"; }" (unimplemented "blake3-hashes"),
       refusal "an unknown algorithm is the same with every feature on" "blake3-hashes ca-derivations" "builtins.hashString \"nope\" \"\"" "unknown hash algorithm 'nope', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"
     ]
+
+-- | A fetch of another hash than its pin fails with the status of a hash
+-- mismatch, whether the download is made or is held in the download cache,
+-- and a copy of a path that is not the one its pin names does not.
+testPinMismatchIO :: IO [Bool]
+testPinMismatchIO = do
+  putStrLn "eval/pin-mismatch"
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  let root = tmpBase </> "nova-nix-test-pin-mismatch"
+      storeDir = StoreDir (root </> "store")
+      file = root </> "data.txt"
+      tarball = root </> "tree.tar.gz"
+      wrongPin = "sha256 = \"" <> T.replicate 64 "0" <> "\"; "
+      session = newEvalStateWith testLogger unrestrictedPolicy [] (testSessionStore storeDir) storeDir root
+      run source = session >>= \st -> evalTracedIn st root source
+      -- The status a fetch ends with, the lines above its message, and what
+      -- the message begins with.
+      failsWith status traces begins = \case
+        Left failure
+          | not (begins `T.isPrefixOf` failureMessage failure) -> Fail (failureMessage failure)
+          | otherwise -> assertEqual "status and lines" (status, traces) (failureStatus failure, failureTrace failure)
+        Right value -> Fail ("expected a mismatch, got " <> T.pack (show value))
+      fetchurlWith pin = "builtins.fetchurl { url = \"" <> fileUrlOf file <> "\"; " <> pin <> "}"
+      fetchTarballWith pin = "builtins.fetchTarball { url = \"" <> fileUrlOf tarball <> "\"; " <> pin <> "}"
+      ofFile = failsWith hashMismatchStatus [] ("hash mismatch in file downloaded from '" <> fileUrlOf file <> "':")
+      ofTarball = failsWith hashMismatchStatus ["while fetching the input '" <> fileUrlOf tarball <> "?narHash=sha256-" <> T.replicate 43 "A" <> "%3D'"] "NAR hash mismatch in input '"
+  bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $ do
+    BS.writeFile file "payload\n"
+    archive <- either (ioError . userError) pure (traverse (fmap (`TarEntry.fileEntry` "data\n") . TarEntry.toTarPath False) ["top/data"])
+    BL.writeFile tarball (GZip.compress (Tar.write archive))
+    sequence
+      [ runTestM "a download that is not what its pin names" $ do
+          ofUrl <- run (fetchurlWith wrongPin)
+          ofArchive <- run (fetchTarballWith wrongPin)
+          pure (ofFile ofUrl `andThen` ofTarball ofArchive),
+        runTestM "a copy of a path that is not what its pin names" $
+          failsWith ordinaryFailureStatus ["while adding path '" <> canonPathValue (T.pack file) <> "'"] "store path mismatch in (possibly filtered) path added from '"
+            <$> run ("builtins.path { path = " <> nixQuotedPath file <> "; name = \"copied\"; " <> wrongPin <> "}"),
+        runTestM "a held download that is not what its pin names" $ do
+          st <- session <&> \made -> made {esDownloadCache = pure (Just (DownloadCache (root </> "cache") 3600))}
+          held <- traverse (evalTracedIn st root) [fetchurlWith "", fetchTarballWith ""]
+          -- With one file gone and the other no archive, only what is held can
+          -- answer.
+          Dir.removeFile file
+          BS.writeFile tarball "no archive"
+          ofUrl <- evalTracedIn st root (fetchurlWith wrongPin)
+          ofArchive <- evalTracedIn st root (fetchTarballWith wrongPin)
+          pure (assertEqual "fetched" [True, True] (map isRight held) `andThen` ofFile ofUrl `andThen` ofTarball ofArchive)
+      ]
 
 -- | An empty hash is the all-zero digest of the algorithm its context
 -- gives, which upstream warns of on stderr as it reads the hash: a

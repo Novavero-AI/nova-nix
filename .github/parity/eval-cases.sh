@@ -4015,7 +4015,8 @@ EOF
   withNovaStore checkValue "a tarball that continues a file, with a file's type in its mode" "$(fetchTarballOf typed.tar)"
   refused "a tarball that is not there" "$(fetchTarballOf absent.tar.gz)"
   refused "a directory given as a tarball" "$(fetchTarballOf plain-directory)"
-  refused "a tarball whose tree is not its pin" "builtins.fetchTarball { url = \"file://$tarballs/two.tar.gz\"; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }"
+  refusedWithStatus "a tarball whose tree is not its pin" "builtins.fetchTarball { url = \"file://$tarballs/two.tar.gz\"; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }"
+  refusedWithStatus "a file that is not its pin" "builtins.fetchurl { url = \"file://$tarballs/two.tar.gz\"; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }"
 fi
 # From 2.34.7 the parser refuses a symlink whose target is empty, so a
 # tarball holding one is refused where its tree is written to the store,

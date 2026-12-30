@@ -368,7 +368,7 @@ import Nix.Parser
     renderSourceError,
   )
 import qualified Nix.Process as Process
-import Nix.Realise (ordinaryFailureStatus)
+import Nix.Realise (hashMismatchStatus, ordinaryFailureStatus)
 import Nix.Store
   ( ArchiveEnd (..),
     NarLinks,
@@ -3890,8 +3890,10 @@ heldToNothing :: a -> EvalIO ()
 heldToNothing _ = pure ()
 
 -- | Hold a download to the pin the fetch was given, if it was given one.
+-- Another digest ends the command with the status of a hash mismatch, as that
+-- of a fixed-output build does.
 holdToPin :: Maybe (BS.ByteString, BS.ByteString -> Text) -> Downloaded -> EvalIO ()
-holdToPin pin = traverse_ throwEvalError . pinMismatch pin . downloadedDigest
+holdToPin pin = traverse_ (throwEvalErrorWithStatus hashMismatchStatus) . pinMismatch pin . downloadedDigest
 
 -- | What a cached fetch fetches, which decides what its entry is kept
 -- under, how its result is added to the store, and what a transfer that
