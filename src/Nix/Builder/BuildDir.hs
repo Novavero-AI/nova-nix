@@ -85,12 +85,12 @@ module Nix.Builder.BuildDir
   )
 where
 
-import Control.Exception (IOException, catch, displayException, mask, onException, toException, tryJust)
+import Control.Exception (IOException, catch, mask, onException, tryJust)
 import Control.Monad (guard, void)
 import Data.Foldable (for_)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Http (exceptionMessage)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.Access (DirAccess (BuildsAccess, OwnerAccess), createDirectoryWith)
 import Nix.Store.DB (metaDirName)
@@ -220,7 +220,7 @@ withBuildDir logger storeDir firstOutput workDir failedBuilds openKept heldOpen 
       RemoveFailed -> removeHeld dir
       KeepFailed -> do
         openKept dir `catch` \(failure :: IOException) ->
-          logWarning logger ("cannot open the kept build directory '" <> T.pack dir <> "' to other users (" <> exceptionMessage (toException failure) <> ")")
+          logWarning logger ("cannot open the kept build directory '" <> T.pack dir <> "' to other users (" <> ioFailureMessage failure <> ")")
         logMessage logger (keptMessage (workDirIn workDir dir))
 
 -- | The note naming a kept build directory, in upstream's words, the path
@@ -255,5 +255,5 @@ removeBuildDir dir = (Nothing <$ removeTree dir) `catch` answer
   where
     answer :: IOException -> IO (Maybe Text)
     answer failure
-      | isHeldOpenError failure = pure (Just (T.pack (displayException failure)))
+      | isHeldOpenError failure = pure (Just (ioFailureMessage failure))
       | otherwise = pure Nothing

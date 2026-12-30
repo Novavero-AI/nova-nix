@@ -57,7 +57,7 @@ module Nix.Pc.Windows
   )
 where
 
-import Control.Exception (displayException, onException, tryJust)
+import Control.Exception (onException, tryJust)
 import Control.Monad (guard, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.Trans (lift)
@@ -73,6 +73,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32, Word64)
 import Foreign.Ptr (nullPtr)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Hash (sha256Hex)
 import Nix.Json (Json, parseJsonBytes, renderJson)
 import Nix.Pc (Session (..))
@@ -454,7 +455,7 @@ readJsonIn limit node folder name reading remedy = onEntryKnownBy (folder </> na
 
 -- | An effect, with the words of the error where it fails.
 effect :: IO a -> ExceptT Text IO a
-effect = ExceptT . fmap (first (T.pack . displayException)) . tryIOError
+effect = ExceptT . fmap (first ioFailureMessage) . tryIOError
 
 orFail :: FilePath -> Either NodeFailure a -> IO a
 orFail name = either (failNode name) pure

@@ -80,13 +80,11 @@ import Control.Exception
     bracket_,
     catch,
     catchNoPropagate,
-    displayException,
     finally,
     fromException,
     onException,
     rethrowIO,
     throwIO,
-    toException,
     try,
     tryJust,
   )
@@ -132,7 +130,7 @@ import Nix.CacheDirectory (writeCacheFile)
 import Nix.Concurrent (overlapped)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), readStoredDerivation)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.ErrorText (errorReport)
+import Nix.ErrorText (errorReport, exceptionMessage, ioFailureMessage, ownWords)
 import Nix.Eval
   ( ExpectedHash (..),
     decodedText,
@@ -411,7 +409,7 @@ import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, pathSeparator, takeDirectory, (</>))
 import System.IO (hClose, hSetBinaryMode)
-import System.IO.Error (ioeGetErrorString, isResourceVanishedError, isUserError)
+import System.IO.Error (isResourceVanishedError, isUserError)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
@@ -1688,7 +1686,7 @@ instance MonadEval EvalIO where
             case answer of
               Right (Right found) -> Right found <$ EvalIO (liftIO (modifyIORef' (esStoreReferences st) (Map.insert sp found)))
               Right (Left failure) -> pure (Left failure)
-              Left failure -> pure (Left (exceptionText failure))
+              Left failure -> pure (Left (exceptionMessage failure))
     where
       synchronous :: SomeException -> Maybe SomeException
       synchronous err = maybe (Just err) (const Nothing) (fromException err :: Maybe SomeAsyncException)
@@ -2579,7 +2577,7 @@ addMade ops = do
       outcome <- wrapIO (try (soAddEvalObjects ops objects))
       recordAdded st objects outcome
     recordAdded st objects outcome = case outcome of
-      Left (failure :: IOException) -> pure (Left (RealisationFailed (exceptionText (toException failure))))
+      Left (failure :: IOException) -> pure (Left (RealisationFailed (ioFailureMessage failure)))
       Right (Left refusal) -> pure (Left (EvalObjectsRefused refusal))
       Right (Right ()) -> do
         let paths = map canonicalStorePathText (Map.keys (eoSources objects)) <> Map.keys (eoStoreWrites objects) <> Map.keys (eoDerivations objects)
@@ -3090,12 +3088,8 @@ evalFilePath sp = do
   storeDir <- EvalIO (asks esStoreDir)
   refusal <- wrapIO (upstreamManagedRefusal ReplacesUpstreamPaths storeDir)
   traverse_ throwEvalError refusal
-  made <- wrapIO (tryJust refusedStore (createStoreDirectory (SP.unStoreDir storeDir)))
+  made <- wrapIO (tryJust ownWords (createStoreDirectory (SP.unStoreDir storeDir)))
   either throwEvalError (const (pure (storeFilePath storeDir sp))) made
-  where
-    refusedStore err
-      | isUserError err = Just (T.pack (ioeGetErrorString err))
-      | otherwise = Nothing
 
 -- | Resolve path-value text to a filesystem location against the store
 -- this evaluation was given.  The read counterpart of 'evalFilePath':
@@ -3252,16 +3246,7 @@ wrapIO action = EvalIO $ liftIO $ do
       | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
       | Just abortErr <- fromException err -> throwIO (abortErr :: NixAbortError)
       | Just nixErr <- fromException err -> throwIO (nixErr :: NixEvalError)
-      | otherwise -> throwIO (NixEvalError ErrorUncatchable (untracedFailure (exceptionText err)) NotKept)
-
--- | An exception as the user reads it.  A 'userError' is a refusal the
--- code raised in its own words (a tree the walk refuses to archive, a
--- path the store refuses to register), so it is its message alone,
--- which 'displayException' would wrap in @user error (...)@.
-exceptionText :: SomeException -> Text
-exceptionText err = case fromException err of
-  Just ioErr | isUserError ioErr -> T.pack (ioeGetErrorString ioErr)
-  _ -> T.pack (displayException err)
+      | otherwise -> throwIO (NixEvalError ErrorUncatchable (untracedFailure (exceptionMessage err)) NotKept)
 
 -- | 'wrapIO' for an access to a source path upstream reaches through its
 -- symlink walk: an 'IOException' becomes the message upstream gives that
@@ -3616,7 +3601,7 @@ runEvalIOTraced st (EvalIO action) = do
       | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
       | Just (NixEvalError _ failure _) <- fromException err -> pure (Left failure)
       | Just (NixAbortError failure _ _) <- fromException err -> pure (Left failure)
-      | otherwise -> pure (Left (untracedFailure (exceptionText err)))
+      | otherwise -> pure (Left (untracedFailure (exceptionMessage err)))
 
 -- ---------------------------------------------------------------------------
 -- Downloads
@@ -4046,7 +4031,7 @@ keepDownload cache key urls validator downloaded = do
   let entry = Entry {entryTime = now, entryETag = validator, entryDownloaded = downloaded}
   outcomes <- wrapIO (traverse (\url -> recordEntry cache (withKeyUrl url key) entry) (NE.toList urls))
   case lefts outcomes of
-    failure : _ -> warnMessage ("cannot update the download cache: " <> T.pack (displayException failure))
+    failure : _ -> warnMessage ("cannot update the download cache: " <> ioFailureMessage failure)
     [] -> pure ()
 
 -- | The time, in seconds since the epoch.

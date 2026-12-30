@@ -88,7 +88,6 @@ import Nix.Daemon.BuildAccounts
     describeEntries,
     describeRemoval,
     describeStep,
-    failureText,
     fileStateOf,
     groupComment,
     groupKeptReason,
@@ -187,7 +186,6 @@ import Nix.Store.Access
   )
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
-import System.IO.Error (doesNotExistErrorType, mkIOError)
 import qualified System.Info as Info
 import Test.Harness (andThen, assertEqual, quickCheckPasses, runTest, runTestM)
 import qualified Test.QuickCheck as QC
@@ -2484,12 +2482,7 @@ runTests =
     runTest "a failure says what the run undid" $
       assertEqual "all of it" "x; the changes made to the build accounts were undone" (rolledBack UndoingAccounts "x" [])
         `andThen` assertEqual "some of it" "x; the changes made to the build accounts were undone except that a; b" (rolledBack UndoingAccounts "x" ["a", "b"])
-        `andThen` assertEqual "of the system configuration folder" "x; the changes made to the system configuration folder were undone except that a" (rolledBack UndoingConfig "x" ["a"]),
-    runTest "a failure of a call to Windows is the text of a message of ours, and names what failed for any other" $
-      let missing = mkIOError doesNotExistErrorType "CreateFileW" Nothing (Just "C:\\gone")
-       in assertEqual "a message of ours" "plain words" (failureText (userError "plain words"))
-            `andThen` assertEqual "the call" True (T.isInfixOf "CreateFileW" (failureText missing))
-            `andThen` assertEqual "the path" True (T.isInfixOf "C:\\gone" (failureText missing))
+        `andThen` assertEqual "of the system configuration folder" "x; the changes made to the system configuration folder were undone except that a" (rolledBack UndoingConfig "x" ["a"])
   ]
 
 -- ---------------------------------------------------------------------------

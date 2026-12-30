@@ -18,7 +18,6 @@ module Nix.Pc.Packages
   )
 where
 
-import Control.Exception (displayException)
 import Control.Monad (foldM_, unless)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, withExceptT)
 import Data.Bifunctor (first)
@@ -30,6 +29,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Plan (Package (..), programsName)
 import Nix.Store.Ops (BuildStop, StoreOps (..), StoreQueries (..), stopReported)
@@ -99,12 +99,12 @@ programsOf :: StoreDir -> Package -> IO (Either Text [Text])
 programsOf storeDir package = first unread <$> tryIOError (sort . filter isProgram . map T.pack <$> entriesOf folder)
   where
     folder = storePathToFilePath storeDir (packagePath package) </> T.unpack programsName
-    unread failure = "the programs of " <> packageNames [package] <> " cannot be listed: " <> T.pack (displayException failure)
+    unread failure = "the programs of " <> packageNames [package] <> " cannot be listed: " <> ioFailureMessage failure
 
 keepOnly :: StoreOps IO -> FilePath -> [StorePath] -> IO (Either Text ())
 keepOnly ops folder paths = runExceptT $ do
   traverse_ (ExceptT . soAddFileRoot ops folder) paths
-  ExceptT (first (T.pack . displayException) <$> tryIOError (entriesOf folder >>= traverse_ (removeFile . (folder </>)) . filter (`Set.notMember` kept)))
+  ExceptT (first ioFailureMessage <$> tryIOError (entriesOf folder >>= traverse_ (removeFile . (folder </>)) . filter (`Set.notMember` kept)))
   where
     kept = Set.fromList (map (T.unpack . storePathBasename) paths)
 

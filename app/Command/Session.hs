@@ -62,7 +62,6 @@ module Command.Session
     stdoutStyling,
     style,
     printJson,
-    ioFailureMessage,
     failError,
     failWith,
     failWithStatus,
@@ -73,7 +72,7 @@ module Command.Session
 where
 
 import Control.Applicative ((<|>))
-import Control.Exception (displayException, handleJust, try)
+import Control.Exception (handleJust, try)
 import Control.Monad (unless, (>=>))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -128,7 +127,7 @@ import Nix.Daemon.StoreChoice
     storeReference,
   )
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
-import Nix.ErrorText (errorPrefix, reportUnder)
+import Nix.ErrorText (errorPrefix, ioFailureMessage, reportUnder)
 import Nix.Eval (EvalPolicy (..), Thunk (..), compileSource, evaluated, findInSearchPath, sessionNames)
 import Nix.Eval.AutoCall (AutoArgs)
 import Nix.Eval.CRegion (Regions)
@@ -199,7 +198,6 @@ import System.Exit (exitWith)
 import qualified System.File.OsPath as OsFile
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO (hFlush, hIsTerminalDevice, hSetBinaryMode, stderr, stdin, stdout)
-import System.IO.Error (ioeGetErrorString, isUserError)
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 
@@ -229,7 +227,7 @@ readSourceFile rawPath = do
     (,) path <$> readRegularFile path
   case attempt of
     Left (e :: IOException) ->
-      failWith ("cannot read " <> T.pack rawPath <> ": " <> T.pack (displayException e))
+      failWith ("cannot read " <> T.pack rawPath <> ": " <> ioFailureMessage e)
     Right (path, Nothing) -> failError (notRegularFileMessage (canonPathValue (T.pack path)))
     Right (path, Just source) -> pure (path, source)
 
@@ -825,7 +823,7 @@ platformSystemConfDir = case systemConfDirSource currentHost of
   ProgramDataConfDir ->
     try (denyDirectory ProgramData >>= OP.encodeFS) >>= \case
       Right programData -> pure (Right (programData OP.</> Config.nixConfDirName))
-      Left failure -> pure (Left ("the machine's ProgramData folder cannot be found: " <> T.pack (ioFailureMessage failure)))
+      Left failure -> pure (Left ("the machine's ProgramData folder cannot be found: " <> ioFailureMessage failure))
 
 -- | What @XDG_CONFIG_DIRS@ names when it is unset: the spec's default on
 -- Unix, nothing on Windows (see 'configLocations').
@@ -938,14 +936,6 @@ printJson layout json = do
     Indented -> pure True
     Compact -> pure False
   toStdout (BS.putStr (if indented then renderIndentedJson json else renderJson json <> "\n"))
-
--- | A 'userError' is its message alone, which 'show' would wrap in
--- @user error (...)@; any other 'IOException' also names the operation
--- and the file that failed.
-ioFailureMessage :: IOException -> String
-ioFailureMessage failure
-  | isUserError failure = ioeGetErrorString failure
-  | otherwise = displayException failure
 
 -- | Fail with an error as upstream prints one: @error: @ and the message,
 -- its later lines indented under the first.

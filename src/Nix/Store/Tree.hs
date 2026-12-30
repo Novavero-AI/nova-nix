@@ -35,7 +35,6 @@ module Nix.Store.Tree
     moveTree,
     emptyLeftover,
     emptyLeftoverWith,
-    removalFailureMessage,
     occupied,
     ownedTree,
     placeFile,
@@ -45,19 +44,20 @@ module Nix.Store.Tree
   )
 where
 
-import Control.Exception (IOException, bracket, catch, displayException, throwIO, try)
+import Control.Exception (IOException, bracket, catch, throwIO, try)
 import Control.Monad (unless, void)
 import Data.ByteString (ByteString)
 import Data.Either (fromLeft)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Logger (Level (..), Logger, ansiNormal, ansiRed, logTextAt, logWarning)
 import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, takeFileName, (</>))
-import System.IO.Error (ioeGetErrorString, ioeSetFileName, isDoesNotExistError, isUserError, modifyIOError)
+import System.IO.Error (ioeSetFileName, isDoesNotExistError, modifyIOError)
 
 #if defined(mingw32_HOST_OS)
 
@@ -65,6 +65,7 @@ import Control.Exception (SomeAsyncException (..), SomeException, fromException)
 import Data.Bits ((.|.))
 import Data.Foldable (traverse_)
 import qualified Data.Text.Encoding as TE
+import Nix.ErrorText (exceptionMessage)
 import Nix.Logger (logError)
 import Nix.Store.Access (NamePrefix (..), ValidNode (..), createPrivateDirectory, daclProtected, withValidPathDescriptors)
 import Nix.Store.DB (metaDirName)
@@ -116,7 +117,7 @@ removeTreeCounting :: FilePath -> IO Integer
 -- Only an 'IOException' is caught, so an interrupt during the removal
 -- still stops the process.
 removeTemporary :: Logger -> FilePath -> IO ()
-removeTemporary logger path = removeTree path `catch` (logTextAt logger LevelError . (ignoredLead <>) . T.pack . removalFailureMessage)
+removeTemporary logger path = removeTree path `catch` (logTextAt logger LevelError . (ignoredLead <>) . ioFailureMessage)
   where
     ignoredLead = ansiRed <> "error (ignored):" <> ansiNormal <> " "
 
@@ -159,7 +160,7 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
           Dir.createDirectoryIfMissing True asideDirectory
           aside <- freeName (1 :: Int)
           moveTree path aside `catch` \(refused :: IOException) -> throwIO (if isHeldOpenError refused then refused else failure)
-          logWarning logger ("cannot remove '" <> T.pack path <> "'" <> origin <> " (" <> T.pack (removalFailureMessage failure) <> "); it is now '" <> T.pack aside <> "'")
+          logWarning logger ("cannot remove '" <> T.pack path <> "'" <> origin <> " (" <> ioFailureMessage failure <> "); it is now '" <> T.pack aside <> "'")
           pure moved
     freeName number = do
       let candidate = asideDirectory </> takeFileName path <> ".leftover." <> show number
@@ -169,15 +170,6 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
       there <- Dir.doesPathExist candidate
       linked <- Dir.pathIsSymbolicLink candidate `catch` \(_ :: IOException) -> pure False
       pure (there || linked)
-
--- | A removal's failure as a message names it: one in its own words, a
--- 'userError' such as a step of the removal on POSIX fails with, is its
--- message alone, which 'displayException' would wrap in @user error (...)@,
--- and any other is its 'displayException'.
-removalFailureMessage :: IOException -> String
-removalFailureMessage failure
-  | isUserError failure = ioeGetErrorString failure
-  | otherwise = displayException failure
 
 -- | Move the tree at the path to the path given, on the same volume.  On
 -- Windows it is one rename of the tree's root through
@@ -362,11 +354,11 @@ emptyLeftoverWith removal logger storeDir =
     aside = leftoverIn storeDir
     unlisted (failure :: IOException)
       | isDoesNotExistError failure = pure ()
-      | otherwise = logWarning logger ("cannot list the leftover directory '" <> T.pack aside <> "' (" <> T.pack (displayException failure) <> "); what it holds stays there")
+      | otherwise = logWarning logger ("cannot list the leftover directory '" <> T.pack aside <> "' (" <> ioFailureMessage failure <> "); what it holds stays there")
     remove entry =
       defective ("removing '" <> T.pack entry <> "' from the leftover directory") $
         removal entry `catch` \(failure :: IOException) ->
-          logWarning logger ("cannot remove '" <> T.pack entry <> "' from the leftover directory (" <> T.pack (removalFailureMessage failure) <> "); it stays there")
+          logWarning logger ("cannot remove '" <> T.pack entry <> "' from the leftover directory (" <> ioFailureMessage failure <> "); it stays there")
     -- A failure of the action that is no I/O failure and no asynchronous
     -- exception is a defect: it is said as an error naming what the call was
     -- doing, and the call goes on from there.  An asynchronous exception is
@@ -374,7 +366,7 @@ emptyLeftoverWith removal logger storeDir =
     defective doing action =
       action `catch` \(failure :: SomeException) -> case fromException failure of
         Just (SomeAsyncException _) -> throwIO failure
-        Nothing -> logError logger (TE.encodeUtf8 (doing <> " failed: " <> T.pack (displayException failure)))
+        Nothing -> logError logger (TE.encodeUtf8 (doing <> " failed: " <> exceptionMessage failure))
 
 -- | The name of the directory in the state directory that holds what
 -- 'clearTree' moves aside.

@@ -44,7 +44,7 @@ module Nix.CacheDirectory
   )
 where
 
-import Control.Exception (IOException, bracketOnError, catch, displayException, handle, tryJust)
+import Control.Exception (IOException, bracketOnError, catch, handle, tryJust)
 import Control.Monad (foldM, guard)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -55,6 +55,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.Push (narDirSegment)
 import Nix.Store.Path (defaultStoreDirText)
@@ -191,7 +192,7 @@ openCacheDirectory url dir = handle unopenable $ do
   where
     file = dir </> cacheInfoFileName
     unopenable (err :: IOException) =
-      pure (Left (CacheUnopenable ("cannot open binary cache '" <> url <> "': " <> T.pack (displayException err))))
+      pure (Left (CacheUnopenable ("cannot open binary cache '" <> url <> "': " <> ioFailureMessage err)))
 
 -- | The directories upstream's @file:\/\/@ store makes in every cache it
 -- opens: the NARs', and those a push leaves empty, the realisations

@@ -242,7 +242,7 @@ module Nix.Substituter
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (Exception, IOException, bracket, catch, catches, onException, throwIO, toException, try)
+import Control.Exception (Exception, IOException, bracket, catch, catches, onException, throwIO, try)
 import Control.Monad (mfilter, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, get, gets, modify')
@@ -268,11 +268,12 @@ import qualified Network.HTTP.Types.Status as HTTP
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, fileUrlDirectory, openCacheDirectory, readCacheInfo)
 import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
+import Nix.ErrorText (exceptionMessage, ioFailureMessage)
 import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.FileRead (openingFailure, readingFailure)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
 import Nix.Host (currentHost)
-import Nix.Http (AttemptFailure (..), ErrorResponse (..), RetryEffects, TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), ErrorResponse (..), RetryEffects, TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Http.Manager (connectionsPerHost, transferManager)
 import Nix.Http.Timeout (TransferTimeouts)
 import Nix.Key (refusedKeyReport, trustedKeys)
@@ -1188,7 +1189,7 @@ readCacheFile timeouts cache file consume = case openedTransport cache of
     readOpened path fileHandle = fmap Just <$> consume (BS.hGetSome fileHandle fileReadChunkBytes `catch` (throwIO . StreamAbort . TE.decodeUtf8Lenient . readingFailure currentHost (spelled path)))
     spelled = TE.encodeUtf8 . T.pack
     otherFailure :: IOException -> IO (Either AttemptFailure b)
-    otherFailure err = pure (Left (FatalFailure (exceptionMessage (toException err))))
+    otherFailure err = pure (Left (FatalFailure (ioFailureMessage err)))
 
 -- | Read one file of an HTTP cache, below its URL, the consumer given the
 -- body as a chunk source.  A file the cache does not hold is

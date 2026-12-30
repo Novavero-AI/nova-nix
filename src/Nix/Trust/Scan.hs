@@ -33,7 +33,7 @@ module Nix.Trust.Scan
   )
 where
 
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, try)
 import Control.Monad (unless)
 import Control.Monad.State.Strict (StateT, gets, modify', runStateT)
 import Control.Monad.Trans (lift)
@@ -45,6 +45,7 @@ import qualified Data.Text as T
 import Data.Word (Word64)
 import Nix.Builder.Unpack (UnpackLimits (..), defaultUnpackLimits)
 import Nix.Compression.Stream (Compression (..), compressionOf, decodingFailure, withWholeDecompressed)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Fetch.Archive (compressionLimit, fileChunkBytes, leadBytes, peek)
 import Nix.Fetch.Tar (FileStep (..), TarEntry (..), TarFailure (..), TarStep (..), meantAsTar, tarReader)
 import Nix.Fetch.Url (bytesToTextLossy)
@@ -124,7 +125,7 @@ scanEntry root components = do
     inTree = case components of
       [] -> Nothing
       _ -> Just (T.intercalate treeSeparator (map T.pack components))
-    unread failure = Unread (UnreadFile inTree (T.pack (displayException failure)))
+    unread failure = Unread (UnreadFile inTree (ioFailureMessage failure))
 
 -- | The findings in one file, named by its path in a fetched tree, or
 -- 'Nothing' for a fetched file.

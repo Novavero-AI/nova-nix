@@ -35,7 +35,6 @@ import Command.Session
     failWith,
     failWithBytes,
     failWithStatus,
-    ioFailureMessage,
     nixConfDirVar,
     platformSystemConfDir,
     printBytes,
@@ -332,7 +331,7 @@ import Nix.Develop.Shell
     shellProgramFor,
   )
 import Nix.Environment (argumentBytes, useUtf8Names)
-import Nix.ErrorText (errorPrefix, errorReport, reportUnder)
+import Nix.ErrorText (errorPrefix, errorReport, ioFailureMessage, reportUnder)
 import Nix.Eval
   ( AttrSet,
     Env,
@@ -725,7 +724,7 @@ reportInterrupt = do
 -- error: @error: @ and the message, then exit status 1.
 reportIOFailure :: IOException -> IO a
 reportIOFailure failure = do
-  hPutStrLn stderr ("error: " <> ioFailureMessage failure)
+  hPutStrLn stderr ("error: " <> T.unpack (ioFailureMessage failure))
   exitWith (ExitFailure 1)
 
 -- | A walk of a tree on disk that no command handled, reported as
@@ -1934,7 +1933,7 @@ readGetEnvScript :: FilePath -> IO BS.ByteString
 readGetEnvScript dataDir = do
   attempt <- try (BS.readFile (dataDir </> getEnvScriptFile))
   case attempt of
-    Left (failure :: IOException) -> failWith ("error: cannot read get-env.sh: " <> T.pack (displayException failure))
+    Left (failure :: IOException) -> failWith ("error: cannot read get-env.sh: " <> ioFailureMessage failure)
     Right script -> pure script
 
 -- | Where @get-env.sh@ is, relative to the data directory.
@@ -2408,7 +2407,7 @@ disableOwnServicePrivileges :: (T.Text -> IO ()) -> IO ()
 disableOwnServicePrivileges refuse =
   try disableServicePrivileges >>= \case
     Right () -> pure ()
-    Left failure -> refuse ("daemon: the privileges that start a process as another account and create a symbolic link could not be disabled: " <> T.pack (ioFailureMessage failure))
+    Left failure -> refuse ("daemon: the privileges that start a process as another account and create a symbolic link could not be disabled: " <> ioFailureMessage failure)
 
 -- | Say in the event log what a service lacks that @nova-nix daemon install@
 -- gives it, and go on: a service whose install did not give it runs, and what
@@ -2419,7 +2418,7 @@ reportStaleInstall :: Logger -> FilePath -> [T.Text] -> IO ()
 reportStaleInstall logger store held = do
   mapM_ say (symbolicLinkGap held)
   try (storeRootListing store) >>= \case
-    Left failure -> say ("could not check whether Users can list the root of the store: " <> T.pack (ioFailureMessage failure))
+    Left failure -> say ("could not check whether Users can list the root of the store: " <> ioFailureMessage failure)
     Right listing -> mapM_ say (rootListingGap store listing)
   where
     say = logTextAt logger LevelError . ("daemon: " <>)
@@ -2663,7 +2662,7 @@ uninstallReport removal = do
 serviceOutcome :: T.Text -> IO (Either T.Text a) -> IO a
 serviceOutcome command action =
   try action >>= \case
-    Left failure -> failWith (command <> ": " <> T.pack (ioFailureMessage failure))
+    Left failure -> failWith (command <> ": " <> ioFailureMessage failure)
     Right (Left refusal) -> failWith (command <> ": " <> refusal)
     Right (Right result) -> pure result
 
@@ -2689,7 +2688,7 @@ verifyOwnExecutable logger =
   try (getExecutablePath >>= checkServiceBinary) >>= \case
     Right (Right _) -> pure ()
     Right (Left refusal) -> stop (T.pack refusal)
-    Left failure -> stop ("its own executable could not be checked: " <> T.pack (ioFailureMessage failure))
+    Left failure -> stop ("its own executable could not be checked: " <> ioFailureMessage failure)
   where
     stop :: T.Text -> IO a
     stop message = logTextAt logger LevelError ("daemon: " <> message) >> exitWithStatus untrustedExecutableStatus

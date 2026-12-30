@@ -27,7 +27,6 @@ module Nix.Http
     retryAfterMs,
     attemptFailureMessage,
     catchSync,
-    exceptionMessage,
 
     -- * Download
     downloadUrlWith,
@@ -78,7 +77,7 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, bracket, catch, catches, displayException, fromException, throwIO, toException)
-import Control.Monad (guard, mfilter)
+import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -98,13 +97,13 @@ import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Types.Header (Header, hETag, hIfNoneMatch, hRetryAfter, hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
+import Nix.ErrorText (ioFailureMessage, ownWords)
 import Nix.Http.Credential (Credential, presenting)
 import Nix.Http.Manager (UnmarkedSocket, transferManager)
 import Nix.Http.Proxy (ProxyRefusal (..), proxyRefusalMessage)
 import Nix.Http.Timeout (TimedOutResponse (..), TransferTimeout, TransferTimeouts, defaultTransferTimeouts)
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
-import System.IO.Error (ioeGetErrorString, isUserError)
 import System.Random (randomRIO)
 
 -- ---------------------------------------------------------------------------
@@ -225,23 +224,6 @@ catchSync action handler = action `catch` classify
     classify someErr
       | Just (SomeAsyncException _) <- fromException someErr = throwIO someErr
       | otherwise = handler someErr
-
--- | What a catch-all reports of the exception it caught.  A 'userError'
--- is a refusal raised in its own words (a row of the store's database
--- that does not read back, a path the store refuses to register, an entry
--- of a type a NAR cannot hold that the serialiser refuses), so it is its
--- message alone, which 'displayException' would wrap in
--- @user error (...)@.  Any other is its 'displayException', which an
--- exception with a message of its own gives in place of the record 'show'
--- prints.  nova-cache's walk error is one, naming the file and the access
--- that failed.
-exceptionMessage :: SomeException -> Text
-exceptionMessage err = T.pack (fromMaybe (displayException err) (userErrorWords err))
-
--- | The words a 'userError' was raised in, or 'Nothing' of any other
--- exception.
-userErrorWords :: SomeException -> Maybe String
-userErrorWords err = ioeGetErrorString <$> mfilter isUserError (fromException err)
 
 -- ---------------------------------------------------------------------------
 -- Download
@@ -843,11 +825,11 @@ exceptionFailure describe err = case err of
       | Just timedOut <- fromException inner -> FatalFailure (describe (timedOutDetail timedOut))
       | Just (TimedOutResponse status body _) <- fromException inner ->
           FatalFailure (describe ("HTTP error " <> show (HTTP.statusCode status) <> " (curl error: " <> curlTimedOut <> ")") <> shownResponseBody body)
-      | Just refusal <- userErrorWords inner -> TransientFailure noRetryHint (describe refusal)
+      | Just refusal <- fromException inner >>= ownWords -> TransientFailure noRetryHint (describe (T.unpack refusal))
     HTTP.ConnectionFailure inner
       | Just unmarked <- fromException inner -> FatalFailure (describe (displayException (unmarked :: UnmarkedSocket)))
       | Just timedOut <- fromException inner -> FatalFailure (describe (timedOutDetail timedOut))
-      | Just refusal <- userErrorWords inner -> TransientFailure noRetryHint (describe refusal)
+      | Just refusal <- fromException inner >>= ownWords -> TransientFailure noRetryHint (describe (T.unpack refusal))
     _ -> TransientFailure noRetryHint (describe (show content))
 
 -- | A timeout as upstream words a failure with no HTTP status: curl's
@@ -887,7 +869,7 @@ proxyRefusalFailure describe refusal = case refusal of
 -- is one, because 'withTransfer' has already raised every failure of the
 -- connection as an 'HTTP.HttpException'.
 fetchWriteFailure :: Text -> IOException -> AttemptFailure
-fetchWriteFailure url err = FatalFailure (unableToDownload url (exceptionMessage (toException err)))
+fetchWriteFailure url err = FatalFailure (unableToDownload url (ioFailureMessage err))
 
 -- | A @file://@ URL whose file cannot be read, or that names no file here,
 -- with the detail: never retried, since the same URL fails the same way

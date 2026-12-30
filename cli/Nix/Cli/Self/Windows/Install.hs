@@ -17,7 +17,7 @@ module Nix.Cli.Self.Windows.Install
   )
 where
 
-import Control.Exception (IOException, catch, displayException, throwIO, try)
+import Control.Exception (IOException, catch, throwIO, try)
 import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -58,6 +58,7 @@ import Nix.Cli.Self.Windows.InstallPlan
 import Nix.Cli.Self.Windows.Plan (binPathEntry, insideFolder, pathEntriesIn, profilePathEntry, sameFolderPath)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.ServiceInstall (registeredCommand)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Pc.PathList (Variables)
 import Nix.Pc.Registry (dwordValue, expandingValue, valueText)
 import Nix.Pc.Win32 (Hive (..), makeKeyIn, peekValueIn, readValueIn, removeKeyTreeIn, tellSettingsChanged, writeValueIn)
@@ -162,7 +163,7 @@ hostWarnings :: Scope -> IO [Text]
 hostWarnings scope =
   (hostWarningTexts <$> links <*> peekValueIn MachineHive longPathKey longPathName)
     `catch` \(failure :: IOException) ->
-      pure ["Whether this machine allows symbolic links and long paths cannot be told: " <> T.pack (displayException failure)]
+      pure ["Whether this machine allows symbolic links and long paths cannot be told: " <> ioFailureMessage failure]
   where
     links = case scope of
       WholeInstall EveryUser -> DeveloperMode <$> peekValueIn MachineHive "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock" "AllowDevelopmentWithoutDevLicense"
@@ -206,11 +207,11 @@ machineAt say places = do
       { machineLook = \() -> look places,
         machineHold =
           try hold >>= \case
-            Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
+            Left (failure :: IOException) -> pure (Left (ioFailureMessage failure))
             Right done -> pure done,
         machinePerform = \step ->
           try (runExceptT (perform say places step)) >>= \case
-            Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
+            Left (failure :: IOException) -> pure (Left (ioFailureMessage failure))
             Right done -> pure done,
         machineLetGo = letGo
       }
@@ -368,7 +369,7 @@ perform say places = \case
   -- turn it on.
   TurnOnLongPaths -> liftIO . for_ (placeDaemon places) $ \daemon ->
     writeValueIn (placeHive places) (daemonLongPathKey daemon) longPathName (dwordValue 1)
-      `catch` \(failure :: IOException) -> saying say ("Windows' long path setting could not be turned on: " <> T.pack (displayException failure))
+      `catch` \(failure :: IOException) -> saying say ("Windows' long path setting could not be turned on: " <> ioFailureMessage failure)
   SetUpService version root _ -> for_ (placeDaemon places) $ \daemon -> do
     canonical <- liftIO (Dir.canonicalizePath root)
     found <-

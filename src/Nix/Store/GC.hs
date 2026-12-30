@@ -235,7 +235,7 @@ module Nix.Store.GC
   )
 where
 
-import Control.Exception (IOException, catch, catchJust, displayException, finally, mask, mask_, onException, throwIO, try, tryJust)
+import Control.Exception (IOException, catch, catchJust, finally, mask, mask_, onException, throwIO, try, tryJust)
 import Control.Monad (filterM, guard, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -255,6 +255,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.IO.Exception (IOException (ioe_description))
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import Nix.Logger (Logger, logMessage, logWarning)
@@ -703,7 +704,7 @@ makeFileRoot dir rooting directory sp = runExceptT $ do
   ExceptT (first (unmade file) <$> tryIOError (createDirectoryIfMissing True (takeDirectory file) *> BS.writeFile file BS.empty))
   ExceptT (lrRecord rooting fileBytes)
   where
-    unmade file failure = "cannot make " <> quotedPath file <> ", which would keep a store path from collection: " <> T.pack (displayException failure)
+    unmade file failure = "cannot make " <> quotedPath file <> ", which would keep a store path from collection: " <> ioFailureMessage failure
 
 -- | The absolute spelling of what is to root a store path, as a path, as a
 -- 'FilePath' and as the bytes a record holds, once the store path is held
@@ -1306,7 +1307,7 @@ deleteTree :: HeldNodes -> Store -> Integer -> FilePath -> IO (Maybe Integer)
 deleteTree held store !acc target = do
   logMessage (stLogger store) (deletingPathMessage (T.pack (takeFileName target)))
   catchJust skipped (Just . (acc +) <$> clearTreeCounting (stLogger store) target) $ \failure ->
-    Nothing <$ logWarning (stLogger store) ("cannot remove '" <> T.pack target <> "' (" <> T.pack (displayException failure) <> "); what is left of it is removed by a later collection")
+    Nothing <$ logWarning (stLogger store) ("cannot remove '" <> T.pack target <> "' (" <> ioFailureMessage failure <> "); what is left of it is removed by a later collection")
   where
     skipped failure = failure <$ guard (held == SkipHeldNodes && isHeldOpenError failure)
 
@@ -1316,7 +1317,7 @@ deleteTree held store !acc target = do
 failingOnHeldNodes :: IO a -> IO (Either Text a)
 failingOnHeldNodes = fmap (first reason) . tryJust (\failure -> failure <$ guard (isHeldOpenError failure))
   where
-    reason failure = T.pack (displayException failure) <> "; the path is unregistered, and a later collection removes what is left of its tree"
+    reason failure = ioFailureMessage failure <> "; the path is unregistered, and a later collection removes what is left of its tree"
 
 -- | Upstream's summary line of a collection, plural as it prints it
 -- whatever the count, with the bytes freed in its units ('renderSize').

@@ -166,7 +166,8 @@ import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
 import Nix.Daemon.Protocol (Signature, renderContentAddress, renderSignature)
-import Nix.Http (AttemptFailure (..), TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, exceptionMessage, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
+import Nix.ErrorText (exceptionMessage)
+import Nix.Http (AttemptFailure (..), TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
 import Nix.Http.Manager (transferManager)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))

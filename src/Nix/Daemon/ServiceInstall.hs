@@ -301,8 +301,9 @@ import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Devices (Device, DeviceFailure (..), allDevices, exitText, holdsCapabilityEntry, readDeviceAccess, revokeDevices)
 import Nix.Builder.Quarantine (quarantineSuffix)
-import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, failureText, handBackDirection, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, handBackDirection, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Access (DirSecurity, GiveBack (..), Handed (..), HandoverDirection (..), HandoverLayout (..), ListingWay (..), changeContainerListing, checkHandoverAfterRemoving, checkHandoverGivingBack, containerListedAbove, containerListedInside, containerListingChanges, handStore, longStorePath, mountedVolumeAt, novaNixServiceSid)
 import System.FilePath ((</>))
 import System.Win32.Types (ErrCode, failWith, localFree)
@@ -925,7 +926,7 @@ handing = withExceptT T.pack . ExceptT
 -- | The result of the steps given, an error they throw being the refusal that
 -- says it.
 settled :: ExceptT Text IO a -> IO (Either Text a)
-settled rest = either (Left . failureText) id <$> tryIO (runExceptT rest)
+settled rest = either (Left . ioFailureMessage) id <$> tryIO (runExceptT rest)
 
 -- | The rest of an install, which follows the handing of the store to the
 -- service, given the directories that handing made: the store stays handed
@@ -967,7 +968,7 @@ givingBack giveBack rest = ExceptT ((settled rest `onException` tryIO giveBack) 
 -- | Give the service back its start type after this failure, and answer the
 -- failure, which also says so where that fails.
 afterGivingBack :: IO () -> Text -> IO Text
-afterGivingBack giveBack cause = either (\problem -> cause <> "; the service " <> serviceName <> " may be disabled: " <> failureText problem) (const cause) <$> tryIO giveBack
+afterGivingBack giveBack cause = either (\problem -> cause <> "; the service " <> serviceName <> " may be disabled: " <> ioFailureMessage problem) (const cause) <$> tryIO giveBack
 
 -- | The rest of an install, which follows the stop of the service where it
 -- stopped one: a failure of it, a refusal or an error thrown, says the
@@ -996,7 +997,7 @@ leavingUninstalled giveBack store stop run = ExceptT (tryIO run >>= advised)
     advised outcome = case outcome of
       Right (Right done) -> pure (Right done)
       Right (Left (UninstallStop stage cause)) -> Left <$> settling stage (cause <> uninstallAdvice store stop (Just stage))
-      Left problem -> pure (Left (failureText problem <> uninstallAdvice store stop Nothing))
+      Left problem -> pure (Left (ioFailureMessage problem <> uninstallAdvice store stop Nothing))
     settling stage = case stage of
       HandBackNotBegun -> afterGivingBack giveBack
       HandBackBegun -> pure
@@ -1058,7 +1059,7 @@ registerAndSource made devicesCommand command = do
         Right registration -> pure (Right (registration, devicesRegistration))
   where
     abandon :: IOException -> [Text] -> IO (Either Text a)
-    abandon problem leftovers = Left <$> undoMade made (failureText problem) leftovers
+    abandon problem leftovers = Left <$> undoMade made (ioFailureMessage problem) leftovers
 
 -- | Undo the registration of the service of the name given where a later
 -- step failed, and say what could not be undone.  A service made by this
@@ -1067,7 +1068,7 @@ registerAndSource made devicesCommand command = do
 undoRegistration :: Text -> Registration -> IO [Text]
 undoRegistration serviceNamed Registered = do
   deleted <- tryIO (deleteServiceNamed serviceNamed)
-  pure (either (\problem -> ["deleting the service " <> serviceNamed <> ": " <> failureText problem]) (const []) deleted)
+  pure (either (\problem -> ["deleting the service " <> serviceNamed <> ": " <> ioFailureMessage problem]) (const []) deleted)
 undoRegistration serviceNamed Updated = pure ["the service " <> serviceNamed <> " was changed, and the registration it had is not kept"]
 
 -- | Fail unless the process is elevated.

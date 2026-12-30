@@ -1,6 +1,5 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | How a @nova-nix self@ command gets the administrator rights of Windows
 -- for an install for every user, in the window it was started in: the rights
@@ -30,7 +29,7 @@ import Nix.Cli.Self.Plan (Audience (..), Console (..), StoreFate (..))
 import Nix.Cli.Self.Run (Prompted (..), Rights (..))
 import System.Exit (ExitCode (..))
 #if defined(mingw32_HOST_OS)
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (try)
 import Data.Bits ((.&.), (.|.))
 import qualified Data.Text as T
 import Foreign.C.String (CString, CWString, peekCString, withCWString)
@@ -40,6 +39,7 @@ import Foreign.Marshal.Utils (with)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.ServiceInstall (actAsAdministrators, quoteArgument)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Pc.Win32 (isLimitedHalf)
 import Nix.Store.Access (sidText, tokenUserSid)
 import qualified System.Directory as Dir
@@ -154,7 +154,7 @@ askForRights again = do
       | status == 0 = pure (PromptRan ExitSuccess)
       | otherwise = pure (PromptRan (ExitFailure (fromIntegral status)))
     errorText call code =
-      either (\(failure :: IOException) -> T.pack (displayException failure)) id <$> try (failWith call (fromIntegral code))
+      either ioFailureMessage id <$> try (failWith call (fromIntegral code))
 
 relayWithRights arguments = relayed <$> readRelay arguments
   where

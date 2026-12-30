@@ -87,7 +87,6 @@ import Data.Text (Text)
 import Data.Word (Word32)
 import Nix.Builder.LogonSession (slotLogonSeconds, slotReleaseSeconds)
 import Nix.Builder.Sandbox.Spawn (helperEndSeconds)
-import Nix.Http (exceptionMessage)
 import Nix.Store.TreeWalk (heldNodeWaitSeconds)
 import System.Exit (ExitCode (..))
 #if defined(mingw32_HOST_OS)
@@ -100,15 +99,17 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.C.String (CWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
+import Nix.ErrorText (exceptionMessage)
 import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), Started (..), filterLogLine)
 import Nix.Utf16 (takeUtf16)
 import System.Win32.Types (ErrCode, failWith)
 #else
-import Control.Exception (AsyncException (ThreadKilled), Exception, IOException, SomeException, bracket, fromException, toException, try)
+import Control.Exception (AsyncException (ThreadKilled), Exception, IOException, SomeException, bracket, fromException, try)
 import qualified Data.ByteString.Char8 as BC
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Datagram), close, defaultProtocol, socket)
 import Network.Socket.ByteString (sendAllTo)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.ErrorText (exceptionMessage, ioFailureMessage)
 import Nix.Logger (Logger, logWarning)
 #endif
 
@@ -193,7 +194,7 @@ reportRunning logger _ =
     tell address =
       try (bracket (socket AF_UNIX Datagram defaultProtocol) close $ \sock -> sendAllTo sock "READY=1" (SockAddrUnix address)) >>= \case
         Right () -> pure ()
-        Left (err :: IOException) -> logWarning logger ("daemon: the socket NOTIFY_SOCKET names was not told that the daemon is ready: " <> exceptionMessage (toException err))
+        Left (err :: IOException) -> logWarning logger ("daemon: the socket NOTIFY_SOCKET names was not told that the daemon is ready: " <> ioFailureMessage err)
 #endif
 
 -- ---------------------------------------------------------------------------

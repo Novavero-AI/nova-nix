@@ -68,7 +68,7 @@ module Nix.Builder.SlotWait
   )
 where
 
-import Control.Exception (toException, try)
+import Control.Exception (try)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.Trans (lift)
 import Data.Bits (toIntegralSized)
@@ -79,7 +79,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Builder.LogonSession (LogonSession (..), lingeringSessionLimitSeconds, sessionText)
-import Nix.Http (exceptionMessage)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Access (Sid, sidText)
 import Nix.Store.Tree (removeTree, writeNewFile)
 import System.FilePath ((</>))
@@ -261,4 +261,4 @@ waitNotRecordedMessage account session reason =
 
 -- | A failed call as the message it is.
 ioFailure :: IOError -> Text
-ioFailure = T.strip . exceptionMessage . toException
+ioFailure = T.strip . ioFailureMessage

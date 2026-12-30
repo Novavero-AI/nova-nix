@@ -233,6 +233,7 @@ import Nix.Builder.LogonSession (LogonSession (..))
 import Nix.Builder.SlotWait (Moment (..))
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..))
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName, servicePrivilegeName, startPrivileges)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), internetClientCapability, registryReadCapability, sidText, storeCapability)
 import Numeric (showHex)
@@ -240,7 +241,7 @@ import qualified System.Process as Proc
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Exception (IOException, bracket, displayException, finally, mask, mask_, onException, try, uninterruptibleMask_)
+import Control.Exception (IOException, bracket, finally, mask, mask_, onException, try, uninterruptibleMask_)
 import Control.Monad (filterM, guard, unless, void, when)
 import Data.Bits (toIntegralSized)
 import Data.Bifunctor (first)
@@ -270,14 +271,14 @@ import Nix.Store.Access (DirAccess (PoolAccess), appContainerSid, createDirector
 import System.Random (randomIO)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeDirectory, (</>))
-import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
+import System.IO.Error (isAlreadyExistsError)
 import System.Process.Internals (ProcessHandle__ (..), withProcessHandle)
 import System.Win32.File (closeHandle)
 import System.Win32.Types (ErrCode, failWith, getErrorMessage, localFree)
 
 #else
 
-import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try, uninterruptibleMask_)
+import Control.Exception (IOException, bracket, finally, mask, onException, try, uninterruptibleMask_)
 import Control.Monad (unless, void)
 import Data.Bits (complement, (.&.))
 import Data.List (dropWhileEnd, find)
@@ -1900,13 +1901,10 @@ notLowRefusal = c_NN_SLOT_NOT_LOW
 foreign import capi unsafe "nn_winfs.h value NN_ACCOUNT_USER"
   userAccount :: CInt
 
--- | A failure of a call to Windows as the message it is: a 'userError' is
--- its text alone, which a plain show would wrap, and any other error names
--- the call and what failed.
+-- | A failure of a call to Windows as the message it is, with no space or
+-- line break around it.
 slotFailure :: IOException -> Text
-slotFailure problem
-  | isUserError problem = T.pack (ioeGetErrorString problem)
-  | otherwise = T.strip (T.pack (displayException problem))
+slotFailure = T.strip . ioFailureMessage
 
 -- | Throw the failure of a call that answered the error code, naming the
 -- call it says failed.
@@ -2026,7 +2024,7 @@ systemUserDatabase pool =
         let file = pool </> show uid
         opened <- try (openFd file WriteOnly defaultFileFlags {creat = Just lockFileMode, cloexec = True} >>= closeFd)
         case opened of
-          Left (failure :: IOException) -> pure (Left ("opening user lock \"" <> T.pack file <> "\": " <> T.pack (displayException failure)))
+          Left (failure :: IOException) -> pure (Left ("opening user lock \"" <> T.pack file <> "\": " <> ioFailureMessage failure))
           Right () -> Right <$> tryLockFile file Exclusive,
       udRelease = unlockFile
     }

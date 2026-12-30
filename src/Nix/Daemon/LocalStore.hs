@@ -116,7 +116,7 @@ where
 
 import Control.Concurrent (ThreadId, threadDelay, throwTo)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
-import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, onException, toException, uninterruptibleMask_)
+import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, onException, uninterruptibleMask_)
 import Control.Monad (filterM, join, when, (>=>))
 import Data.Bifunctor (bimap, first)
 import Data.Bits (toIntegralSized)
@@ -156,8 +156,8 @@ import Nix.Daemon.Protocol
   )
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, readStoredDerivation)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.HostPath (hostPathBytes)
-import Nix.Http (exceptionMessage)
 import Nix.Key (RefusedKey (..), keyRefusalReason, refusedKeyTrace, trustedKeys)
 import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), Started (..), logMessage, logWarning)
 import Nix.Realise (ClosureOutcome (..), EnsureFailure (..), MissingPaths (..), OutputSelection (..), PathEnsured (..), RequestOutcome (..), Wanted (..), ensureFailureMessage, realiseFailureMessage)
@@ -1103,11 +1103,11 @@ wirePath spelled = do
 -- | Run a read of the store, its failure to read the disk, a tree on it
 -- (a t'NAR.NarWalkError') or the database an error the client is sent, a
 -- refusal the store raised in its own words as those words alone
--- ('exceptionMessage').
+-- ('ioFailureMessage').
 reading :: IO a -> IO (Either DaemonError a)
 reading action =
   (Right <$> action)
-    `catches` [ Handler (\(err :: IOException) -> pure (Left (daemonError (exceptionMessage (toException err))))),
+    `catches` [ Handler (\(err :: IOException) -> pure (Left (daemonError (ioFailureMessage err)))),
                 Handler (\(err :: NAR.NarWalkError) -> pure (Left (daemonError (T.pack (displayException err))))),
                 Handler (\(err :: SQLError) -> pure (Left (daemonError (T.pack (displayException err)))))
               ]

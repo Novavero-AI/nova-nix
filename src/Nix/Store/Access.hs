@@ -658,7 +658,7 @@ import System.Random (randomIO)
 #if defined(mingw32_HOST_OS)
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (bracket, displayException, finally)
+import Control.Exception (bracket, finally)
 import Control.Monad (foldM, forM_, unless, void, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -676,6 +676,7 @@ import Foreign.Marshal.Array (allocaArray)
 import Foreign.Marshal.Utils (copyBytes, maybePeek)
 import Foreign.Ptr (castPtr)
 import Foreign.Storable (peek)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Node
   ( Child (..),
     FileLook (..),
@@ -3092,7 +3093,7 @@ checkOwnStore storeDir = do
   accounts <- StoreAccounts <$> tokenUserSid <*> (maybeToList <$> localGroupSid buildersGroupName)
   either unreadable id <$> (try (walkOwnStore accounts storeDir) :: IO (Either IOException OwnStoreCheck))
   where
-    unreadable failure = NotOwnStore (OwnStoreRefusal Unchecked (storeDir <> " cannot be checked: " <> displayException failure))
+    unreadable failure = NotOwnStore (OwnStoreRefusal Unchecked (storeDir <> " cannot be checked: " <> T.unpack (ioFailureMessage failure)))
 
 ownStoreRootProtected storeDir = do
   wanted <- map grantEntry . (`accessGrants` StateAccess) <$> ownRootAccounts
@@ -3239,7 +3240,7 @@ foreign import ccall unsafe "windows.h GetVolumePathNamesForVolumeNameW"
 longStorePath path = either (Left . failed) Right <$> try (spelledAs volumeName path)
   where
     failed :: IOException -> String
-    failed problem = "the names of the directories of " <> path <> " cannot be read: " <> displayException problem
+    failed problem = "the names of the directories of " <> path <> " cannot be read: " <> T.unpack (ioFailureMessage problem)
 
 storeRootListing store = case handoverLayout store of
   Nothing -> pure UsersCannotListRoot
@@ -3887,7 +3888,7 @@ failMaking :: HandoverLayout -> FilePath -> NodeFailure -> [FilePath] -> ExceptT
 failMaking _ path failure [] = liftIO (failNode path failure)
 failMaking layout path failure madeBefore = do
   thrown <- liftIO (try (failNode path failure))
-  either (\problem -> throwError (displayException (problem :: IOException) <> keptNote layout madeBefore)) absurd thrown
+  either (\problem -> throwError (T.unpack (ioFailureMessage problem) <> keptNote layout madeBefore)) absurd thrown
 
 -- | Run the rest of a pass after it made directories: a refusal of it, or an
 -- error it throws, says that the directories stay ('keptNote').  Where none
@@ -3899,7 +3900,7 @@ keepingMade layout made rest = ExceptT $ do
   pure $ case outcome of
     Right (Right done) -> Right done
     Right (Left refusal) -> Left (refusal <> keptNote layout made)
-    Left problem -> Left (displayException (problem :: IOException) <> keptNote layout made)
+    Left problem -> Left (T.unpack (ioFailureMessage problem) <> keptNote layout made)
 
 -- | What a failure after the install made directories adds, given the layout
 -- of the store and the directories made, outermost first: they stay, they
@@ -5493,7 +5494,7 @@ listingOnDirectory way pass dir = do
     Right outcome -> outcome
     Left failure
       | isDoesNotExistError failure -> notThere
-      | otherwise -> Left (dir <> ": " <> displayException (failure :: IOException))
+      | otherwise -> Left (dir <> ": " <> T.unpack (ioFailureMessage failure))
   where
     notThere
       | way == GivingListing && pass == ListingApply = Left (dir <> " is not there, though it was when the install looked")
@@ -5523,8 +5524,7 @@ editNodeList edit pass path handle@(Node raw) = do
 
 letServiceReadLink link = either unread void <$> try (tryNodeAtAs (accessReadAttributes .|. accessReadControl .|. writeDac) link through >>= either (failNode link) pure)
   where
-    unread :: IOException -> Either String ()
-    unread = Left . displayException
+    unread = Left . T.unpack . ioFailureMessage
     through handle = do
       volume <- nodeVolume link handle
       isLink <- isLinkNode link handle

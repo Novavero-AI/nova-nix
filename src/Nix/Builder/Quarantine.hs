@@ -78,12 +78,12 @@ module Nix.Builder.Quarantine
   )
 where
 
-import Control.Exception (toException, try)
+import Control.Exception (try)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Http (exceptionMessage)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Access (Sid, sidText)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Tree (writeNewFile)
@@ -116,7 +116,7 @@ setSlotAside pool sid reason = do
     Right () -> Right ()
     Left problem
       | isAlreadyExistsError problem -> Right ()
-      | otherwise -> Left ("setting the build account " <> sidText sid <> " aside: " <> T.strip (exceptionMessage (toException problem)))
+      | otherwise -> Left ("setting the build account " <> sidText sid <> " aside: " <> T.strip (ioFailureMessage problem))
 
 -- | Why there is no slot to take where every one is set aside, given the
 -- build users' group and the pool's directory.
