@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Settings` decides what becomes of the settings a flake asks for in its `nixConfig`, and `Nix.DataHome` finds the directory that the user's answers about them are kept in.
