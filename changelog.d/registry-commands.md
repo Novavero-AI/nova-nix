@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Registry.Edit` reads a flake registry's entries to be changed, adds and removes entries, and writes them as a registry file, and `Nix.Flake.Registry.File` reads a registry from where it is and changes a registry file. `Nix.Eval.HostLink` follows the links of a path on the host's file system, and `Nix.Eval.IO` exports `readUrl`.

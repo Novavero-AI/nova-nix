@@ -72,6 +72,9 @@ module Nix.Eval.IO
     nixPathValue,
     allowEvalPath,
 
+    -- * Downloads
+    readUrl,
+
     -- * Scratch space
     newScratchDirectory,
 
@@ -116,7 +119,7 @@ import Data.List (find, inits, sortOn, unsnoc)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -127,7 +130,6 @@ import Data.Void (Void, absurd)
 import Data.Word (Word32, Word64, Word8)
 import Foreign.Ptr (Ptr, castPtr)
 import GHC.Exts (oneShot)
-import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
 import Nix.Builtins
   ( builtinEnv,
     builtinEnvWithScope,
@@ -213,7 +215,8 @@ import Nix.Eval.CThunk
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue, canonPathValueOn)
 import Nix.Eval.Context (contextRequest)
-import Nix.Eval.DirEntry (NodeKind (..), classifyNode, classifyPath, entryIsLink, listedEntries, nodeModified, statedEntries)
+import Nix.Eval.DirEntry (NodeKind (..), classifyNode, classifyPath, listedEntries, nodeModified, statedEntries)
+import Nix.Eval.HostLink (followedLink, hostLink, hostLinkAs, hostLstat, walkLoopMessage)
 import Nix.Eval.Policy
   ( AllowedPaths,
     EvalPolicy (..),
@@ -237,7 +240,6 @@ import Nix.Eval.Policy
     joinUnder,
     noAllowedPaths,
     pathsRestricted,
-    readTarget,
     symlinkedAncestor,
     uriAccess,
     walkPath,
@@ -346,12 +348,12 @@ import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry
   ( Registries,
     RegistryKind,
-    RegistrySource (..),
+    RegistrySource,
     RegistryUse (..),
     lookupInRegistries,
     lookupNotAllowed,
-    readRegistry,
   )
+import Nix.Flake.Registry.File (readRegistrySource)
 import Nix.Hash
   ( FileIngestionMethod (..),
     bytesToHexText,
@@ -361,7 +363,7 @@ import Nix.Hash
     sha256Digest,
   )
 import Nix.Host (Host (..), currentHost)
-import Nix.HostPath (absolutePath, asciiPath, hostPathBytes, hostPathFromBytes, hostPathText)
+import Nix.HostPath (absolutePath, asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http
   ( Delivery (..),
     ETag,
@@ -1438,20 +1440,14 @@ forgeCommit credential repository input =
     readPage url = fetchAllowedFile credential heldToNothing (bytesToTextLossy url) "source" heldToNothing >>= either throwOutside readFileBytes
 
 -- | The entries of every flake registry the session names
--- ('sessionFlakeRegistries'), in their order, each read once a session, as
--- upstream reads each once a process.  A registry file is
--- named, and read, by its path with its symlinks followed
--- ('resolvedRegistryPath'), as upstream reads it: one that is not there
--- holds none, and one whose status cannot be read fails the lookup; one
--- that is no regular file, a device included, or cannot be read, is
--- warned of in upstream's words; and one that holds what is no registry
--- is warned of ('readRegistry').
--- The global registry at a URL is downloaded without @allowed-uris@, as
--- upstream downloads it whenever it consults the registries, and is named
--- in a warning by its URL, where upstream names the copy it adds to its
--- store; a download that fails fails the lookup and is tried again by
--- the next.  A registry is read past the access checks, as upstream reads
--- it through the host's accessor.
+-- ('sessionFlakeRegistries'), in their order, each read once a session
+-- ('readRegistrySource'), as upstream reads each once a process.  The global
+-- registry at a URL is downloaded without @allowed-uris@, as upstream
+-- downloads it whenever it consults the registries, and is named in a
+-- warning by its URL, where upstream names the copy it adds to its store; a
+-- download that fails fails the lookup and is tried again by the next.  A
+-- registry is read past the access checks, as upstream reads it through the
+-- host's accessor.
 flakeRegistries :: EvalIO Registries
 flakeRegistries = do
   st <- EvalIO ask
@@ -1461,32 +1457,10 @@ flakeRegistries = do
     case Map.lookup kind known of
       Just entries -> pure entries
       Nothing -> do
-        entries <- registryEntries ctx source
+        (entries, warnings) <- wrapIO (runExceptT (readRegistrySource ctx (readUrl (esLogger st) (esTransferPolicy st) (esStoreDir st)) source)) >>= either throwOutside pure
+        mapM_ warnMessage warnings
         EvalIO (liftIO (modifyIORef' (esRegistryEntries st) (Map.insert kind entries)))
         pure entries
-  where
-    registryEntries _ (RegistryEntries given) = pure given
-    registryEntries ctx (RegistryFile given) = do
-      (path, found) <- resolvedRegistryPath given
-      -- Bytes that name no file on this host name a registry that is
-      -- not there.
-      maybe (pure []) (wrapIO . OP.decodeFS >=> entriesIn ctx path) found
-    registryEntries ctx (RegistryUrl url) =
-      fetchUrlBytes url >>= either throwOutside (withWarnings . readRegistry ctx url)
-    -- Upstream's pathExists, an lstat, then its read of a source file
-    -- ('readRegularFile').
-    entriesIn ctx path file = do
-      let cannotRead reason = [] <$ warnMessage ("cannot read flake registry '" <> path <> "': error: " <> reason)
-      wrapIO (try (statSource file)) >>= \case
-        Left failure
-          | absentPath failure -> pure []
-          | otherwise -> throwOutside (sourceErrorMessage StatPath path failure)
-        Right () ->
-          wrapIO (try (readRegularFile file)) >>= \case
-            Left failure -> cannotRead (sourceErrorMessage ReadFile path failure)
-            Right Nothing -> cannotRead (notRegularFileMessage path)
-            Right (Just bytes) -> withWarnings (readRegistry ctx path bytes)
-    withWarnings (entries, warnings) = entries <$ mapM_ warnMessage warnings
 
 -- ---------------------------------------------------------------------------
 -- EvalIO newtype
@@ -2162,9 +2136,7 @@ instance MonadEval EvalIO where
 
   fetchUrlBytes url = do
     st <- EvalIO ask
-    case downloadSourceOf (esStoreDir st) Nothing url of
-      Left refusal -> pure (Left refusal)
-      Right source -> wrapIO (downloadBytes (esLogger st) (esTransferPolicy st) url source)
+    wrapIO (readUrl (esLogger st) (esTransferPolicy st) (esStoreDir st) url)
 
   -- A fetch result: upstream allows the store path every fetcher returns.
   fetchArchiveToStore url name pin =
@@ -2883,89 +2855,46 @@ walkAllowed mode st allowed path
   where
     canonical = locatedPath st path
 
--- | The walk of a path's bytes through its symlinks ('walkLinksWith'),
--- each link read through the store mapping ('linkAt').  The access
--- check and the readers walk alike, with the one reader, so the path
--- checked is the path read, and a link the walk cannot follow stops
--- both ('followedLink').
+-- | The walk of a path's bytes through its symlinks ('walkPath') under the
+-- host's rules, each link read through the store mapping ('linkAt').  The
+-- access check and the readers walk alike, so the path checked is the path
+-- read, and a link the walk cannot follow stops both ('followedLink').  A
+-- chain of links past upstream's bound is refused ('walkedFrom').
 walkLinks :: SymlinkResolution -> ([BS.ByteString] -> BS.ByteString -> Either e ()) -> BS.ByteString -> EvalIO (Either e BS.ByteString)
-walkLinks = walkLinksWith linkAt
+walkLinks mode refusalAt path = walkPath hostPathRules mode refusalAt linkAt path >>= walkedFrom path
 
 -- | A check that refuses no prefix, for a walk that only follows links.
 neverRefused :: [BS.ByteString] -> BS.ByteString -> Either Void ()
 neverRefused _ _ = Right ()
 
--- | The walk of a path through its symlinks ('walkPath') under the
--- host's rules, each link read by the reader given.  A chain of links
--- past upstream's bound is refused as upstream refuses it, naming the
--- path by its UTF-8 reading, U+FFFD where it has none.
-walkLinksWith :: (BS.ByteString -> EvalIO (Maybe BS.ByteString)) -> SymlinkResolution -> ([BS.ByteString] -> BS.ByteString -> Either e ()) -> BS.ByteString -> EvalIO (Either e BS.ByteString)
-walkLinksWith readLink mode refusalAt path = walkPath hostPathRules mode refusalAt readLink path >>= walkedFrom path
-
 -- | How a walk ended: a chain of links past upstream's bound is an error that
--- names the path given.
+-- names the path given ('walkLoopMessage').
 walkedFrom :: BS.ByteString -> Either (WalkStop e) BS.ByteString -> EvalIO (Either e BS.ByteString)
 walkedFrom path = \case
-  Left WalkLoops -> throwOutside ("infinite symlink recursion in path '" <> bytesToTextLossy path <> "'")
+  Left WalkLoops -> throwOutside (walkLoopMessage path)
   Left (WalkRefused refusal) -> pure (Left refusal)
   Right resolved -> pure (Right resolved)
-
--- | A registry file's path as upstream reads one: canonical, with every
--- symlink in it followed on the host's file system, past the access
--- checks and with no store mapping, as @SourcePath::resolveSymlinks@
--- follows them, and a chain of links past upstream's bound an error
--- naming the path.  The answer is the path as a message names it and
--- the file its bytes name, if they name one on this host.
-resolvedRegistryPath :: OP.OsPath -> EvalIO (Text, Maybe OP.OsPath)
-resolvedRegistryPath given = case hostPathBytes given of
-  Just bytes | isAbsolutePath currentHost canonical -> do
-    walked <- either absurd id <$> walkLinksWith hostLinkAt ResolveFull neverRefused (throughText canonPathValue bytes)
-    pure (bytesToTextLossy walked, hostPathFromBytes walked)
-  _ -> pure (canonical, Just given)
-  where
-    canonical = canonPathValue (hostPathText given)
-    hostLinkAt walked = statAt (pure . hostPathFromBytes) hostLink walked >>= maybe (pure Nothing) (followedLink walked)
 
 -- | The target of the link at a walked path for a walk to follow, read
 -- through the store mapping ('walkedOsPath'), or 'Nothing' where there
 -- is none to follow: nothing is there, or what is there is no link
 -- ('hostLink').  The lstat is upstream's @maybeLstat@ of the prefix, so
 -- one that fails otherwise fails the walk there, as upstream's walk
--- fails ('statAt'), and so does a link the walk cannot follow
+-- fails ('statWalked'), and so does a link the walk cannot follow
 -- ('followedLink').
 linkAt :: BS.ByteString -> EvalIO (Maybe BS.ByteString)
-linkAt walked = statWalked hostLink walked >>= maybe (pure Nothing) (followedLink walked)
-
--- | What a walk does with the link read at a path it has come to: a
--- target is followed, and what is no link is passed over, as is a link
--- the walk leaves in place for the read to follow.  A link whose
--- target the host holds in a form no bytes spell ('LinkUnspelled') is
--- refused, naming the link: the walk cannot follow it and the host
--- would, so passing over it would let the read that follows go where
--- nothing was checked.
-followedLink :: BS.ByteString -> LinkRead -> EvalIO (Maybe BS.ByteString)
-followedLink walked = \case
-  NoLink -> pure Nothing
-  LinkTo target -> pure (Just target)
-  LinkInPlace -> pure Nothing
-  LinkUnspelled -> throwEvalError ("the target of the symlink '" <> bytesToTextLossy walked <> "' has no UTF-8 form")
+linkAt walked = statWalked hostLink walked >>= maybe (pure Nothing) (either throwEvalError pure . followedLink walked)
 
 -- | An lstat of the host path a walked path names through the store
--- mapping ('statAt', 'walkedOsPath').
+-- mapping ('walkedOsPath'), by the lstat given ('hostLstat', 'hostLink'),
+-- which answers 'Nothing' where nothing is there; bytes that name no host
+-- path name nothing there either.  A failure of the lstat is raised in the
+-- words upstream's accessor gives it at that path ('prefixStatMessage'),
+-- naming the path by its UTF-8 reading, U+FFFD where it has none.
 statWalked :: (OP.OsPath -> IO (Maybe a)) -> BS.ByteString -> EvalIO (Maybe a)
 statWalked stat walked = do
   storeDir <- EvalIO (asks esStoreDir)
-  statAt (walkedOsPath storeDir) stat walked
-
--- | An lstat of the host path a walked path names, by the lstat given
--- ('hostLstat', 'hostLink'), which answers 'Nothing' where nothing is
--- there; bytes that name no host path name nothing there either.  A
--- failure of the lstat is raised in the words upstream's accessor gives
--- it at that path ('prefixStatMessage'), naming the path by its UTF-8
--- reading, U+FFFD where it has none.
-statAt :: (BS.ByteString -> IO (Maybe OP.OsPath)) -> (OP.OsPath -> IO (Maybe a)) -> BS.ByteString -> EvalIO (Maybe a)
-statAt hostPath stat walked =
-  EvalIO (liftIO (hostPath walked >>= maybe (pure (Right Nothing)) (try . stat)))
+  EvalIO (liftIO (walkedOsPath storeDir walked >>= maybe (pure (Right Nothing)) (try . stat)))
     >>= either (throwOutside . prefixStatMessage hostTraversal (bytesToTextLossy walked)) pure
 
 -- | Whether a link is at a walked path, as far as the host tells,
@@ -2981,52 +2910,6 @@ readableLink storeDir walked = walkedOsPath storeDir walked >>= maybe (pure Noth
   where
     tryIO :: IO a -> IO (Either IOException a)
     tryIO = try
-
--- | Whether an entry is at a host path and whether it is a link, by an
--- lstat, upstream's @maybeLstat@ (posix-source-accessor.cc, and
--- @maybeFstatat@ in file-system-at.cc, at 2.36.0): 'Nothing' when
--- nothing is there, and any other failure raised, as upstream raises it
--- ('entryIsLink').  On Windows a name Windows cannot hold, which its
--- CreateFileW refuses with @ERROR_INVALID_NAME@, names nothing there,
--- as a name that is not there does: upstream ships no Windows release,
--- and on every platform it ships the lookup of such a path finds
--- nothing.
-hostLstat :: OP.OsPath -> IO (Maybe Bool)
-hostLstat = entryIsLink
-
--- | 'hostLstat' with the link read where there is one: what a walk
--- finds at a host path ('LinkRead'), or 'Nothing' when nothing is
--- there.  The target is the bytes the link holds, never the locale's
--- reading of them ('hostPathBytes', 'readTarget').  On Windows the
--- directory package's lstat counts every reparse point a link, and its
--- read of the target refuses one that is neither a symbolic link nor a
--- junction ('otherReparsePoint'): that is no link, and the read that
--- follows lets Windows resolve it, as it does a volume mount point
--- ('readTarget') and as a POSIX read crosses a mount.
-hostLink :: OP.OsPath -> IO (Maybe LinkRead)
-hostLink = hostLinkAs (readTarget hostPathRules)
-
--- | 'hostLink', given what to make of a link's target.
-hostLinkAs :: (Maybe BS.ByteString -> LinkRead) -> OP.OsPath -> IO (Maybe LinkRead)
-hostLinkAs target path =
-  hostLstat path >>= \case
-    Nothing -> pure Nothing
-    Just False -> pure (Just NoLink)
-    Just True -> Just <$> (target . hostPathBytes <$> OsDir.getSymbolicLinkTarget path) `catch` otherKind
-  where
-    otherKind err
-      | otherReparsePoint err = pure NoLink
-      | otherwise = throwIO err
-
--- | Whether a read of a link's target failed because the reparse point
--- there is of another kind than a link.  The directory package's
--- Windows @readSymbolicLink@ raises that itself once the reparse data
--- is read, as an 'InappropriateType' error with no system error behind
--- it (System.Directory.Internal.Windows at 1.3.10.0), where a failed
--- system call's error carries its errno.  No POSIX read of a link
--- fails so.
-otherReparsePoint :: IOException -> Bool
-otherReparsePoint err = ioe_type err == InappropriateType && isNothing (ioe_errno err)
 
 -- | The host path a walked path's bytes name, or 'Nothing' when they
 -- name none (on Windows, bytes with no UTF-8 reading).  Bytes text
@@ -3345,7 +3228,7 @@ resolveImportTarget baseDir givenPath = do
     -- ('statWalked'), so what a walk passes over as no link is none
     -- here, and a failure is worded as a walk's is.
     linkOf found =
-      statWalked hostLink found >>= maybe (throwOutside ("path '" <> bytesToTextLossy found <> "' does not exist")) (followedLink found)
+      statWalked hostLink found >>= maybe (throwOutside ("path '" <> bytesToTextLossy found <> "' does not exist")) (either throwEvalError pure . followedLink found)
     tooManyLinks path = "too many symbolic links encountered while traversing the path '" <> bytesToTextLossy path <> "'"
 
 -- | The target of an import of a file that has been found.  Its path is held
@@ -3871,6 +3754,12 @@ downloadSourceOf storeDir credential url = case fileUrlRead storeDir url of
   Just (Right file) -> Right (LocalFile file)
   Just (Left refusal) -> Left (attemptFailureMessage (fileUrlFailure url (T.unpack (fileUrlRefusalDetail refusal))))
   Nothing -> Right (maybe RemoteUrl CredentialedUrl credential url)
+
+-- | What a URL serves, whole, or why it cannot be downloaded.  On Windows a
+-- @file:@ URL that names no drive is on the store directory's
+-- ('downloadSourceOf').
+readUrl :: Logger -> TransferPolicy -> SP.StoreDir -> Text -> IO (Either Text BS.ByteString)
+readUrl logger policy storeDir url = either (pure . Left) (downloadBytes logger policy url) (downloadSourceOf storeDir Nothing url)
 
 -- | What a tarball fetch refuses of a @file:@ URL before it downloads
 -- anything (@downloadTarball_@ in tarball.cc): a path with nothing

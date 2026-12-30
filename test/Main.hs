@@ -450,6 +450,7 @@ import Test.FlakeLock (testLockFileChanges, testLockFileInputs, testLockFileRead
 import Test.FlakeLocking (testLockFlags, testLockPlace, testLockPlan, testLockWalk, testLockWriting, testLockWritingIO)
 import Test.FlakeMetadata (testFlakeFingerprints, testFlakeMetadata)
 import Test.FlakeOutputs (testFlakeCheck, testFlakeShow)
+import Test.FlakeRegistry (testRegistryEdit, testRegistryFile)
 import Test.FlakeSettings (testFlakeQuestions, testFlakeSettings)
 import Test.FlakeTarget (testFlakeAttributes, testFlakeDirectories, testFlakeLook, testSuggestions)
 import Test.FlakeTemplate (testFlakeTemplates, testTemplateSafety)
@@ -974,6 +975,8 @@ runSuite = do
           testFlakeDirectories,
           testFlakeAttributes,
           testSuggestions,
+          testRegistryEdit,
+          testRegistryFile,
           testTreePaths,
           testTreeFilesIO,
           testFlakeFiles,
