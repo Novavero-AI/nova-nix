@@ -6560,6 +6560,14 @@ testEvalPolicyCLI = do
         expectErr "--pure-eval interns no currentTime at startup, so a call misses the program's name first" "" ["eval", "--pure-eval", "--expr", "({ zz, currentTime }: 1) { }"] "called without required argument 'zz'",
         expectOut "--restrict-eval empties getEnv" "" ["eval", "--restrict-eval", "--expr", "builtins.getEnv \"HOME\""] "\"\"",
         expectOut "pure-eval from NIX_CONFIG" "pure-eval = true\n" ["eval", "--expr", "builtins ? currentSystem"] "false",
+        expectOut "--impure turns off the pure-eval of NIX_CONFIG" "pure-eval = true\n" ["eval", "--impure", "--expr", "builtins ? currentSystem"] "true",
+        runTestM "CLI --impure turns it off for a command that wants a derivation too" $ do
+          let instantiated flags = do
+                (code, out, _) <- runCLI "pure-eval = true\n" (["instantiate", "--store", root </> "store"] ++ flags ++ ["--expr", "derivation { name = if builtins ? currentSystem then \"impure\" else \"pure\"; system = \"x\"; builder = \"/b\"; }"])
+                pure (code, [drop 33 (takeFileName path) | path <- lines out])
+          configured <- instantiated []
+          flagged <- instantiated ["--impure"]
+          pure (assertEqual "without" (ExitSuccess, ["pure.drv"]) configured `andThen` assertEqual "with" (ExitSuccess, ["impure.drv"]) flagged),
         expectOut "an -I root is readable under --restrict-eval" "" ["eval", "--restrict-eval", "-I", "allowed=" ++ allowed, "--expr", "builtins.readFile <allowed/data.txt>"] "\"hello\\n\"",
         expectErr "a read outside the roots fails the command" "" ["eval", "--restrict-eval", "--expr", "builtins.readFile \"" ++ outsideFile ++ "\""] "is forbidden in restricted mode",
         -- A URL entry whose download fails is looked for in the working

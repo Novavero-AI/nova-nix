@@ -458,6 +458,10 @@ data PurityFlag
     FlaggedImpure
   deriving (Eq, Show)
 
+-- | What a flag says about pure evaluation, for one that does.
+purityFlag :: String -> Maybe PurityFlag
+purityFlag flag = lookup flag [("--pure-eval", FlaggedPure), ("--impure", FlaggedImpure)]
+
 -- | Whether a command evaluates purely when neither the command line nor
 -- the @pure-eval@ setting asks.  @derivation show@ of an expression does,
 -- as upstream's @nix@ commands do, and its @PATH@, @-@ and @\<NAME\>@
@@ -906,8 +910,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       go (opts {optExecWrappers = optExecWrappers opts ++ [spec]}) rest
     go opts ("--restrict-eval" : rest) =
       go (opts {optRestrictEval = True}) rest
-    go opts ("--pure-eval" : rest) =
-      go (opts {optPurity = FlaggedPure}) rest
+    go opts (flag : rest)
+      | Just purity <- purityFlag flag = go (opts {optPurity = purity}) rest
     go opts ("--trace-verbose" : rest) =
       go (opts {optTraceVerbose = True}) rest
     go opts ("--no-allow-import-from-derivation" : rest) =
@@ -976,8 +980,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       goEval (opts {optStore = Just dir}) rest
     goEval opts ("--restrict-eval" : rest) =
       goEval (opts {optRestrictEval = True}) rest
-    goEval opts ("--pure-eval" : rest) =
-      goEval (opts {optPurity = FlaggedPure}) rest
+    goEval opts (flag : rest)
+      | Just purity <- purityFlag flag = goEval (opts {optPurity = purity}) rest
     goEval opts ("--trace-verbose" : rest) =
       goEval (opts {optTraceVerbose = True}) rest
     goEval opts ("--no-allow-import-from-derivation" : rest) =
@@ -1036,13 +1040,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | buildsTarget kind = goTarget kind (opts {optExecWrappers = optExecWrappers opts ++ [spec]}) targetArgs rest
     goTarget kind opts targetArgs ("--restrict-eval" : rest) =
       goTarget kind (opts {optRestrictEval = True}) targetArgs rest
-    goTarget kind opts targetArgs ("--pure-eval" : rest) =
-      goTarget kind (opts {optPurity = FlaggedPure}) targetArgs rest
-    -- derivation show evaluates purely unless this says otherwise, as
-    -- upstream's command does; the other commands evaluate impurely, so
-    -- for them there is nothing to turn off and the flag is unknown.
-    goTarget ShowsDerivation opts targetArgs ("--impure" : rest) =
-      goTarget ShowsDerivation (opts {optPurity = FlaggedImpure}) targetArgs rest
+    goTarget kind opts targetArgs (flag : rest)
+      | Just purity <- purityFlag flag = goTarget kind (opts {optPurity = purity}) targetArgs rest
     goTarget kind opts targetArgs ("--trace-verbose" : rest) =
       goTarget kind (opts {optTraceVerbose = True}) targetArgs rest
     goTarget kind opts targetArgs ("--no-allow-import-from-derivation" : rest) =
