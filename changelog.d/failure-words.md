@@ -1,0 +1,2 @@
+- **A failure that `nova-nix self`, `daemon` and `pc` report in nova-nix's own words is those words alone.** Some printed them inside `user error (...)`, as GHC shows an exception.
+- **Library API:** `Nix.ErrorText` exports `exceptionMessage`, `ioFailureMessage` and `ownWords`, which word an exception as nova-nix prints it. `Nix.Http` no longer exports `exceptionMessage`, `Nix.Store.Tree` no longer exports `removalFailureMessage`, and `Nix.Daemon.BuildAccounts` no longer exports `failureText`.

@@ -40,7 +40,7 @@ module Nix.Cli.Self.Windows
   )
 where
 
-import Control.Exception (IOException, catch, displayException, mask_, onException, throwIO, try)
+import Control.Exception (IOException, catch, mask_, onException, throwIO, try)
 import Control.Monad (filterM, unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -100,6 +100,7 @@ import Nix.Daemon.BuildAccounts (Described (..))
 import Nix.Daemon.Pipe (systemAccounts)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall (Removal (..), describeUninstall, planUninstall, registeredCommand, sameDirectory, serviceInstalled, uninstallService)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, readCacheHome)
 import Nix.Logger (Logger, plainLogger)
 import Nix.Pc (Session (..), giveBackLeavingHandChanges)
@@ -354,7 +355,7 @@ uninstallKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nova-ni
 pcSettings :: Places -> IO SettingsFound
 pcSettings places =
   try (placePc places >>= either (pure . Left) onPlaces) >>= \case
-    Left (failure :: IOException) -> pure (SettingsUnread (T.pack (displayException failure)))
+    Left (failure :: IOException) -> pure (SettingsUnread (ioFailureMessage failure))
     Right found -> pure (either SettingsUnread id found)
   where
     onPlaces pc = withPcSession ToLook pc (const (pure ())) $ \session ->
@@ -424,7 +425,7 @@ serviceAt places = case placeService places of
   Nothing -> pure (Right (Described [] []))
   Just service ->
     try (judged service) >>= \case
-      Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
+      Left (failure :: IOException) -> pure (Left (ioFailureMessage failure))
       Right found -> pure found
   where
     storeDir = placeStoreDir places
@@ -467,7 +468,7 @@ machineAt say places = do
         machineHold = holdInstall (placeRoot places) (writeIORef held . Just),
         machinePerform = \step ->
           try (perform say places letGo step) >>= \case
-            Left (failure :: IOException) -> pure (Left (T.pack (displayException failure)))
+            Left (failure :: IOException) -> pure (Left (ioFailureMessage failure))
             Right done -> pure done,
         machineLetGo = letGo
       }
@@ -681,7 +682,7 @@ forgetSettings say places = placePc places >>= either (pure . Left) onPlaces
       let record = recordFolder pc
           stays why = Right (Just record) <$ leftInPlace say record why
       try (patiently say heldByAnother record (removeRecord pc)) >>= \case
-        Left (failure :: IOException) -> stays ("it cannot be removed: " <> T.pack (displayException failure))
+        Left (failure :: IOException) -> stays ("it cannot be removed: " <> ioFailureMessage failure)
         Right (Left busy) -> pure (Left busy)
         Right (Right (Just why)) -> stays (why <> ".")
         -- The fetches are elsewhere where a variable names the cache folder,
@@ -804,7 +805,7 @@ removeProgram say running root = mask_ $ do
             Dir.createDirectoryIfMissing True (root </> binFolder)
             Dir.renameFile aside program
           stranded (failure :: IOException) =
-            say ("nova-nix could not put its program back: " <> T.pack (displayException failure) <> ". It is now " <> T.pack aside <> "; move it back to " <> T.pack program <> " and run the command again.")
+            say ("nova-nix could not put its program back: " <> ioFailureMessage failure <> ". It is now " <> T.pack aside <> "; move it back to " <> T.pack program <> " and run the command again.")
       Dir.renameFile program aside
       removeRest `onException` (putBack `catch` stranded)
       deleteOnceEnded say aside beside
@@ -832,7 +833,7 @@ deleteOnceEnded say program folder = do
   case started of
     Right () -> pure ()
     Left (failure :: IOException) ->
-      say ("Delete " <> T.pack program <> " yourself: nova-nix could not arrange to: " <> T.pack (displayException failure))
+      say ("Delete " <> T.pack program <> " yourself: nova-nix could not arrange to: " <> ioFailureMessage failure)
 
 -- | Make a call of the C that answers an error code and names the call that
 -- failed, and throw its failure.
@@ -862,7 +863,7 @@ finishSelfDelete = \case
             checked (c_nn_self_delete_finish cProgram cCaller cRunning)
     case finished of
       Right () -> pure ExitSuccess
-      Left (failure :: IOException) -> ExitFailure 1 <$ hPutStrLn stderr ("error: " <> displayException failure)
+      Left (failure :: IOException) -> ExitFailure 1 <$ hPutStrLn stderr ("error: " <> T.unpack (ioFailureMessage failure))
   _ -> Nothing
 
 -- It waits until the copy runs.

@@ -30,7 +30,6 @@ import Data.List (isPrefixOf)
 import Data.List.NonEmpty (toList)
 import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Text (Text)
-import qualified Data.Text as T
 import Data.Word (Word32)
 import qualified Nix.Cli.Daemon.Posix as Daemon
 import qualified Nix.Cli.Daemon.Posix.Host as Host
@@ -44,8 +43,9 @@ import qualified Nix.Cli.Self.Posix.Volume as Volume
 import qualified Nix.Cli.Self.Posix.VolumePlan as Volumes
 import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.UserState (leftInPlace)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Profile.Generation (Changes (..))
-import Nix.Store.Tree (removalFailureMessage, removeTree)
+import Nix.Store.Tree (removeTree)
 import Nix.Store.TreeWalk (TreeKind (..))
 import qualified System.Directory as Dir
 import System.Environment (getArgs, getExecutablePath)
@@ -291,5 +291,5 @@ perform say places = \case
   where
     system = placeDaemon places
     program = DaemonPlan.programDirIn (Host.placeNix system)
-    done action = first (T.pack . removalFailureMessage) <$> try action
+    done action = first ioFailureMessage <$> try action
     onVolume act = maybe (pure (Left "this system keeps the store on no volume")) act (placeVolume places)

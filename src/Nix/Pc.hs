@@ -25,7 +25,6 @@ module Nix.Pc
   )
 where
 
-import Control.Exception (displayException)
 import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.Trans (lift)
@@ -37,6 +36,7 @@ import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Hash (sha256Hex)
 import Nix.Json (parseJsonBytes, refusalText)
 import Nix.Pc.Compare (Comparison (..), HandChanges (..), LeftBecause (..))
@@ -105,7 +105,7 @@ planFromJson storeDir json = runExceptT (liftEither (first refusalText (parseJso
     contents source = case source of
       SourceText text -> pure (TE.encodeUtf8 text)
       SourcePath path -> ExceptT (first (unreadable path) <$> tryIOError (BS.readFile (T.unpack path)))
-    unreadable path failure = "a file is to have what is in " <> path <> ", which cannot be read: " <> T.pack (displayException failure)
+    unreadable path failure = "a file is to have what is in " <> path <> ", which cannot be read: " <> ioFailureMessage failure
 
 -- ---------------------------------------------------------------------------
 -- Before a change

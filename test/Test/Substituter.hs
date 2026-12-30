@@ -36,9 +36,10 @@ import Nix.Config (NixConfig (..), defaultNixConfigFor)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
+import Nix.ErrorText (exceptionMessage, ioFailureMessage, ownWords)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
 import Nix.Host (Host (..))
-import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), defaultTransferPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
+import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), defaultTransferPolicy, ioRetryEffects, maxErrorBody, noRetryHint)
 import Nix.Http.Manager (connectionsPerHost)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
@@ -60,6 +61,7 @@ import qualified NovaCache.Zstd as CZstd
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermissions, getTemporaryDirectory, removeDirectoryRecursive)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
+import System.IO.Error (doesNotExistErrorType, mkIOError)
 import qualified System.Info as SI
 import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, collectChunks, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quickCheckPasses, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger, walkWatchdogMicros)
@@ -104,6 +106,10 @@ testSubstituter = do
       -- one for a row that does not read back.
       runTest "a user error caught by a catch-all reads as its message alone" $
         assertEqual "message" "signature is corrupt" (exceptionMessage (toException (userError "signature is corrupt"))),
+      runTest "a failed call names itself and its file, and has no words of its own" $
+        let missing = mkIOError doesNotExistErrorType "CreateFileW" Nothing (Just "C:\\gone")
+         in assertEqual "own words" [Just "plain words", Nothing] (map ownWords [userError "plain words", missing])
+              `andThen` assertEqual "the call and the file" [True, True] (map (`T.isInfixOf` ioFailureMessage missing) ["CreateFileW", "C:\\gone"]),
       -- readBodyCapped: the client-side body cap (mirror of the server's
       -- readBodyLimited).  A body reader is just IO ByteString yielding
       -- chunks then empty.

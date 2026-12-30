@@ -376,11 +376,9 @@ module Nix.Daemon.BuildAccounts
     AccountsRemoval (..),
     planRemoval,
     removeBuildAccounts,
-    failureText,
   )
 where
 
-import Control.Exception (IOException, displayException)
 import Control.Monad (when)
 import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.State.Strict (State, modify', runState)
@@ -407,7 +405,6 @@ import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import qualified System.FilePath.Windows as Windows
-import System.IO.Error (ioeGetErrorString, isUserError)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (bracket, onException, throwIO, try)
 import Control.Monad (filterM, forM, void)
@@ -424,6 +421,7 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Access (Handed (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, mountedVolumeAt, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
@@ -2158,14 +2156,6 @@ undone :: Undoing -> Text
 undone UndoingAccounts = "the build accounts"
 undone UndoingConfig = "the system configuration folder"
 
--- | A failure of a call to Windows as the message it is: a 'userError' is
--- its text alone, which a plain show would wrap, and any other error names
--- the call and what failed.
-failureText :: IOException -> Text
-failureText problem
-  | isUserError problem = T.pack (ioeGetErrorString problem)
-  | otherwise = T.pack (displayException problem)
-
 -- ---------------------------------------------------------------------------
 -- On the machine
 -- ---------------------------------------------------------------------------
@@ -2317,7 +2307,7 @@ joinRefusals = T.intercalate "; " . NE.toList
 
 -- | An I\/O action, with the I\/O error it throws as a value.
 attempt :: IO a -> IO (Either Text a)
-attempt action = either (Left . failureText) Right <$> try action
+attempt action = either (Left . ioFailureMessage) Right <$> try action
 
 -- | Carry out a change, a failure of a call to Windows being the failure of
 -- the change.

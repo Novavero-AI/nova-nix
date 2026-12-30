@@ -35,7 +35,7 @@ module Nix.Cli.Release
   )
 where
 
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, try)
 import Control.Monad ((>=>))
 import Data.Bits (toIntegralSized)
 import Data.ByteString (ByteString)
@@ -52,6 +52,7 @@ import Data.Void (Void)
 import Nix.Builder.Settings (helperBeside)
 import Nix.Concurrent (overlapped)
 import Nix.Daemon.Protocol (novaNixVersionPrefix)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Fetch.Download (DownloadSource (RemoteUrl), withUrlBodyConditional)
 import Nix.Hash (hexToBytes, sha256Digest)
 import Nix.Http (Delivery (..), ETag, Provenance (..), TransferPolicy)
@@ -224,7 +225,7 @@ programSays :: Version -> Either IOException (ExitCode, Text, Text) -> Either Te
 programSays version = \case
   Right (ExitSuccess, printed, _) | T.strip printed == releaseName version -> Right ()
   Right (_, printed, errors) -> refuse (T.strip (printed <> errors))
-  Left failure -> refuse (T.pack (displayException failure))
+  Left failure -> refuse (ioFailureMessage failure)
   where
     refuse said = Left (releaseName version <> " does not run on this machine, so nothing was changed: " <> said)
 

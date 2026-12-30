@@ -29,7 +29,7 @@ import Nix.Cli.Daemon.Posix.InstallPlan (installPlan, stepsAfterMaking)
 import Nix.Cli.Daemon.Posix.Plan (Caller (..), Step, describeStep, ownerAsked, planInstalled, planNotes, planSteps, refusalText, uninstallPlan)
 import Nix.Cli.Self.Plan (EncryptAsked (..), carryOnText, refusedWith, stoppedWith, systemRefusal)
 import Nix.Cli.Self.Run (Ended (..), runSteps)
-import Nix.Store.Tree (removalFailureMessage)
+import Nix.ErrorText (ioFailureMessage)
 import qualified System.Directory as Dir
 import System.Environment (getExecutablePath, lookupEnv)
 import System.Info (os)
@@ -147,7 +147,7 @@ carryOut :: Places -> Output -> [Step] -> [Text] -> IO (Either Text ())
 carryOut machine output steps said =
   doAll output (describe machine) perform steps >>= either (pure . Left) (const (Right <$> mapM_ (outputSay output) said))
   where
-    perform one = first (T.pack . removalFailureMessage) <$> try (Posix.perform machine one)
+    perform one = first ioFailureMessage <$> try (Posix.perform machine one)
 
 -- | Do the steps, saying each, given what each is and how it is done.
 doAll :: Output -> (step -> Text) -> (step -> IO (Either Text ())) -> [step] -> IO (Either Text ())

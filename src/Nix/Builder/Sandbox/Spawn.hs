@@ -69,7 +69,7 @@ module Nix.Builder.Sandbox.Spawn
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (IOException, bracket, displayException, try)
+import Control.Exception (IOException, bracket, try)
 import qualified Control.Exception as E
 import Control.Monad (void, when)
 import Data.ByteString (ByteString)
@@ -84,6 +84,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Log (BuilderEnd (..), ClocksStart (..), openLogPipe, streamBuildLog)
 import Nix.Builder.Timeout (BuildTimeouts, TimedOut)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Logger (Logger, logWarning)
 import qualified Nix.Process as Process
 import System.Exit (ExitCode (..))
@@ -338,7 +339,7 @@ runHelperWith logger limits helper planFor workDir command =
         Right plan -> do
           written <- try (BS.hPut planIn plan *> hFlush planIn)
           pure $ case written of
-            Left (failure :: IOException) -> Left (T.pack (displayException failure))
+            Left (failure :: IOException) -> Left (ioFailureMessage failure)
             Right () -> Right ()
 
 -- | The directory a helper starts in, given the helper and the build
@@ -636,7 +637,7 @@ sealChroot root storeDir = do
         pure (Set.fromList [entry | (entry, True) <- marked])
   sealed <- E.try (sealChain chain >>= either (pure . Left) (const (Right <$> seal)))
   pure $ case sealed of
-    Left (failure :: IOException) -> Left (T.pack ("cannot close the sandbox to other users: " <> displayException failure))
+    Left (failure :: IOException) -> Left ("cannot close the sandbox to other users: " <> ioFailureMessage failure)
     Right result -> result
   where
     privateMode = 0o700

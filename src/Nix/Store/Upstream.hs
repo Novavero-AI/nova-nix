@@ -35,12 +35,13 @@ module Nix.Store.Upstream
   )
 where
 
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, try)
 import Data.List (isSuffixOf)
 import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Path (StoreDir (..))
 import System.Directory (canonicalizePath, getPermissions)
 import System.FilePath (dropTrailingPathSeparator, splitDirectories, takeDirectory, (</>))
@@ -158,7 +159,7 @@ upstreamUnknownMessage hazard dir db err =
     <> "' manages the store '"
     <> T.pack dir
     <> "' ("
-    <> T.pack (displayException err)
+    <> ioFailureMessage err
     <> "): if it does, "
     <> hazardOutcome hazard "the paths it registers"
 

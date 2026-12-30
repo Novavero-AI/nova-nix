@@ -96,6 +96,7 @@ import qualified Data.Text.Encoding as TE
 import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), NarHash, UnkeyedValidPathInfo (..), ValidPathInfo (..), contentAddressFromParts, narHashDigest, narHashFinalize, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), derivationType, drvExtension, drvFileDerivation, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
+import Nix.ErrorText (ioFailureMessage, ownWords)
 import Nix.Eval.SourceError (openingFileMessage)
 import Nix.ExperimentalFeature (gitHashingFeature, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Algo, sha256Digest)
@@ -115,7 +116,6 @@ import qualified NovaCache.NAR.Stream as Stream
 import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
 import System.IO (Handle, IOMode (ReadMode), hClose, withBinaryFile)
-import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
@@ -586,12 +586,8 @@ replacePath store sp write = do
 registered :: Store -> PathRegistration -> IO (Either Text ())
 registered store registration = do
   added <- notYetValid store [registration]
-  outcome <- tryJust refusal (registerPath (stDB store) registration)
+  outcome <- tryJust ownWords (registerPath (stDB store) registration)
   outcome <$ traverse_ (const (optimiseAdded store added)) outcome
-  where
-    refusal err
-      | isUserError err = Just (T.pack (ioeGetErrorString err))
-      | otherwise = Nothing
 
 -- | The NAR hash a claim states, which must be a SHA-256 hash in the
 -- store's spelling.
@@ -882,13 +878,10 @@ withSourceAddNar add = walkRefused . ExecBit.withNarSource (saCaseHack add) (saS
 -- and one whose name has no encoding.  Any other exception passes
 -- through.
 walkRefused :: IO a -> IO (Either Text a)
-walkRefused walk = join <$> tryJust ownRefusal (first accessFailure <$> try walk)
+walkRefused walk = join <$> tryJust ownWords (first accessFailure <$> try walk)
   where
     accessFailure :: NAR.NarWalkError -> Text
     accessFailure = T.pack . displayException
-    ownRefusal err
-      | isUserError err = Just (T.pack (ioeGetErrorString err))
-      | otherwise = Nothing
 
 -- | Add an object 'readSourceAdd' read to an open store, as upstream's
 -- store adds an object it has read: a valid path is passed over, the
@@ -996,7 +989,7 @@ readDerivationFile :: StoreDir -> StorePath -> IO (Either Text BS.ByteString)
 readDerivationFile dir sp = do
   contents <- try (BS.readFile (storePathToFilePath dir sp))
   pure $ case contents of
-    Left (failure :: IOException) -> Left ("cannot read derivation '" <> storePathToText defaultStoreDir sp <> "': " <> T.pack (displayException failure))
+    Left (failure :: IOException) -> Left ("cannot read derivation '" <> storePathToText defaultStoreDir sp <> "': " <> ioFailureMessage failure)
     Right bytes -> Right bytes
 
 -- | Whether a store path names a derivation, by its name, as upstream

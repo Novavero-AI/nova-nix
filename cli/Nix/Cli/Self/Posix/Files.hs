@@ -1,5 +1,4 @@
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | What the looks and steps of a POSIX machine read and write files with.
 module Nix.Cli.Self.Posix.Files
@@ -11,14 +10,14 @@ module Nix.Cli.Self.Posix.Files
   )
 where
 
-import Control.Exception (IOException, bracketOnError, displayException, try)
+import Control.Exception (bracketOnError, try)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
-import qualified Data.Text as T
 import Foreign.C.Error (Errno (..), eNOTDIR)
 import GHC.IO.Exception (IOException (ioe_errno))
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Store.Tree (flushFile)
 import Nix.Store.TreeWalk (TreeKind (..))
 import qualified System.Directory as Dir
@@ -28,7 +27,7 @@ import qualified System.Posix.Files as Posix
 
 -- | An action's answer, or the words of its failure.
 attempt :: IO a -> IO (Either Text a)
-attempt action = first (\(failure :: IOException) -> T.pack (displayException failure)) <$> try action
+attempt action = first ioFailureMessage <$> try action
 
 -- | The status of what is at a path, a link as itself, if anything is.
 statusAt :: FilePath -> IO (Maybe Posix.FileStatus)

@@ -159,7 +159,7 @@ module Nix.Builder
   )
 where
 
-import Control.Exception (Handler (..), IOException, bracket, bracket_, catches, displayException, finally, onException, toException, try, uninterruptibleMask_)
+import Control.Exception (Handler (..), IOException, bracket, bracket_, catches, finally, onException, try, uninterruptibleMask_)
 import Control.Monad (filterM, guard, join, unless, void, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -205,12 +205,12 @@ import Nix.DependencyGraph (DepGraph (..), DepNode (..), TopoResult (..), buildD
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, plainMachine, platformToText, readStoredDerivation)
 import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, renderAttrsShell, stringsAttr, structuredAttrsKey, withOutputPlaceholders)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.ErrorText (errorPrefix)
+import Nix.ErrorText (errorPrefix, exceptionMessage, ioFailureMessage)
 import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, noFeatures)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
-import Nix.Http (AttemptFailure (..), RetryEffects, TransferPolicy (..), attemptFailureMessage, catchSync, defaultTransferPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure (..), RetryEffects, TransferPolicy (..), attemptFailureMessage, catchSync, defaultTransferPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
 import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Level (LevelError), Logger (logAt, logBuildDisplay, logBuilderRuns), indentedUnder, localStoreUrl, logError, logMessage, logWarning, logWarningInfo, withActivity, withBuildActivity)
 import Nix.Push (narHashMatches)
@@ -2033,7 +2033,7 @@ pastaResolvConfFor namespace = case namespace of
     missing <- nothingAt resolvConf
     if missing
       then pure (Right Nothing)
-      else bimap (\(e :: IOException) -> "reading file '" <> T.pack resolvConf <> "': " <> T.pack (displayException e)) Just <$> try (BS.readFile resolvConf)
+      else bimap (\(e :: IOException) -> "reading file '" <> T.pack resolvConf <> "': " <> ioFailureMessage e) Just <$> try (BS.readFile resolvConf)
   _ -> pure (Right Nothing)
 
 -- | A sandboxed build's @sandbox-paths@ entries: the setting's, and an
@@ -4672,7 +4672,7 @@ trySubstitute locking config store substitute = do
         Right () -> Right () <$ optimiseAdded store added
         Left e -> pure (Left (refusalOf e))
     refusalOf :: IOException -> Text
-    refusalOf = exceptionMessage . toException
+    refusalOf = ioFailureMessage
     failed message = Left (DeliveryFailed, logAt (stLogger store) LevelError (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 message)))
 
 -- | A derivation's name, as an error shows it, so the byte-string env value

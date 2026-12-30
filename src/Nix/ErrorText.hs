@@ -5,6 +5,9 @@
 -- message ('errorReport').  A position prints under the message it is the
 -- position of, with the lines of source around it, and a message that
 -- quotes an expression quotes the source between two positions.
+--
+-- A failure that Haskell raises has a message too: 'exceptionMessage' and
+-- 'ioFailureMessage' give it as an error prints it.
 module Nix.ErrorText
   ( -- * The error line
     errorPrefix,
@@ -18,15 +21,23 @@ module Nix.ErrorText
     codeLines,
     lineNumberWidth,
     sourceBetweenPositions,
+
+    -- * Exceptions
+    exceptionMessage,
+    ioFailureMessage,
+    ownWords,
   )
 where
 
+import Control.Exception (IOException, SomeException, displayException, fromException)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Expr.Types (SrcPos (..))
+import System.IO.Error (ioeGetErrorString, isUserError)
 
 -- | What upstream prints before an error's message.
 errorPrefix :: Text
@@ -134,3 +145,26 @@ sourceLines source
       Just (0x0D, next) | Just (0x0A, afterFeed) <- BS.uncons next -> afterFeed
       Just (_, next) -> next
       Nothing -> after
+
+-- | What a catch-all reports of the exception it caught: an 'IOException' as
+-- 'ioFailureMessage' words it, and any other as its 'displayException', which
+-- an exception with a message of its own gives in place of the record 'show'
+-- prints.  nova-cache's walk error is one, naming the file and the access
+-- that failed.
+exceptionMessage :: SomeException -> Text
+exceptionMessage err = maybe (T.pack (displayException err)) ioFailureMessage (fromException err)
+
+-- | The message of an 'IOException': its own words where it has them
+-- ('ownWords'), and otherwise its 'displayException', which names the call
+-- and the file that failed.
+ioFailureMessage :: IOException -> Text
+ioFailureMessage failure = fromMaybe (T.pack (displayException failure)) (ownWords failure)
+
+-- | The words a refusal was raised in with 'userError' (a row of the store's
+-- database that does not read back, a path the store refuses to register, an
+-- entry of a type a NAR cannot hold), which 'displayException' would wrap in
+-- @user error (...)@, or nothing of a call that failed.
+ownWords :: IOException -> Maybe Text
+ownWords failure
+  | isUserError failure = Just (T.pack (ioeGetErrorString failure))
+  | otherwise = Nothing

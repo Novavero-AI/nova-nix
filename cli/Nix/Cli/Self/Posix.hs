@@ -38,7 +38,7 @@ module Nix.Cli.Self.Posix
   )
 where
 
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, try)
 import Control.Monad (filterM, join, mfilter, unless, void, when)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -62,6 +62,7 @@ import Nix.Cli.Self.Run (Machine (..))
 import Nix.Cli.Self.StartupFile (Dialect (..), StartupFile (..), ZshReads (..), installerLines, startupFiles, strayNotes, withoutInstallerLines, withoutLines)
 import Nix.Cli.Self.UserState (UserState (..), leftInPlace)
 import qualified Nix.Cli.Self.UserState as UserState
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Fetch.CacheHome (cacheDirectory, fetchCacheDirectory, readCacheHome)
 import Nix.Logger (plainLogger)
 import Nix.Process (runOnConsole)
@@ -462,7 +463,7 @@ perform say places = \case
             kind <- kindAt folder
             when (kind == Just TreeDirectory) (Dir.removeDirectory folder)
     try (removeTree (root </> lockName) >> folders) >>= \case
-      Left (failure :: IOException) -> leftInPlace say root (T.pack (displayException failure) <> "; to remove it, run: rm -r " <> T.pack root)
+      Left (failure :: IOException) -> leftInPlace say root (ioFailureMessage failure <> "; to remove it, run: rm -r " <> T.pack root)
       Right () -> pure ()
   where
     done = fmap Right

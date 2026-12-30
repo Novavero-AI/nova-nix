@@ -176,7 +176,7 @@ module Nix.Daemon.ClientStore
 where
 
 import Control.Concurrent.MVar (MVar, newMVar, putMVar, swapMVar, takeMVar)
-import Control.Exception (Handler (..), IOException, bracket, catches, displayException, finally, mask, onException, toException, try)
+import Control.Exception (Handler (..), IOException, bracket, catches, displayException, finally, mask, onException, try)
 import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -239,9 +239,10 @@ import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, toATerm)
+import Nix.ErrorText (exceptionMessage, ioFailureMessage)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
-import Nix.Http (catchSync, exceptionMessage)
+import Nix.Http (catchSync)
 import Nix.Logger (Logger, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Realise (ClosureOutcome (..), MissingPaths (..), ordinaryFailureStatus)
@@ -425,7 +426,7 @@ daemonOperation session settle steps = mask $ \restore -> do
     runOn restore link = do
       ran <-
         ( (Right <$> restore (continueSession defaultStoreDir (linkTransport link) (sessionReport session) (linkSession link) steps))
-            `catches` [ Handler (\(err :: IOException) -> pure (Left (exceptionMessage (toException err)))),
+            `catches` [ Handler (\(err :: IOException) -> pure (Left (ioFailureMessage err))),
                         Handler (\(err :: NAR.NarWalkError) -> pure (Left (walkFailureText err)))
                       ]
         )

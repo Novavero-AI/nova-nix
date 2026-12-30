@@ -123,11 +123,12 @@ import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.Access (createStateDirectory, createStateSubdirectory, createTrustedFile)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Path (StoreDir (..), StorePath, parseStorePathBaseName, storePathToFilePath)
-import Nix.Store.Tree (removalFailureMessage, removeTree)
+import Nix.Store.Tree (removeTree)
 import qualified System.Directory as Dir
 import System.FileLock (FileLock, SharedExclusive (..), lockFile, tryLockFile, unlockFile)
 import System.FilePath (takeFileName, (</>))
@@ -239,7 +240,7 @@ removeLockFile :: Logger -> FilePath -> IO ()
 removeLockFile logger lockPath = do
   removed <- try (removeTree lockPath)
   for_ (either Just (const Nothing) removed) $ \failure ->
-    logWarning logger ("cannot remove the lock file '" <> T.pack lockPath <> "' (" <> T.pack (removalFailureMessage (failure :: IOException)) <> ")")
+    logWarning logger ("cannot remove the lock file '" <> T.pack lockPath <> "' (" <> ioFailureMessage (failure :: IOException) <> ")")
 
 -- | The store path basename a lock-shaped name would guard: the name
 -- with 'lockFileSuffix' stripped, provided the remainder is a

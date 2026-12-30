@@ -35,6 +35,7 @@ import Nix.Cli.Release (releaseContents, releaseRequired)
 import Nix.Cli.Self.Plan (Audience (..), Place (..), Scope (..), SelfPlan (..), systemRefusal)
 import qualified Nix.Cli.Self.Plan as Shared
 import qualified Nix.Cli.Self.Posix as Uninstall
+import Nix.Cli.Self.Posix.Files (attempt)
 import qualified Nix.Cli.Self.Posix.Install as Install
 import qualified Nix.Cli.Self.Posix.Plan as Uninstalling
 import Nix.Cli.Self.Run (Ended (..), Machine (..), runSteps)
@@ -391,7 +392,9 @@ testSelfInstallPosixIO = do
   shells <- filterM (fmap (/= Nothing) . Dir.findExecutable) ["sh", "bash", "zsh"]
   fish <- Dir.findExecutable "fish"
   sequence
-    [ runTestM "an install over nothing, and a second run of it has nothing to do" . onFolder $ \base -> do
+    [ runTestM "a step that fails in words of nova-nix's own is told in those words alone" $
+        assertEqual "the words" (Left "systemctl start failed: no such unit") <$> (attempt (ioError (userError "systemctl start failed: no such unit")) :: IO (Either Text ())),
+      runTestM "an install over nothing, and a second run of it has nothing to do" . onFolder $ \base -> do
         unpacked base
         first <- wholly (WholeInstall OneUser) (released base) base
         startup <- traverse (BS.readFile . (base </>)) startupPaths

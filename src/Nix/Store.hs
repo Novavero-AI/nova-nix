@@ -163,6 +163,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
 import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), fixedOutputReferences, makeFixedOutputPath, makeFixedOutputPathWithReferences, makeStorePath, makeTextPath, sha256Algo, sha256Digest)
 import Nix.HostPath (asciiPath)
@@ -181,7 +182,7 @@ import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.Optimise (registerAdded, registerReleased)
 import Nix.Store.Path
 import Nix.Store.SharedRead (readStoreFile)
-import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removalFailureMessage, removeTemporary, removeTree)
+import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removeTemporary, removeTree)
 import Nix.Store.Upstream
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -627,7 +628,7 @@ replaceWithPrivateCopy :: Store -> FilePath -> IO (Either Text ())
 replaceWithPrivateCopy store path = replacing `catch` refusal
   where
     refusal :: IOException -> IO (Either Text ())
-    refusal failure = pure (Left (T.pack (removalFailureMessage failure)))
+    refusal failure = pure (Left (ioFailureMessage failure))
     -- The name of the copy in its staging directory.
     copyName = "x"
     replacing = bracket (createStagingDirectory (stDir store)) removeTree copiedAt

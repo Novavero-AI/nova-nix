@@ -14,7 +14,7 @@ module Nix.Cli.Self.UserState
   )
 where
 
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, try)
 import Control.Monad (when)
 import Data.Foldable (for_)
 import Data.List (isSuffixOf)
@@ -22,6 +22,7 @@ import Data.Maybe (catMaybes, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Traversable (for)
+import Nix.ErrorText (ioFailureMessage)
 import Nix.Fetch.Cache (downloadCacheName)
 import Nix.Store.TreeWalk (TreeKind (..))
 import qualified System.Directory as Dir
@@ -90,7 +91,7 @@ removeUserState say state = do
       Right (Just []) -> stateRemoveEmpty state folder
       Right (Just _) -> leftInPlace say folder "it holds more than --remove-store removes."
   where
-    unopened path (failure :: IOException) = leftInPlace say path ("it cannot be opened: " <> T.pack (displayException failure))
+    unopened path (failure :: IOException) = leftInPlace say path ("it cannot be opened: " <> ioFailureMessage failure)
     -- Remove what is at a path, unless it is a folder that cannot be opened.
     removeOpened path =
       namesIn (stateKind state) path >>= \case
