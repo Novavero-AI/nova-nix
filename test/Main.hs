@@ -425,6 +425,7 @@ import Test.FetchCache
   )
 import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.FileRead (testFileRead)
+import Test.FileWrite (testFileWrite)
 import Test.FlakeOutputs (testFlakeCheck, testFlakeShow)
 import Test.FlakeTarget (testFlakeAttributes, testFlakeDirectories, testSuggestions)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
@@ -908,6 +909,7 @@ runSuite = do
           testPushDirectory,
           testKeys,
           testFileRead,
+          testFileWrite,
           testBuildOrchestrator,
           testPassAsFile,
           testBuilderLayout,
