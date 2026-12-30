@@ -1,0 +1,2 @@
+- **`profile add` records where a package of a flake is from.** The profile's manifest holds the reference as it was given, the one it was fetched as, the attribute and the outputs, as upstream's does, and the package is named after its attribute and has the priority its `meta.priority` asks for. One that is there already is left as it is, with a warning.
+- **Library API:** `Nix.Profile.Manifest` gains `holdsAlready` and `addedElementName`.
