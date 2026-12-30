@@ -17,6 +17,7 @@ module Nix.Eval.SourceError
     sourceErrorMessage,
     notRegularFileMessage,
     openingFileMessage,
+    failureReason,
 
     -- * Directories that cannot be searched
     Traversal (..),

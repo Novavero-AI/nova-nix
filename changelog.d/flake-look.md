@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Look` reads paths of the host's file system for `parseFlakeRefIn`. `Nix.Eval.SourceError` exports `failureReason`.
