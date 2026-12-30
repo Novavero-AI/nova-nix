@@ -217,6 +217,7 @@ library
     Nix.Fetch.WorkTree
     Nix.Fetch.Zip
     Nix.FileRead
+    Nix.FileWrite
     Nix.Flake.Attribute
     Nix.Flake.Check
     Nix.Flake.Directory
@@ -498,6 +499,7 @@ library
     cbits/nn_tracker.c
     cbits/nn_winfs.c
     cbits/nn_darwinfs.c
+    cbits/nn_access_list.c
     cbits/nn_cpus.c
     cbits/nn_localtime.c
     cbits/nn_buildusers.c
@@ -777,6 +779,7 @@ test-suite nova-nix-test
     Test.FetchCache
     Test.Fetchzip
     Test.FileRead
+    Test.FileWrite
     Test.FlakeOutputs
     Test.FlakeTarget
     Test.GetDrvs

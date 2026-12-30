@@ -91,7 +91,7 @@ import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
 import Nix.Store (DeadPath (..), DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addFileRoot, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findGarbage, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, moveCanonical, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, wouldDeleteLine, writeDrv)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, keptList, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack, volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, createStoreDirectories, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -3553,6 +3553,27 @@ testStoreAccessIO = do
                               QC.counterexample "taking off what is not there" (removeContainerListing before QC.=== Right ListingKept)
                             ]
                         other -> QC.counterexample (show other) False,
+      runTestM "the list of a file that is replaced is kept with each entry, in order, inherited or not, and with its protection, and without the owner" $
+        quickCheckPasses $
+          QC.forAll ((,) <$> QC.resize 6 (QC.listOf genEntry) <*> QC.arbitrary) $ \(specs, protected) -> case traverse encodedEntry specs of
+            Nothing -> QC.counterexample "an entry is not encodable" False
+            Just encoded ->
+              let bytes = descriptorOf (sidBytes users) (Just (Just (aclOf (map fst encoded))))
+                  protect = if protected then setByte 3 (fromMaybe 0 (BS.indexMaybe bytes 3) .|. 0x10) else id
+                  protectedIn list = maybe False (\control -> control .&. 0x10 /= 0) (BS.indexMaybe list 3)
+               in case keptList (protect bytes) of
+                    Right (Just list) ->
+                      QC.conjoin
+                        [ QC.counterexample "the entries" (parseSecurityDescriptor list QC.=== Just (DirSecurity Nothing (Just (map snd encoded)))),
+                          QC.counterexample "the protection" (protectedIn list QC.=== protected)
+                        ]
+                    other -> QC.counterexample (show other) False,
+      runTest "a file that is replaced and has no list is told from one whose list cannot be read" $
+        assertEqual "no list" (Right Nothing) (keptList (descriptorOf Nothing Nothing))
+          `andThen` assertEqual "a null list" (Right Nothing) (keptList (descriptorOf Nothing (Just Nothing)))
+          `andThen` assertEqual "a list with no entry" (Right (Just (descriptorOf Nothing (Just (Just (aclOf [])))))) (keptList (descriptorOf Nothing (Just (Just (aclOf [])))))
+          `andThen` assertEqual "no bytes" True (isLeft (keptList BS.empty))
+          `andThen` assertEqual "a header alone" True (isLeft (keptList (BS.take 12 fixture))),
       runTest "an entry that lets the builds' containers list the directory is the right already given, and one that does not is not" $
         fromMaybe (Fail "not a SID") $ do
           capability <- sidBytes (Access.sidText storeCapability)

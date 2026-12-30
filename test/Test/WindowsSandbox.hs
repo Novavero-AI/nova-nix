@@ -54,6 +54,11 @@ module Test.WindowsSandbox
 
     -- * Directories with a DACL of their own
     makeDirectory,
+
+    -- * The privileges this process holds
+    PrivilegeState (..),
+    walkPrivilegeStates,
+    withPrivilegeStates,
   )
 where
 

@@ -79,6 +79,7 @@ module Nix.Store.Node
 
     -- * Changing a node
     setNodeSecurity,
+    restoreNodeSecurity,
     setNodeTreeDacl,
     setNodeCaseSensitivity,
     ReadOnlyAttribute (..),
@@ -136,9 +137,9 @@ import Data.Traversable (for)
 import Data.Word (Word32, Word64)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..), CULLong (..), CULong (..), CWchar (..))
-import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
 import Foreign.Marshal.Array (peekArray)
-import Foreign.Marshal.Utils (maybePeek)
+import Foreign.Marshal.Utils (copyBytes, maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff)
 import Nix.Store.CaseSensitive (CaseSensitivity (..))
@@ -249,6 +250,9 @@ foreign import ccall safe "nn_winfs.h nn_node_security"
 
 foreign import ccall safe "nn_winfs.h nn_node_set_security"
   c_nn_node_set_security :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_restore_security"
+  c_nn_node_restore_security :: HANDLE -> Ptr () -> CULong -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_node_set_tree_dacl"
   c_nn_node_set_tree_dacl :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
@@ -808,6 +812,23 @@ nodeCaseSensitivity path (Node handle) = alloca $ \sensitiveOut -> do
 setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
 setNodeSecurity path (Node handle) descriptor =
   nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)
+
+-- | Put the owner and DACL of a descriptor 'nodeSecurity' read back on a
+-- node, flags included, or the DACL alone where the descriptor names no
+-- owner.  The call waits for another process that holds an oplock on the node
+-- as long as 'setNodeSecurity' does.
+restoreNodeSecurity :: FilePath -> Node -> ByteString -> IO ()
+restoreNodeSecurity path (Node handle) saved = BSU.unsafeUseAsCStringLen saved $ \(source, size) -> case toIntegralSized size of
+  Nothing -> ioError (userError (path <> " has a saved owner and access list too long to put back"))
+  Just wanted -> allocaBytesAligned size descriptorAlignment $ \copy -> do
+    copyBytes copy (castPtr source) size
+    nodeCall path "nn_node_restore_security" (c_nn_node_restore_security handle copy wanted)
+
+-- | The size to which a copy of a saved security descriptor is aligned: a
+-- descriptor's access control list is read as 16-bit words and its
+-- identifiers as 32-bit ones, so 8 is aligned for either.
+descriptorAlignment :: Int
+descriptorAlignment = 8
 
 -- | Give a node the DACL of a security descriptor, protected, and pass its
 -- entries on to everything below the node, which takes as long as the tree
