@@ -13,12 +13,14 @@ module Test.FetchCache
 where
 
 import Control.Exception (bracket, bracket_)
+import Control.Monad (join)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.Maybe (isNothing)
+import Data.List (isPrefixOf)
+import Data.Maybe (isNothing, maybeToList)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
@@ -26,13 +28,13 @@ import Nix.Environment (readOnce)
 import Nix.Eval.IO (runEvalIO)
 import Nix.Eval.Types (MonadEval (lookupFetchCache, writeFetchCache))
 import Nix.Fetch.Cache (Decision (..), DownloadCache (..), Entry (..), Key (..), decide, decodeEntry, defaultTarballTtl, downloadCacheName, encodeEntry, entryExpired, keyFileName, lookupEntry, recordEntry, withKeyUrl)
-import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, lazyDownloadCache)
+import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, fetchCacheDirectory, lazyDownloadCache)
 import Nix.Hash (bytesToHexText, sha256Digest)
 import Nix.Http (etagBytes, etagFromBytes)
 import Nix.Store.Path (StoreDir (..))
 import qualified System.Directory as Dir
 import qualified System.Environment.Blank as Blank
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (normalise, splitDirectories, takeDirectory, (</>))
 import System.IO (IOMode (WriteMode), withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
@@ -257,7 +259,8 @@ withoutEnvVars names action =
 
 -- | The directory each source of it names, as upstream names its cache
 -- directory, and that the home they may start from is asked for once, and
--- only when nothing else names the directory.
+-- only when nothing else names the directory; and that the ones this process
+-- uses are the run's own.
 testFetchCacheHome :: IO [Bool]
 testFetchCacheHome = do
   putStrLn "fetch/cache-home"
@@ -292,6 +295,17 @@ testFetchCacheHome = do
         assertEqual "home" (user OP.</> dotCache OP.</> nix) (cacheDirectory (HomeCacheHome user)),
       runTest "Local AppData holds nix, and that cache" $
         assertEqual "appdata" (appData OP.</> nix OP.</> cache) (cacheDirectory (LocalAppDataCacheHome appData)),
+      -- The ones a group uses that names none.  @normalise@ gives a drive's
+      -- letter one case.
+      runTestM "the suite's own caches are in the run's directory" $ do
+        run <- Dir.getTemporaryDirectory
+        (asked, home) <- countedHome
+        kept <- join (lazyDownloadCache quiet defaultTarballTtl home)
+        noted <- fetchCacheDirectory
+        count <- readIORef asked
+        let names = splitDirectories . normalise
+            directories = map names (noted : map dcDirectory (maybeToList kept))
+        pure (assertEqual "in the run's directory" ([True, True], 0) (map (names run `isPrefixOf`) directories, count)),
       -- What a read made once is: run when first asked for and never
       -- again, and not at all when nobody asks.
       runTestM "a read made once runs once however often it is asked for, and not unless it is" $ do

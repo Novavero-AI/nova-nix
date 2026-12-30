@@ -594,7 +594,10 @@ main = do
 -- @TMPDIR@ is what POSIX reads, @TMP@ and @TEMP@ what Windows'
 -- @GetTempPath@ reads; a child process inherits them.  The root is named
 -- for this process, so no live run shares it, and one a crashed run left
--- under the same PID is cleared first.
+-- under the same PID is cleared first.  The caches are under it too, so
+-- a group that names no cache directory uses neither of the user's:
+-- @XDG_CACHE_HOME@ moves the notes of fetches, and @NIX_CACHE_HOME@ the
+-- downloads, which Windows otherwise keeps in Local AppData.
 withRunTempRoot :: IO a -> IO a
 withRunTempRoot action = do
   base <- getTemporaryDirectory
@@ -603,6 +606,8 @@ withRunTempRoot action = do
   Dir.removePathForcibly root
   Dir.createDirectory root
   mapM_ (`setEnv` root) ["TMPDIR", "TMP", "TEMP"]
+  setEnv "XDG_CACHE_HOME" (root </> "cache")
+  setEnv "NIX_CACHE_HOME" (root </> "cache" </> "nix")
   action `finally` Dir.removePathForcibly root
 
 -- | Every group, under the one arena bracket.
