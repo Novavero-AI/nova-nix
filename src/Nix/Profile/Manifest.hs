@@ -34,6 +34,7 @@ module Nix.Profile.Manifest
     elementName,
     addedElementName,
     drvNameName,
+    drvNameVersion,
     addElement,
     holdsAlready,
 
@@ -354,6 +355,11 @@ outputsSpelled spec = maybe ["*"] (\names -> [name | OutputName name <- Set.toAs
 drvNameName :: Text -> Text
 drvNameName = fst . splitDrvName
 
+-- | The version part of a derivation name: everything after the dash it
+-- splits at, or nothing.
+drvNameVersion :: Text -> Text
+drvNameVersion = snd . splitDrvName
+
 -- | A derivation name split at the dash it splits at ('drvNameDash'),
 -- into the name before it and the version after it; the whole name and
 -- an empty version when nothing splits it.
@@ -561,7 +567,7 @@ elementVersions element
   | Set.null versions = emptySetSign
   | otherwise = T.intercalate ", " (Set.toAscList (Set.map shown versions))
   where
-    versions = Set.map (snd . splitDrvName . spName) (elementPaths element)
+    versions = Set.map (drvNameVersion . spName) (elementPaths element)
     shown version
       | T.null version = emptyVersionSign
       | otherwise = version

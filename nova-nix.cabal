@@ -260,6 +260,7 @@ library
     Nix.Profile.Generation
     Nix.Profile.Manifest
     Nix.Profile.Tree
+    Nix.Profile.Upgrade
     Nix.Push
     Nix.Push.Directory
     Nix.Push.Source
@@ -858,6 +859,7 @@ test-suite nova-nix-test
     Test.PlaceFile
     Test.PlaceTree
     Test.Process
+    Test.ProfileUpgrade
     Test.Proxy
     Test.Push
     Test.Realise
