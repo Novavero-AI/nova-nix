@@ -15,6 +15,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.ErrorText (escapedControls)
 
 -- | The question whether another name was meant, given each name that was not
 -- found with the names there are where it was looked for.  It offers at most
@@ -38,11 +39,14 @@ didYouMean missing = question . fmap snd <$> NE.nonEmpty (take mostOffered (Set.
     mostOffered = 5
     farthestOffered = 2
 
--- | Alternatives as a sentence lists them: @a, b or c@.
+-- | Alternatives as a sentence lists them: @a, b or c@.  They are names that
+-- a flake may have made up ('escapedControls').
 alternatives :: NonEmpty Text -> Text
-alternatives choices = case (NE.init choices, NE.last choices) of
+alternatives choices = case (NE.init shown, NE.last shown) of
   ([], only) -> only
   (others, final) -> T.intercalate ", " others <> " or " <> final
+  where
+    shown = escapedControls <$> choices
 
 -- | How many bytes have to be put in, taken out or replaced to make the second
 -- string of the first.
