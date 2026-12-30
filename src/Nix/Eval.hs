@@ -100,6 +100,7 @@ module Nix.Eval
     ExpectedHash (..),
     holdToNarHash,
     throwFetchFailure,
+    storePathString,
     defaultFetchRef,
 
     -- * Fetcher transport validation (pure, exported for tests)
@@ -208,6 +209,8 @@ import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), context
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), inDerivationWrapper, lookupPos, noPos, printPos)
 import Nix.Eval.StringInterp (CoercePath, Coercion (..), PeelRoute (..), ToStringResult (..), coerceToString, coerceToStringIn, peelToStringOutPath)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
+import Nix.Eval.TreeFile (foundFile, pathOfTree, treeImport)
+import Nix.Eval.TreePath (SourceTree (..), TreePath, treePathFrom, treeRoot)
 import Nix.Eval.Types
   ( AttrEntry (..),
     AttrSet (..),
@@ -310,9 +313,9 @@ import Nix.Expr.Types
     overridesName,
   )
 import Nix.Fetch.Archive (FetchFailure (..))
-import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
+import Nix.Fetch.Attrs (AttrValue (..), Attrs, attrsFromJson, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
 import Nix.Fetch.GitConvert (PathAttributes, asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
-import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputLocked, inputName, inputNarHash, inputRev, inputToUrlString, isFinalInput, isLegalRefName, narHashText, tarballInputUrl, tarballUrl)
+import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), TreeRequirement (..), finalInput, inputFromAttrs, inputFromUrl, inputLocked, inputName, inputNarHash, inputRev, inputToUrlString, isFinalInput, isLegalRefName, narHashText, tarballInputUrl, tarballUrl)
 import Nix.Fetch.Submodule (Submodule (..), commitSubmodules, isRelativeUrl, submoduleAttrs, submoduleUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
@@ -322,7 +325,8 @@ import Nix.Flake.Registry (RegistryUse (..))
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, hexToBytes, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.Host (currentHost)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
-import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
+import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytes, parseJsonBytesInto, renderJson)
+import qualified Nix.Json as Json
 import Nix.Logger (Level (..))
 import Nix.Parser (InternedNames (..), ParsedSource)
 import Nix.Realise (hashMismatchStatus, ordinaryFailureStatus)
@@ -2014,6 +2018,7 @@ builtinDef builtin = shape builtin
       Builtin.GenericClosure -> forced1 builtinGenericClosure
       -- IO builtins (delegate to MonadEval methods)
       Builtin.Import -> forced1 builtinImport
+      Builtin.ImportInTree -> forced2 builtinImportInTree
       Builtin.ReadFile -> forced1 builtinReadFile
       Builtin.PathExists -> forced1 builtinPathExists
       Builtin.ReadDir -> forced1 builtinReadDir
@@ -2060,19 +2065,22 @@ builtinDef builtin = shape builtin
       Builtin.ParseFlakeRef -> forced1 builtinParseFlakeRef
       Builtin.FlakeRefToString -> forced1 builtinFlakeRefToString
       Builtin.GetFlake -> forced1 (const (throwEvalError ("unknown builtin '" <> builtinName builtin <> "'")))
+      Builtin.FetchLocked -> forced1 builtinFetchLocked
+      Builtin.PathInTree -> forced2 builtinPathInTree
 
 -- | The builtins @builtins@ lists: every one but @fetchMercurial@ and
 -- @getFlake@, which nova-nix binds under upstream's names but does not
--- implement, and leaves out so that a feature test still sees them
--- missing, the two accessors of a position's line and column, which no name
--- reaches, and @fetchTree@ while its experimental feature is off, as
--- upstream has a builtin that needs one only while it is on.
+-- implement, and leaves out so that a feature test still sees them missing,
+-- those no name reaches,
+-- which are the two accessors of a position's line and column and the three a
+-- flake is called with, and @fetchTree@ while its experimental feature is
+-- off, as upstream has a builtin that needs one only while it is on.
 listedBuiltins :: FeatureSet -> [Builtin]
 listedBuiltins features = filter listed [minBound .. maxBound]
   where
     listed builtin = case builtin of
       Builtin.FetchTree -> featureEnabled fetchTreeFeature features
-      _ -> builtin `notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Builtin.LineOfPos, Builtin.ColumnOfPos]
+      _ -> builtin `notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Builtin.FetchLocked, Builtin.ImportInTree, Builtin.PathInTree, Builtin.LineOfPos, Builtin.ColumnOfPos]
 
 -- ---------------------------------------------------------------------------
 -- Builtin dispatch (partial application via accumulated args)
@@ -4517,6 +4525,46 @@ builtinFlakeRefToString (VAttrs set) = do
 builtinFlakeRefToString other =
   addErrorTrace "while evaluating the argument passed to builtins.flakeRefToString" (expectedFailure "a set" other)
 
+-- | The tree of an input that a lock file names, as a flake's outputs are
+-- given it, from the attributes the file has for it, as JSON.  The input is
+-- final: what the fetch finds out that the file does not say is left out.
+builtinFetchLocked :: (MonadEval m) => NixValue -> m NixValue
+builtinFetchLocked val = do
+  entry <- structuredStringValue RefuseContext val
+  input <- inputStep $ \ctx -> either (refuse . Json.refusalText) attrsFromJson (parseJsonBytes entry) >>= inputFromAttrs ctx . shallowUnlessGiven
+  checkTreeInput "fetchTree" input
+  fetchInput (finalInput input) >>= fetchedTreeSet NoRevision
+
+-- | @import@ of a file of a source tree ('treeImport'), given the tree's own
+-- path and what follows that in the file's.
+builtinImportInTree :: (MonadEval m) => NixValue -> NixValue -> m NixValue
+builtinImportInTree root given = do
+  tree <- wholeTree <$> realisePath "import" root
+  (_, path) <- givenInTree tree given
+  treeImport tree path >>= importFound . foundFile tree
+
+-- | What follows a source tree's own path in one below it, joined to that,
+-- with its context, once it is known to lead nowhere outside the tree.
+builtinPathInTree :: (MonadEval m) => NixValue -> NixValue -> m NixValue
+builtinPathInTree (VStr root context) given = do
+  tree <- wholeTree <$> decodedText "the path of a source tree" root
+  (below, _) <- givenInTree tree given
+  pure (VStr (TE.encodeUtf8 (stRoot tree <> below)) context)
+builtinPathInTree root _ = expectedFailure "a string" root
+
+-- | The source tree at a path, which messages call by that path.
+wholeTree :: Text -> SourceTree
+wholeTree path = SourceTree path path
+
+-- | What follows a source tree's own path in one below it, as it is given and
+-- as the path of the tree that it is.
+givenInTree :: (MonadEval m) => SourceTree -> NixValue -> m (Text, TreePath)
+givenInTree tree = \case
+  VStr given _ -> do
+    below <- decodedText "a path in a source tree" given
+    (,) below <$> pathOfTree tree (treePathFrom hostPathRules treeRoot) below
+  other -> expectedFailure "a string" other
+
 -- | Run a reading of fetcher inputs or flake references under the
 -- session's experimental features and the host's path rules, giving its
 -- warnings as upstream gives them and failing with its refusal.
@@ -4767,13 +4815,19 @@ treeInput features arg = case arg of
     given <- attrSetFoldM (collectTreeArgument "fetchTree" pure) Map.empty attrs
     when (Map.member "name" given) $
       throwEvalError "argument 'name' isn\8217t supported in call to 'fetchTree'"
-    let withShallow = if scheme == "git" then Map.insertWith (\_ held -> held) "shallow" (AttrBool True) else id
-    inputStep (`inputFromAttrs` Map.insert "type" (AttrString scheme) (withShallow given))
+    inputStep (`inputFromAttrs` shallowUnlessGiven (Map.insert "type" (AttrString scheme) given))
   other -> do
     url <- treeUrlArgument "fetchTree" other
     unless (featureEnabled flakesFeature features) $
       throwEvalError "passing a string argument to 'fetchTree' requires the 'flakes' experimental feature"
     inputStep (\ctx -> Url.parseUrl Url.Strict url >>= inputFromUrl ctx RequireTree)
+
+-- | The attributes of an input that is given as a set: a Git input is fetched
+-- without its history unless they say otherwise.
+shallowUnlessGiven :: Attrs -> Attrs
+shallowUnlessGiven attrs = case Map.lookup "type" attrs of
+  Just (AttrString "git") -> Map.insertWith (\_ given -> given) "shallow" (AttrBool True) attrs
+  _ -> attrs
 
 -- | @builtins.fetchGit@: a set of a Git input's attributes, a @type@ refused,
 -- or its URL, a path among them, which names the repository where it is.

@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.Call` gives the value of a flake's outputs from its lock file, each input fetched when it is first needed. `Nix.Eval` exports `storePathString`, and `Nix.Builtins` exports `builtinFunction`.

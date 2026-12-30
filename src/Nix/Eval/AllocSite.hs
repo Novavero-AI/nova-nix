@@ -73,8 +73,9 @@ envSiteName site = case site of
 data SetSite
   = -- | The root environment's sets: @builtins@, the names around every
     -- expression, the @derivation@ wrapper's scope, the search path's
-    -- entries, and the argument a command line's target is called with
-    -- ("Nix.Eval.AutoCall").
+    -- entries, the argument a command line's target is called with
+    -- ("Nix.Eval.AutoCall"), and what a flake's value is made from
+    -- ("Nix.Flake.Call").
     SetRoot
   | -- | A non-recursive attribute set literal.
     SetLiteral
