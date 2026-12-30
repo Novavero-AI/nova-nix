@@ -508,9 +508,9 @@ sameAnswer() {
 }
 
 # A row where nova-nix differs, given a pattern for how upstream's
-# answer starts and one for nova-nix's: the status, a colon, what is printed
-# or the message, and then the file written.  So the row fails when upstream
-# comes to answer otherwise, as well as when nova-nix does.
+# answer starts and one for nova-nix's: the status, a colon, what is printed,
+# the message or else all that is said, and then the file written.  So the row
+# fails when upstream comes to answer otherwise, as well as when nova-nix does.
 upstreamStarts=""
 novaStarts=""
 apart() {
@@ -520,9 +520,12 @@ apart() {
 }
 
 startsLike() {
+  local said
+  said=$(message "$1")
+  [ -n "$said" ] || said=$(notices "$1")
   # The second argument is a pattern.
   # shellcheck disable=SC2254
-  case "$(cat "$scratch/$1.status"):$(cat "$scratch/$1.out")$(message "$1")$newline$(cat "$scratch/$1.product")" in
+  case "$(cat "$scratch/$1.status"):$(cat "$scratch/$1.out")$said$newline$(cat "$scratch/$1.product")" in
   $2*) ;;
   *) return 1 ;;
   esac
@@ -1914,7 +1917,12 @@ lockCases() {
     mkdir "$flakes/beside/sub"
     cp "$flakes/other/flake.nix" "$flakes/beside/sub"
     settle "$flakes/beside"
-    locks "flake update of a relative input beside one that changes" beside update
+    # Upstream says too that the relative input changed, from its path to the
+    # same path.
+    local changed="0:warning: updating lock file*Updated input 'leaf':*(2020-09-13)$newline*(2023-11-14)$newline"
+    local locked="{*\"lastModified\": $fixtureTime,*\"path\": \"./sub\""
+    apart "$changed* Updated input 'sub':$newline    'path:./sub'$newline* 'path:./sub'$newline$locked" "$changed$locked" \
+      inCopyOf "$flakes/beside" writing lockFile running bothAsMeant "flake update of a relative input beside one that changes" flake update
     locks "flake update of a relative input alone" beside update sub
   fi
   echo
@@ -1931,8 +1939,15 @@ lockCases() {
     locks "flake lock with --override-input of an input not locked before" one lock --override-input leaf "path:$flakes/other"
     locks "flake lock with --override-input of an input's input" nested lock --override-input a/leaf "path:$flakes/other"
     locks "flake lock with --override-input of an input the flake has not" one lock --override-input absent "path:$flakes/other"
-    locks "flake lock with --update-input" both lock --update-input leaf
-    locks "flake lock with --recreate-lock-file" both lock --recreate-lock-file
+    # Upstream deprecates these two, and nova-nix leaves them out: flake
+    # update does what they do.
+    leftOutOf() {
+      apart "0:warning: '$1' is *deprecated*updating lock file*$newline{*\"lastModified\": $fixtureTime," \
+        "1:unknown flake lock flag: $1$newline$(cat "$flakes/both/flake.lock")" \
+        inCopyOf "$flakes/both" writing lockFile running bothAsMeant "flake lock with $1" flake lock "$@"
+    }
+    leftOutOf --update-input leaf
+    leftOutOf --recreate-lock-file
     # What the commit holds and says, and what Git then has to say of the
     # work tree.
     commitMade() {
