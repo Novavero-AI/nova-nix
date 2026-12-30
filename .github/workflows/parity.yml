@@ -385,20 +385,21 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/parity/store-cases.sh
 
-      # The groups of flake cases nova-nix holds to, which another joins with
-      # the change that makes nova-nix hold to it.  Lookup is of flake:
-      # entries of the search path that carry a narHash, beside those the
-      # evaluation case set has, fetch is of builtins.fetchTree and of where
-      # the other fetchers answer as it does or apart from it, eval is of
-      # builtins.getFlake, name is of a flake that the command line names, and
-      # lock is of the lock files that flake lock, flake update and eval write.
-      # Nixpkgs evaluates a package of a flake whose lock file locks a nixpkgs,
-      # which each side fetches from GitHub for itself.  The cases read nothing
-      # of the nixpkgs tree above, so they run whatever the evaluator cases
-      # found.
+      # Every group of flake cases but unnamed, which is of a flake that a . or
+      # nothing names: there nova-nix looks for a default.nix, and upstream
+      # takes the flake.  Lookup is of flake: entries of the search path that
+      # carry a narHash, beside those the evaluation case set has, fetch is of
+      # builtins.fetchTree and of where the other fetchers answer as it does or
+      # apart from it, eval is of builtins.getFlake, name is of a flake that the
+      # command line names, lock is of the lock files that flake lock, flake
+      # update and eval write, and commands is of the other flake commands and
+      # of the registry's.  Nixpkgs evaluates a package of a flake whose lock
+      # file locks a nixpkgs, which each side fetches from GitHub for itself.
+      # The cases read nothing of the nixpkgs tree above, so they run whatever
+      # the evaluator cases found.
       - name: Flakes vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: .github/parity/flake-cases.sh lookup fetch eval name lock nixpkgs
+        run: .github/parity/flake-cases.sh lookup fetch eval name lock commands nixpkgs
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required
