@@ -24,16 +24,22 @@
 -- A command-line argument is read the same way: its bytes as the file
 -- system takes them when it names a file, which on POSIX are the bytes
 -- the program was given, and on Windows the UTF-8 form of its UTF-16.
+--
+-- What base and the libraries over it hold as characters, a path or an
+-- argument, is those bytes in the file-system encoding, which a program
+-- makes UTF-8 when it starts ('useUtf8Names').
 module Nix.Environment
   ( EnvLookup (..),
     lookupEnvBytes,
     argumentBytes,
     readOnce,
+    useUtf8Names,
   )
 where
 
 import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Data.ByteString (ByteString)
+import GHC.IO.Encoding (mkTextEncoding, setFileSystemEncoding)
 #if defined(mingw32_HOST_OS)
 import Data.Char (GeneralCategory (Surrogate), generalCategory)
 import qualified Data.Text as T
@@ -47,6 +53,25 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified System.OsPath as OP
 import qualified System.Posix.Env.ByteString as PosixEnv
 #endif
+
+-- | Have this process read and write the name of a file, an argument and a
+-- variable as UTF-8 in any locale.  A program calls this before it reads
+-- one, its arguments among them.  A byte that is no UTF-8 is kept, as base
+-- keeps it: as an escape that is written as that byte again, and that
+-- 'Data.Text.pack' replaces.
+--
+-- The text of a Nix expression is UTF-8, and upstream takes a path in it for
+-- its bytes.  In the encoding of the locale, which base takes on Linux, that
+-- text would name another file, or none where the locale has no letter for a
+-- character of it.  On macOS base takes UTF-8 itself, and a name on Windows
+-- is UTF-16, for which no encoding is asked.
+--
+-- What a handle reads and writes stays in the encoding the handle has, and a
+-- C string in the locale's: the arguments the process library gives a
+-- program, which "Nix.Process" spells as names, and the name that
+-- 'System.Environment.lookupEnv' looks up.
+useUtf8Names :: IO ()
+useUtf8Names = mkTextEncoding "UTF-8//ROUNDTRIP" >>= setFileSystemEncoding
 
 -- | An action made to run at most once: the one returned runs the action
 -- the first time it is run and gives that answer every time after.  A

@@ -20,7 +20,10 @@
 -- 'createProcess', 'withCreateProcess' and 'readCreateProcessWithExitCode'
 -- take the process library's 'Proc.CreateProcess' and answer as its
 -- functions of the same names do, with the same handles, so what they
--- start is waited for, ended and read through the process library.  The child is the process
+-- start is waited for, ended and read through the process library.  The
+-- child's arguments are spelled as the names of files are, since one may be
+-- a path, where the process library spells them in the locale's encoding and
+-- leaves out what that has no letter for.  The child is the process
 -- library's fork and exec in all else: its standard streams, directory
 -- and environment are made as that library makes them, it has the signal
 -- mask of the thread that starts it and every signal this process catches
@@ -61,7 +64,7 @@ import Data.Foldable (for_, traverse_)
 import Data.Maybe (isJust, listToMaybe)
 import Data.Typeable (cast)
 import Foreign.C.Error (Errno (..), errnoToIOError, throwErrnoIfMinus1_)
-import Foreign.C.String (CString, peekCString, withCString)
+import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (allocaArray, withArray0)
@@ -211,7 +214,7 @@ start name spec input output errors = do
   search <- lookupEnv "PATH"
   withFilePathException program $
     withFilePath program $ \cProgram ->
-      withMany withCString arguments $ \cArguments ->
+      withMany withFilePath arguments $ \cArguments ->
         withArray0 nullPtr (cProgram : cArguments) $ \argv ->
           maybeWith withCEnvironment (Proc.env spec) $ \envp ->
             maybeWith withFilePath (Proc.cwd spec) $ \cWorkDir ->

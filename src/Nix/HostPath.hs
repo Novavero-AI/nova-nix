@@ -12,10 +12,10 @@
 -- holds them as such, so the call receives the same bytes whatever the
 -- locale.  Spelling the path through 'Data.Text.Text' would replace a byte
 -- with no UTF-8 reading by U+FFFD, and through 'FilePath' would pass it
--- through the locale's codec and back, which does not return every byte
--- string under the multi-byte encodings (EUC-JP, CP932, GB18030 and
--- Big5-HKSCS through macOS's iconv); either way the call could name a
--- different file.
+-- through the file-system encoding and back, which is the locale's on Linux
+-- unless the program calls 'Nix.Environment.useUtf8Names', and which does not
+-- return every byte string where that is a multi-byte one; either way the
+-- call could name a different file.
 --
 -- A Windows path is UTF-16, and the bytes nova-nix holds for one are UTF-8
 -- (a NAR's names are, and "Nix.Environment" reads a Windows variable that

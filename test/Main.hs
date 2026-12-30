@@ -9,6 +9,7 @@ import Control.Exception (finally)
 import qualified Data.ByteString as BS
 import qualified Nix.Cli.Reference as Ref
 import Nix.Cli.Self.Uninstall (selfDeleteFinish)
+import Nix.Environment (useUtf8Names)
 import Nix.Store (useStoreFileMask)
 import System.Directory (getTemporaryDirectory)
 import qualified System.Directory as Dir
@@ -163,6 +164,7 @@ import Test.Cli
     testImportFromDerivationCLI,
     testInstantiateCLI,
     testKeyCLI,
+    testNamesInPlainLocaleCLI,
     testNixConfig,
     testNixConfigHomeCLI,
     testOutLinkCLI,
@@ -545,8 +547,10 @@ import Test.Zip (testZipReader)
 
 main :: IO ()
 main = do
-  -- The builds here run with upstream's mask, as the CLI's do, whatever
-  -- the one the suite was started with.
+  -- Names are UTF-8 here, and the builds run with upstream's mask, as the
+  -- CLI's are and do, whatever the locale and the mask the suite was started
+  -- with.
+  useUtf8Names
   useStoreFileMask
   getArgs >>= \case
     args | Just finish <- selfDeleteFinish args -> finish >>= selfDeletedSlowly
@@ -989,6 +993,7 @@ runSuite = do
           testEnsurePathCLI,
           testBuildCoresCLI,
           testBuildUmaskCLI,
+          testNamesInPlainLocaleCLI,
           testBuildFileLimitCLI,
           testTerminationCLI,
           testSandboxSessionsCLI,
