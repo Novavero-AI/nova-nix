@@ -1,0 +1,1 @@
+- **On macOS a build may lock files in its output.** A builder that locks a file or a directory (`chflags uchg`) failed at the end, since a locked node takes no mode or time. The flags of every node are now cleared before the output goes in the store, as upstream Nix clears them, so the output is stored and can be collected as garbage later.
