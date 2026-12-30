@@ -478,6 +478,8 @@ testSuggestions = do
           "questions"
           [Just "Did you mean one of a1, a2, a3, a4 or a5?", Just "Did you mean abcd?", Nothing, Nothing]
           (map didYouMean [[("a", ["a6", "a5", "a4", "a3", "a2", "a1"])], [("ab", ["abcd", "abcde"])], [("ab", [])], []]),
+      runTest "a control character in a name that is offered is escaped" $
+        assertEqual "question" (Just "Did you mean one of ab\\u000a or ab\\u001bc?") (didYouMean [("ab", ["ab\ESCc", "ab\n"])]),
       runTest "the distances of known words" $
         assertEqual "distances" [3, 3, 0, 4] [editDistance "kitten" "sitting", editDistance "" "abc", editDistance "same" "same", editDistance "abcd" "wxyz"],
       runTest "the distance is a metric" metric,
