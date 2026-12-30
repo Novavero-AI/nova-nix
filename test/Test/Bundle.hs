@@ -614,9 +614,9 @@ testBundleCLI = withTestShell $ \shell -> do
       written = lines . filter (/= '\r')
   parses <-
     runTest "bundle takes build's targets, and a folder for what it makes" $
-      assertEqual "no target" (Right (Cli.CmdBundle (Cli.TargetFile ".") Nothing Nothing)) (parsed ["bundle"])
-        `andThen` assertEqual "a package and a folder" (Right (Cli.CmdBundle (Cli.TargetFile "f.nix") (Just "app") (Just "out"))) (parsed ["bundle", "f.nix", "-A", "app", "-o", "out"])
-        `andThen` assertEqual "the last folder wins" (Right (Cli.CmdBundle (Cli.TargetExpr "1") Nothing (Just "b"))) (parsed ["bundle", "-o", "a", "--expr", "1", "--out-dir", "b"])
+      assertEqual "no target" (Right (Cli.CmdBundle (Cli.FromSource (Cli.TargetFile ".") Nothing) Nothing)) (parsed ["bundle"])
+        `andThen` assertEqual "a package and a folder" (Right (Cli.CmdBundle (Cli.FromSource (Cli.TargetFile "f.nix") (Just "app")) (Just "out"))) (parsed ["bundle", "f.nix", "-A", "app", "-o", "out"])
+        `andThen` assertEqual "the last folder wins" (Right (Cli.CmdBundle (Cli.FromSource (Cli.TargetExpr "1") Nothing) (Just "b"))) (parsed ["bundle", "-o", "a", "--expr", "1", "--out-dir", "b"])
         `andThen` assertEqual "no link" (Left "unknown bundle flag: --no-out-link") (parsed ["bundle", "--no-out-link"])
   ran <- bracket_ (forceRemoveIfExists root >> Dir.createDirectoryIfMissing True (root </> "gfx" </> "bin")) (forceRemoveIfExists root) $ case currentHost of
     PosixHost -> do

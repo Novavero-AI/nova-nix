@@ -17,7 +17,8 @@ module Nix.Cli.Args
     ValueOutput (..),
     storeFlagOf,
     Target (..),
-    fileTarget,
+    Source (..),
+    fileSource,
     PurityFlag (..),
     evaluatesPurelyByDefault,
     AutoArg (..),
@@ -179,34 +180,29 @@ data Command
   = -- | @eval@: evaluate the target and print its value, or under
     -- @--aterm@ the ATerm of the derivation it evaluates to.
     CmdEval !Target
-  | -- | @build@: build the target's derivation, at the attribute path
-    -- when one is given, as the command line spells it, and link its
-    -- output as the link says.  With @--dry-run@ it says what it would
-    -- build and download, and does neither.
-    CmdBuild !Target !(Maybe String) !OutLink !Changes
-  | -- | @bundle@: build the target's derivation, at the attribute path when
-    -- one is given, as the command line spells it, and make a folder of its
+  | -- | @build@: build the target's derivation and link its output as the
+    -- link says.  With @--dry-run@ it says what it would build and
+    -- download, and does neither.
+    CmdBuild !Target !OutLink !Changes
+  | -- | @bundle@: build the target's derivation and make a folder of its
     -- output that runs without a store, at the path when one is given.
-    CmdBundle !Target !(Maybe String) !(Maybe FilePath)
-  | -- | @instantiate@: write the target's derivations, at the attribute
-    -- path when one is given, to the store and print their @.drv@ paths,
-    -- each linked from a root the path after @--add-root@ names, as the
-    -- command line spells it, when one is given.
-    CmdInstantiate !Target !(Maybe String) !(Maybe FilePath)
+    CmdBundle !Target !(Maybe FilePath)
+  | -- | @instantiate@: write the target's derivations to the store and
+    -- print their @.drv@ paths, each linked from a root the path after
+    -- @--add-root@ names, as the command line spells it, when one is given.
+    CmdInstantiate !Target !(Maybe FilePath)
   | -- | @develop@: start a shell with the build environment of the
-    -- target's derivation, at the attribute path when one is given.
-    CmdDevelop !Target !(Maybe String) !DevelopArgs
+    -- target's derivation.
+    CmdDevelop !Target !DevelopArgs
   | -- | @print-dev-env@: print that environment, with JSON laid out as
     -- the layout says.
-    CmdPrintDevEnv !Target !(Maybe String) !DevEnvFormat !JsonLayout
-  | -- | @trust@: report what the closure of the target's derivation, at
-    -- the attribute path when one is given, relies on, in the format
-    -- given, with JSON laid out as the layout says.
-    CmdTrust !Target !(Maybe String) !TrustFormat !JsonLayout
+    CmdPrintDevEnv !Target !DevEnvFormat !JsonLayout
+  | -- | @trust@: report what the closure of the target's derivation relies
+    -- on, in the format given, with JSON laid out as the layout says.
+    CmdTrust !Target !TrustFormat !JsonLayout
   | -- | @derivation show@: print the derivations the selection names, for
-    -- the target's derivation at the attribute path when one is given, as
-    -- JSON laid out as the layout says.
-    CmdDerivationShow !Target !(Maybe String) !ShownDerivations !JsonLayout
+    -- the target's derivation, as JSON laid out as the layout says.
+    CmdDerivationShow !Target !ShownDerivations !JsonLayout
   | CmdPush !PushArgs
   | -- | @store add@: add the file system object at a path to the store, as
     -- the arguments say, or the refusal of the first flag value that is
@@ -225,10 +221,9 @@ data Command
   | -- | @store optimise@: hard-link the identical files of the store.
     CmdStoreOptimise
   | -- | @profile add@: add the target's derivation, built, or a store
-    -- path a file argument leads to, to a profile, with the attribute
-    -- path when one is given, and the priority @--priority@ gives, as the
-    -- command line spells it.
-    CmdProfileAdd !Target !(Maybe String) !ProfileSelection !(Maybe String)
+    -- path a file argument leads to, to a profile, with the priority
+    -- @--priority@ gives, as the command line spells it.
+    CmdProfileAdd !Target !ProfileSelection !(Maybe String)
   | -- | @profile remove@: take what the selection selects off a profile.
     CmdProfileRemove !ProfileSelection !RemoveSelection
   | -- | @profile list@: print what a profile holds.
@@ -386,11 +381,17 @@ storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
 
+-- | What a command evaluates: what an expression evaluates to, or what is
+-- at an attribute path in that when one is given, as the command line spells
+-- it.
+data Target = FromSource !Source !(Maybe String)
+  deriving (Eq, Show)
+
 -- | Where a command's expression comes from.  A name or an expression is
 -- the argument as 'System.Environment.getArgs' gave it, whose bytes the
 -- command reads ("Nix.Environment"'s @argumentBytes@), as upstream reads
 -- the bytes it was given.
-data Target
+data Source
   = -- | A @.nix@ file, or a directory standing for its @default.nix@, as
     -- upstream's @resolveExprPath@ reads one (eval.cc).  Relative paths
     -- inside it resolve beside the file.
@@ -413,21 +414,21 @@ data Target
 -- | The file @nix-instantiate@ reads given no file and no @--expr@
 -- (nix-instantiate.cc at 2.36.0): what @eval@ and @instantiate@ read
 -- given no target.
-instantiatedByDefault :: Target
+instantiatedByDefault :: Source
 instantiatedByDefault = TargetFile "./default.nix"
 
 -- | What @nix-build@ builds given no target, the working directory, so
 -- its @default.nix@ (nix-build.cc at 2.36.0): what @build@, @bundle@ and
 -- @trust@ read given none.
-builtByDefault :: Target
+builtByDefault :: Source
 builtByDefault = TargetFile "."
 
--- | The target a command reads given none, for one that has a default.
+-- | The source a command reads given none, for one that has a default.
 -- @develop@, @print-dev-env@, @derivation show@ and @profile add@ model
 -- @nix@ commands, whose default installable is the flake @.@, which
 -- nova-nix does not read, so each still asks for a target.
-defaultTarget :: TargetCommand -> Maybe Target
-defaultTarget kind = case kind of
+defaultSource :: TargetCommand -> Maybe Source
+defaultSource kind = case kind of
   BuildsTarget -> Just builtByDefault
   BundlesTarget -> Just builtByDefault
   TrustsTarget -> Just builtByDefault
@@ -437,12 +438,12 @@ defaultTarget kind = case kind of
   ShowsDerivation -> Nothing
   AddsToProfile -> Nothing
 
--- | The target a file argument names: a search path lookup when it is
+-- | The source a file argument names: a search path lookup when it is
 -- longer than two characters and written in angle brackets, as upstream's
 -- @lookupFileArg@ reads one (common-eval-args.cc), and otherwise a file or
 -- directory.
-fileTarget :: String -> Target
-fileTarget arg = case arg of
+fileSource :: String -> Source
+fileSource arg = case arg of
   '<' : rest
     | '>' : nameReversed@(_ : _) <- reverse rest -> TargetSearchPath (reverse nameReversed)
   _ -> TargetFile arg
@@ -464,7 +465,7 @@ data PurityFlag
 -- which turns pure evaluation off.  The other commands evaluate as
 -- @nix-instantiate@ and @nix-build@ do, which do not either.
 evaluatesPurelyByDefault :: Command -> Bool
-evaluatesPurelyByDefault (CmdDerivationShow (TargetExpr _) _ _ _) = True
+evaluatesPurelyByDefault (CmdDerivationShow (FromSource (TargetExpr _) _) _ _) = True
 evaluatesPurelyByDefault _ = False
 
 -- | A value the function a target evaluates to is called with, the
@@ -742,7 +743,7 @@ printsJson kind = case kind of
 
 -- | Arguments to a target command, while the target is still unknown.
 data BuildArgs = BuildArgs
-  { baTarget :: !(Maybe Target),
+  { baSource :: !(Maybe Source),
     baAttrPath :: !(Maybe String),
     -- | Where @build@ links its output.  Only @build@ takes a flag that
     -- sets it.
@@ -777,6 +778,18 @@ data BuildArgs = BuildArgs
     -- JSON.  Only they take a flag that sets it.
     baJsonLayout :: !JsonLayout
   }
+
+-- | A target command, given its target and its other arguments.
+targetCommand :: TargetCommand -> Target -> BuildArgs -> Command
+targetCommand kind target args = case kind of
+  BuildsTarget -> CmdBuild target (baOutLink args) (baChanges args)
+  BundlesTarget -> CmdBundle target (baBundleFolder args)
+  InstantiatesTarget -> CmdInstantiate target (baAddRoot args)
+  DevelopsTarget -> CmdDevelop target (baDevelop args)
+  PrintsDevEnv -> CmdPrintDevEnv target (baFormat args) (baJsonLayout args)
+  TrustsTarget -> CmdTrust target (baTrustFormat args) (baJsonLayout args)
+  ShowsDerivation -> CmdDerivationShow target (baShown args) (baJsonLayout args)
+  AddsToProfile -> CmdProfileAdd target (baProfile args) (baPriority args)
 
 -- | Target command arguments before any flag is parsed.
 emptyBuildArgs :: BuildArgs
@@ -944,7 +957,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ("self", goSelf)
       ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
-    goEval opts [] = Right opts {optCommand = CmdEval instantiatedByDefault}
+    goEval opts [] = Right (evaluating instantiatedByDefault opts)
     goEval opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goEval opts ("--strict" : rest) = goEval (opts {optStrict = True}) rest
     goEval opts ("--aterm" : rest) = goEval (opts {optOutput = OutputAterm}) rest
@@ -988,16 +1001,17 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goEval opts (flag : rest)
       | Just substitutes <- substituteFlag flag = goEval (opts {optSubstitute = Just substitutes}) rest
     goEval opts ("--expr" : expr : rest) =
-      go (opts {optCommand = CmdEval (TargetExpr expr)}) rest
+      go (evaluating (TargetExpr expr) opts) rest
     goEval opts ("-" : rest) =
-      go (opts {optCommand = CmdEval TargetStdin}) rest
+      go (evaluating TargetStdin opts) rest
     goEval _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goEval _ (flag : _)
       | flag `elem` autoArgFlags = Left (flag ++ autoArgShortfall)
     goEval _ (arg@('-' : _) : _) = Left ("unknown eval flag: " ++ arg)
     goEval opts (path : rest) =
-      go (opts {optCommand = CmdEval (fileTarget path)}) rest
+      go (evaluating (fileSource path) opts) rest
+    evaluating source opts = opts {optCommand = CmdEval (FromSource source Nothing)}
     -- Sub-parser for the target commands (build, bundle, develop,
     -- print-dev-env, trust, derivation show and profile add): the target,
     -- -A, and the shared flags in any order, and each command's own flags.
@@ -1050,9 +1064,9 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goTarget kind opts targetArgs (flag : rest)
       | Just substitutes <- substituteFlag flag = goTarget kind (opts {optSubstitute = Just substitutes}) targetArgs rest
     goTarget kind opts targetArgs ("--expr" : expr : rest) =
-      withTarget kind opts targetArgs (TargetExpr expr) rest
+      withSource kind opts targetArgs (TargetExpr expr) rest
     goTarget kind opts targetArgs ("-" : rest) =
-      withTarget kind opts targetArgs TargetStdin rest
+      withSource kind opts targetArgs TargetStdin rest
     goTarget kind opts targetArgs (flag : path : rest)
       | flag `elem` attrFlags = case baAttrPath targetArgs of
           Just _ -> Left (targetWord kind ++ " accepts one attribute path")
@@ -1130,22 +1144,15 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | flag `elem` autoArgFlags = Left (flag ++ autoArgShortfall)
     goTarget kind _ _ (arg@('-' : _) : _) = Left ("unknown " ++ targetWord kind ++ " flag: " ++ arg)
     goTarget kind opts targetArgs (path : rest) =
-      withTarget kind opts targetArgs (fileTarget path) rest
+      withSource kind opts targetArgs (fileSource path) rest
     -- A target command evaluates one expression, so a second target is a
     -- mistake worth naming rather than a silent last-one-wins.
-    withTarget kind opts targetArgs target rest = case baTarget targetArgs of
+    withSource kind opts targetArgs source rest = case baSource targetArgs of
       Just _ -> Left (targetWord kind ++ " takes one PATH, <NAME>, - or --expr, not two")
-      Nothing -> goTarget kind opts (targetArgs {baTarget = Just target}) rest
-    finishTarget kind opts targetArgs = case (baTarget targetArgs <|> defaultTarget kind, kind) of
-      (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME>, - or --expr EXPR")
-      (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs) (baChanges targetArgs)}
-      (Just target, BundlesTarget) -> Right opts {optCommand = CmdBundle target (baAttrPath targetArgs) (baBundleFolder targetArgs)}
-      (Just target, InstantiatesTarget) -> Right opts {optCommand = CmdInstantiate target (baAttrPath targetArgs) (baAddRoot targetArgs)}
-      (Just target, DevelopsTarget) -> Right opts {optCommand = CmdDevelop target (baAttrPath targetArgs) (baDevelop targetArgs)}
-      (Just target, PrintsDevEnv) -> Right opts {optCommand = CmdPrintDevEnv target (baAttrPath targetArgs) (baFormat targetArgs) (baJsonLayout targetArgs)}
-      (Just target, TrustsTarget) -> Right opts {optCommand = CmdTrust target (baAttrPath targetArgs) (baTrustFormat targetArgs) (baJsonLayout targetArgs)}
-      (Just target, ShowsDerivation) -> Right opts {optCommand = CmdDerivationShow target (baAttrPath targetArgs) (baShown targetArgs) (baJsonLayout targetArgs)}
-      (Just target, AddsToProfile) -> Right opts {optCommand = CmdProfileAdd target (baAttrPath targetArgs) (baProfile targetArgs) (baPriority targetArgs)}
+      Nothing -> goTarget kind opts (targetArgs {baSource = Just source}) rest
+    finishTarget kind opts targetArgs = case baSource targetArgs <|> defaultSource kind of
+      Nothing -> Left (targetWord kind ++ " requires a PATH, <NAME>, - or --expr EXPR")
+      Just source -> Right opts {optCommand = targetCommand kind (FromSource source (baAttrPath targetArgs)) targetArgs}
     -- Sub-parser for the commands under derivation.
     goDerivation _ [] = Left "derivation: expected a subcommand (show)"
     goDerivation opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}

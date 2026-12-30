@@ -15746,12 +15746,12 @@ testTargetArgs = do
           (Right (VLambda {}), Right (VInt 7)) -> Pass
           other -> Fail (T.pack (show other)),
       runTest "an argument in angle brackets is a search path lookup, as upstream's lookupFileArg reads one" $
-        assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetSearchPath "nixpkgs") (Just "hello") (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "<nixpkgs>", "-A", "hello"])
-          `andThen` assertEqual "eval" (Right (Cli.CmdEval (Cli.TargetSearchPath "nixpkgs/lib"))) (parsed ["eval", "<nixpkgs/lib>"])
-          `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.TargetSearchPath "x") Nothing Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust", "<x>"])
-          `andThen` assertEqual "two characters" (Right (Cli.CmdEval (Cli.TargetFile "<>"))) (parsed ["eval", "<>"])
-          `andThen` assertEqual "unclosed" (Right (Cli.CmdEval (Cli.TargetFile "<x"))) (parsed ["eval", "<x"])
-          `andThen` assertEqual "a path" (Right (Cli.CmdEval (Cli.TargetFile "./dir"))) (parsed ["eval", "./dir"]),
+        assertEqual "build" (Right (Cli.CmdBuild (Cli.FromSource (Cli.TargetSearchPath "nixpkgs") (Just "hello")) (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "<nixpkgs>", "-A", "hello"])
+          `andThen` assertEqual "eval" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetSearchPath "nixpkgs/lib") Nothing))) (parsed ["eval", "<nixpkgs/lib>"])
+          `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetSearchPath "x") Nothing) Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust", "<x>"])
+          `andThen` assertEqual "two characters" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "<>") Nothing))) (parsed ["eval", "<>"])
+          `andThen` assertEqual "unclosed" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "<x") Nothing))) (parsed ["eval", "<x"])
+          `andThen` assertEqual "a path" (Right (Cli.CmdEval (Cli.FromSource (Cli.TargetFile "./dir") Nothing))) (parsed ["eval", "./dir"]),
       runTest "--arg and --argstr name a function's arguments before or after the target, a later one for a name replacing an earlier" $
         assertEqual "build" (Right (Map.fromList [("s", Cli.AutoArgString "hi"), ("x", Cli.AutoArgExpr "1")])) (autoArgsOf ["build", "--arg", "x", "1", "f.nix", "--argstr", "s", "hi"])
           `andThen` assertEqual "eval, after the file" (Right (Map.fromList [("x", Cli.AutoArgExpr "2")])) (autoArgsOf ["eval", "f.nix", "--arg", "x", "2"])

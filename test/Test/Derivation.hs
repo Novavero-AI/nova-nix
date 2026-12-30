@@ -1893,7 +1893,7 @@ testDevelopShell = do
       runTest "develop takes a target and build's target and store flags" $
         assertEqual
           "parsed"
-          (Right (Cli.CmdDevelop (Cli.TargetExpr "1") (Just "a.b") developDefaults))
+          (Right (Cli.CmdDevelop (Cli.FromSource (Cli.TargetExpr "1") (Just "a.b")) developDefaults))
           (Cli.optCommand <$> Cli.parseArgs ["develop", "--expr", "1", "-A", "a.b", "--store", "/s", "--no-sandbox", "--substituter", "u", "--arg", "x", "1"])
           `andThen` assertEqual "requires a target" (Left "develop requires a PATH, <NAME>, - or --expr EXPR") (Cli.optCommand <$> Cli.parseArgs ["develop"])
           `andThen` assertEqual "exec-wrapper" (Left "unknown develop flag: --exec-wrapper") (Cli.optCommand <$> Cli.parseArgs ["develop", "--exec-wrapper", "s=p", "--expr", "1"])
@@ -1942,10 +1942,10 @@ testDevelopShell = do
               held = either (const 0) Map.size (shellEnvironment matching "bash" given gcroot (readable Map.empty))
            in QC.property ((held == 3) == sameVariable matching first second),
       runTest "print-dev-env prints the script, or with --json the environment, and takes no develop flag" $
-        assertEqual "script" (Right (Cli.CmdPrintDevEnv (Cli.TargetFile "f.nix") Nothing Cli.DevEnvScript Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "f.nix"])
-          `andThen` assertEqual "json" (Right (Cli.CmdPrintDevEnv (Cli.TargetExpr "1") (Just "a") Cli.DevEnvJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--json", "--expr", "1", "-A", "a"])
-          `andThen` assertEqual "pretty" (Right (Cli.CmdPrintDevEnv (Cli.TargetExpr "1") Nothing Cli.DevEnvJson Cli.Indented)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--no-pretty", "--json", "--pretty", "--expr", "1"])
-          `andThen` assertEqual "no-pretty" (Right (Cli.CmdPrintDevEnv (Cli.TargetExpr "1") Nothing Cli.DevEnvScript Cli.Compact)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--expr", "1", "--pretty", "--no-pretty"])
+        assertEqual "script" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetFile "f.nix") Nothing) Cli.DevEnvScript Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "f.nix"])
+          `andThen` assertEqual "json" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") (Just "a")) Cli.DevEnvJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--json", "--expr", "1", "-A", "a"])
+          `andThen` assertEqual "pretty" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.DevEnvJson Cli.Indented)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--no-pretty", "--json", "--pretty", "--expr", "1"])
+          `andThen` assertEqual "no-pretty" (Right (Cli.CmdPrintDevEnv (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.DevEnvScript Cli.Compact)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--expr", "1", "--pretty", "--no-pretty"])
           `andThen` assertEqual "develop's pretty" (Left "unknown develop flag: --pretty") (Cli.optCommand <$> Cli.parseArgs ["develop", "--pretty", "--expr", "1"])
           `andThen` assertEqual "command" (Left "unknown print-dev-env flag: --command") (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--command", "true", "--expr", "1"])
           `andThen` assertEqual "develop's json" (Left "unknown develop flag: --json") (Cli.optCommand <$> Cli.parseArgs ["develop", "--json", "--expr", "1"])
@@ -1963,7 +1963,7 @@ testDevelopShell = do
     developDefaults = Cli.DevelopArgs Nothing Nothing CallerEnvironment Set.empty Set.empty Map.empty
     developed = developedWith (nameMatchingFor currentHost)
     developedWith matching args field = case Cli.optCommand <$> Cli.parseArgsMatching matching args of
-      Right (Cli.CmdDevelop _ _ given) -> Right (field given)
+      Right (Cli.CmdDevelop _ given) -> Right (field given)
       Right other -> Left (T.pack (show other))
       Left err -> Left (T.pack err)
     genFlagName = QC.listOf1 (QC.elements ['a', 'A', 'b', 'B', '\xe0', '\xc0'])

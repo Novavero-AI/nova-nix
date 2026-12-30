@@ -771,8 +771,8 @@ testDerivationShowArgs = do
   putStrLn "derivation-show-args"
   sequence
     [ runTest "derivation show takes a target, -A, and --recursive under both spellings" $
-        assertEqual "path" (Right (Cli.CmdDerivationShow (Cli.TargetFile "f.nix") Nothing Cli.TargetDerivation Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "f.nix"])
-          `andThen` assertEqual "expr" (Right (Cli.CmdDerivationShow (Cli.TargetExpr "1") (Just "a") Cli.DerivationClosure Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "-r", "--expr", "1", "-A", "a"])
+        assertEqual "path" (Right (Cli.CmdDerivationShow (Cli.FromSource (Cli.TargetFile "f.nix") Nothing) Cli.TargetDerivation Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "f.nix"])
+          `andThen` assertEqual "expr" (Right (Cli.CmdDerivationShow (Cli.FromSource (Cli.TargetExpr "1") (Just "a")) Cli.DerivationClosure Cli.IndentedOnTerminal)) (parsed ["derivation", "show", "-r", "--expr", "1", "-A", "a"])
           `andThen` assertEqual "long" (parsed ["derivation", "show", "-r", "f.nix"]) (parsed ["derivation", "show", "f.nix", "--recursive"]),
       runTest "the later of --pretty and --no-pretty sets the layout" $
         assertEqual "pretty last" (Right Cli.Indented) (layoutOf ["derivation", "show", "--no-pretty", "--pretty", "--expr", "1"])
@@ -805,5 +805,5 @@ testDerivationShowArgs = do
     purelyByDefault args = Cli.evaluatesPurelyByDefault <$> parsed args
     layoutOf args =
       parsed args >>= \case
-        Cli.CmdDerivationShow _ _ _ layout -> Right layout
+        Cli.CmdDerivationShow _ _ layout -> Right layout
         _ -> Left "not derivation show"
