@@ -1907,16 +1907,17 @@ class (MonadCData m) => MonadEval m where
   -- report, under no line of context, as upstream reports it; a failure
   -- given back is one upstream reports under the line naming the input.
   -- The tree's NAR is held to the pin, when there is one, before
-  -- anything is written; one that differs fails with the message the
-  -- given function makes of the digest it has.
+  -- anything is written; one that differs fails the evaluation, with the
+  -- status of a hash mismatch and the message the given function makes of
+  -- the digest it has.
   fetchArchiveToStore :: TarballUrl -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either FetchFailure Text)
 
   -- | The file a URL serves, added to the store under the name as its
   -- store path, as upstream's @fetchurl@ adds one.  The file's hash is
   -- held to the pin, when there is one, before anything is written; one
-  -- that differs fails with the message the given function makes of the
-  -- digest it has.  The session's download cache, when it has one,
-  -- answers for a download it holds a result of.
+  -- that differs fails the evaluation, as an archive's does.  The
+  -- session's download cache, when it has one, answers for a download it
+  -- holds a result of.
   fetchFileToStore :: Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either Text Text)
 
   -- | Report a message at a level, as upstream's evaluator logs one: a

@@ -1,0 +1,1 @@
+- **`builtins.fetchurl` and `builtins.fetchTarball` end the command with status 102 where the download is not what `sha256` pins.** The status was 1. A script can now tell a hash that is out of date from any other failure, as it can for a fixed-output build.
