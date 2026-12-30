@@ -1462,9 +1462,8 @@ runProgram run = do
 warnMessageBytes :: (MonadEval m) => ByteString -> m ()
 warnMessageBytes = logMessageAt LevelWarn . ("warning: " <>)
 
--- | What @builtins.pathExists@ asks of a path, decided from the
--- argument's spelling as upstream's @prim_pathExists@ decides it
--- (primops.cc at 2.24.9).
+-- | What is asked of a path that may not be there.  @builtins.pathExists@
+-- asks one of the first two, by its argument's spelling.
 data PathExistence
   = -- | Whether an entry is there: the ancestors are resolved and the
     -- final component is checked in place, so a symlink exists whatever
@@ -1474,6 +1473,11 @@ data PathExistence
     -- @/.@: every symlink is followed, the final one included
     -- (@SymlinkResolution::Full@), and a file answers false.
     ExistsAsDirectory
+  | -- | Whether an entry is there, asked of the path as it is: a symlink
+    -- above it is refused, as 'getFileType' refuses it.  So, in pure
+    -- evaluation, is a path below an object the store does not hold,
+    -- which is asked only where nothing is at the path.
+    ExistsInPlace
   deriving (Eq, Show)
 
 -- | A program a builtin runs ('foldProgramOutput').
@@ -1639,9 +1643,8 @@ class (MonadCData m) => MonadEval m where
   -- at.
   withCallFrame :: m a -> m a
 
-  -- | Whether something is at the path, as @builtins.pathExists@ asks
-  -- it; the query says how the final component is read.  A path the
-  -- policy refuses is absent.
+  -- | Whether something is at the path; the query says which links are
+  -- followed.  A path the policy refuses is absent.
   doesPathExist :: PathExistence -> Text -> m Bool
 
   -- | The path a search path entry's path names, as upstream's

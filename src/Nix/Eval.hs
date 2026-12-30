@@ -138,6 +138,9 @@ module Nix.Eval
     coerceToStorePath,
     decodedText,
 
+    -- * Reading a path
+    coerceToPath,
+
     -- * Platform
     currentSystemStr,
   )
@@ -3991,6 +3994,25 @@ coerceToPathWithContext label value =
   peelToStringOutPath AnyResult force applyCell value $ \_ -> \case
     VPath p -> pure (p, emptyContext)
     peeled -> coerceToStringAsPath label peeled
+
+-- | The path a value names, as every reader of a path takes its argument: a
+-- path is itself, and anything else is coerced to a string, which must
+-- spell an absolute path.  A source that evaluation copied for the string is
+-- there to be read once this answers, where the session writes to its store.
+-- An output the string names is not built.
+coerceToPath :: (MonadEval m) => NixValue -> m Text
+coerceToPath value = do
+  (path, StringContext elements) <- coerceToPathWithContext "a path" value
+  realiseContext (StringContext (Set.filter isPlain elements)) >>= \case
+    -- Whether the path is there is for the caller to ask.
+    Left (PathNotValid _) -> pure path
+    Left refusal -> throwRefusal contextRefusalMessage refusal
+    Right () -> pure path
+  where
+    isPlain = \case
+      SCPlain _ -> True
+      SCDrvOutput _ _ -> False
+      SCAllOutputs _ -> False
 
 -- | The last case of 'coerceToPathWithContext': the value coerced to a
 -- string without a copy, which must spell an absolute path.

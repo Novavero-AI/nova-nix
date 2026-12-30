@@ -22,6 +22,8 @@ module Nix.Eval.IO
     EvalIO,
     runEvalIO,
     runEvalIOTraced,
+    failureRaised,
+    refusingImports,
 
     -- * Sessions
     SessionSettings (..),
@@ -206,6 +208,7 @@ import Nix.Eval.Policy
   ( AllowedPaths,
     EvalPolicy (..),
     ExprPath (..),
+    ImportFromDerivation (..),
     LinkRead (..),
     SymlinkResolution (..),
     WalkStop (..),
@@ -1624,11 +1627,14 @@ instance MonadEval EvalIO where
   -- it points at; a path that must be a directory is resolved fully and
   -- must stat as one.  A path below a directory that cannot be searched
   -- fails as the walk fails there.
-  doesPathExist query path = do
-    allowed <- pathAllowed (existenceResolution query) path
-    if allowed
-      then walkedPath (existenceResolution query) path >>= existsAs query
-      else pure False
+  doesPathExist query path = case query of
+    ExistsAsEntry -> resolved ResolveAncestors (fmap isJust . statWalked hostLstat)
+    ExistsAsDirectory -> resolved ResolveFull (walkedHolds Dir.doesDirectoryExist)
+    ExistsInPlace -> existsInPlace path
+    where
+      resolved mode holds = do
+        allowed <- pathAllowed mode path
+        if allowed then walkedPath mode path >>= holds else pure False
 
   resolveSearchPathEntry = resolveEntry CheckedEntry
 
@@ -2753,22 +2759,27 @@ refuseSymlinkedAncestor path = do
     open <- EvalIO (liftIO hostAncestorOpen)
     throwEvalError (symlinkedAncestorMessage open (physical parent) (physical link))
 
--- | How a 'PathExistence' query walks the path: a directory is demanded
--- through the final symlink, an entry is found in place.
-existenceResolution :: PathExistence -> SymlinkResolution
-existenceResolution ExistsAsDirectory = ResolveFull
-existenceResolution ExistsAsEntry = ResolveAncestors
-
--- | The stat a 'PathExistence' query ends in, of a path walked as the
--- query walks it ('existenceResolution'), upstream's @maybeLstat@ of it
--- (@prim_pathExists@ in primops.cc).  An entry is found in place by an
--- lstat of its own, the one prefix its walk has not asked about, which
--- fails as the walk's lstats fail ('statWalked').  A directory's walk
--- has asked about the path already, so what is left is whether a
--- directory is there.
-existsAs :: PathExistence -> BS.ByteString -> EvalIO Bool
-existsAs ExistsAsEntry = fmap isJust . statWalked hostLstat
-existsAs ExistsAsDirectory = walkedHolds Dir.doesDirectoryExist
+-- | Whether an entry is at a path, which is not resolved first.  As
+-- upstream has it, a path the policy refuses is not there, and pure
+-- evaluation, which reads through the store alone, may not look below an
+-- object the store does not hold.  That is asked here only where nothing is
+-- at the path.
+existsInPlace :: Text -> EvalIO Bool
+existsInPlace path = do
+  st <- EvalIO ask
+  allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
+  let policy = esPolicy st
+      located = locatedPath st path
+  if pathsRestricted policy && not (isAllowedPath allowed located)
+    then pure False
+    else do
+      refuseSymlinkedAncestor path
+      present <- isJust <$> statWalked hostLstat (TE.encodeUtf8 located)
+      when (epPureEval policy && not present) $
+        for_ (SP.parseStorePathPrefix SP.defaultStoreDir located) $ \object -> do
+          held <- storePathHeld object
+          unless held $ throwEvalError ("path '" <> canonicalStorePathText object <> "' is not a valid store path")
+      pure present
 
 -- | Upstream's @coerceToPath@ refusal of a relative string.  The builtins
 -- refuse one before it gets here; the gate repeats the refusal because
@@ -3637,6 +3648,20 @@ runEvalIOTraced st (EvalIO action) = do
       | Just (NixEvalError _ failure _) <- fromException err -> pure (Left failure)
       | Just (NixAbortError failure _ _) <- fromException err -> pure (Left failure)
       | otherwise -> pure (Left (untracedFailure (exceptionMessage err)))
+
+-- | The failure an action raises, for a caller that reports it and goes on
+-- evaluating.
+failureRaised :: EvalIO Void -> EvalIO EvalFailure
+failureRaised action = EvalIO $ do
+  st <- ask
+  either id absurd <$> liftIO (runEvalIOTraced st action)
+
+-- | Run an action with import from derivation refused, as
+-- @allow-import-from-derivation = false@ refuses it.
+refusingImports :: EvalIO a -> EvalIO a
+refusingImports (EvalIO action) = EvalIO (local refused action)
+  where
+    refused st = st {esPolicy = (esPolicy st) {epImportFromDerivation = RefuseImportFromDerivation}}
 
 -- ---------------------------------------------------------------------------
 -- Downloads
