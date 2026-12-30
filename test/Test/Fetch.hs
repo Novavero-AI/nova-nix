@@ -17,7 +17,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Functor ((<&>))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, listToMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -31,9 +31,9 @@ import Nix.Eval.Policy (EvalPolicy (..), ForgeArchives (..), PathRules (..), unr
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputLocked, inputToUrlString, isLegalRefName)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputLocked, inputRelativePath, inputToUrlString, isLegalRefName)
 import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), decodeQuery, fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentDecode, percentEncode, renderUrl, runChecked, urlPathToPath)
-import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
+import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, inputFlakeRefFromAttrs, parseFlakeRef, parseFlakeRefWithFragment, parseInputFlakeRef)
 import Nix.Flake.Registry (Registries, RegistryEntry (..), RegistryKind (..), RegistrySource (..), RegistryUse (..), globalRegistrySource, lookupInRegistries, readRegistry, registryEntry, showInput)
 import Nix.HostPath (hostPathFromBytes)
 import Test.Harness (andThen, assertEqual, assertEval, assertEvalError, evalNixIOIn, evalNixIOStoreDir, quickCheckPasses, runTest, runTestM, testBaseDir, testLogger, testSessionStore)
@@ -375,6 +375,37 @@ testFlakeRefs = do
           "read"
           (Right (Map.fromList [("type", AttrString "path"), ("path", AttrString "/foo/bar"), ("rev", AttrString aRev), ("revCount", AttrInt 123)], "path:/foo/bar?rev=" <> aRev <> "&revCount=123"))
           (readRef ("/foo/bar?revCount=123&rev=" <> aRev)),
+      runTest "a relative path is no reference, but an input a flake gives keeps one as it is" $
+        assertEqual
+          "read"
+          [Left "flake reference '../b?dir=c' is not an absolute path", Right (strings [("type", "path"), ("path", "../b"), ("dir", "c")])]
+          [fst (runChecked (flakeRefAttrs <$> parse flakesOn RequireTree "../b?dir=c")) | parse <- [parseFlakeRef, parseInputFlakeRef]],
+      runTest "on Windows a flake gives an input a path on a drive, or one relative to itself, and no other" $
+        assertEqual
+          "read"
+          [ Right (AttrString "/src/dep", False),
+            Right (AttrString "/src/dep", False),
+            Right (AttrString "/src/dep", False),
+            Right (AttrString "C:/dep", False),
+            Right (AttrString "C:/dep", False),
+            Right (AttrString "./sub", True),
+            Right (AttrString "sub", True),
+            Left "path \"C:sub\" is relative to drive C:, and an input's path must be absolute or relative to the flake",
+            Left "path \"C:sub\" is relative to drive C:, and an input's path must be absolute or relative to the flake",
+            Left "\"\\\\server\\share\\x\" names a network share or a device, and a flake's path must be on a drive",
+            Left "\"//server/share/x\" names a network share or a device, and a flake's path must be on a drive",
+            Left "\"//server/share/x\" names a network share or a device, and a flake's path must be on a drive"
+          ]
+          (map (windowsInput . reading) ["/src/dep", "\\src\\dep", "path:/src/dep", "C:\\dep", "path:C:/dep", ".\\sub", "path:sub", "C:sub", "path:C:sub", "\\\\server\\share\\x", "//server/share/x", "path:////server/share/x"]),
+      runTest "a path that a flake gives an input by its attributes is held to the same on Windows" $
+        assertEqual
+          "read"
+          [ Right (AttrString "/src/dep", False),
+            Right (AttrString "sub", True),
+            Left "path \"C:sub\" is relative to drive C:, and an input's path must be absolute or relative to the flake",
+            Left "\"\\\\server\\share\\x\" names a network share or a device, and a flake's path must be on a drive"
+          ]
+          (map (windowsInput . ofPath) ["/src/dep", "sub", "C:sub", "\\\\server\\share\\x"]),
       runTest "a path's subdirectory is its dir parameter" $
         assertEqual
           "read"
@@ -442,6 +473,14 @@ testFlakeRefs = do
     ]
   where
     rev = "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+    -- The path of an input that a flake gives, and whether it is relative.
+    windowsInput ref = do
+      input <- flakeInput <$> fst (runChecked ref)
+      path <- maybe (Left "no path") Right (Map.lookup "path" (inputAttrs input))
+      pure (path, isJust (inputRelativePath windows input))
+    reading = parseInputFlakeRef windows RequireTree
+    ofPath path = inputFlakeRefFromAttrs windows (strings [("type", "path"), ("path", path)])
+    windows = flakesOn {icPathRules = WindowsPaths}
     aRev = BC.replicate 40 'a'
     zeroSri = BC.replicate 43 'A' <> "%3D"
     missingFlakes = "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"

@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Flake.Ref` exports `parseInputFlakeRef`, which reads the reference a flake gives an input and keeps a relative path in it, `inputFlakeRefFromAttrs`, which reads one from attributes, `onDrive`, which refuses the path of a Windows network share, and `quotedPath`, which quotes a path for a message.

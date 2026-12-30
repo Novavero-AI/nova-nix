@@ -7,9 +7,10 @@
 --
 -- A string is read in upstream's order: first as a flake ID
 -- (@nixpkgs\/branch#attr@), then as a URL, then as a path; but on Windows
--- one that starts with a drive is a path at once ('refSpelling').  The path
--- form here is the one with no base directory, as @builtins.parseFlakeRef@
--- reads it, where a path must be absolute.  "Nix.Flake.Directory" reads a
+-- one that starts with a drive is a path at once ('refSpelling').  There is no
+-- directory here to read a relative path from: it is refused, as
+-- @builtins.parseFlakeRef@ refuses one, or kept as it is where a flake gives
+-- it for an input ('parseInputFlakeRef').  "Nix.Flake.Directory" reads a
 -- reference against a directory, as a command does.
 module Nix.Flake.Ref
   ( -- * References
@@ -18,7 +19,9 @@ module Nix.Flake.Ref
     -- * Reading and writing
     parseFlakeRefWithFragment,
     parseFlakeRef,
+    parseInputFlakeRef,
     flakeRefFromAttrs,
+    inputFlakeRefFromAttrs,
     flakeRefAttrs,
     flakeRefToString,
 
@@ -29,6 +32,10 @@ module Nix.Flake.Ref
     pathSpellingUrl,
     flakeRefFromUrl,
     dirParam,
+
+    -- * Paths a reference may have
+    onDrive,
+    quotedPath,
   )
 where
 
@@ -42,10 +49,12 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
+import Nix.ErrorText (escapedControls)
 import Nix.Eval.CanonPath (driveDesignatorLength)
 import Nix.Eval.Policy (PathRules (..), isDriveBytes)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeStrAttr)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputToUrlString)
+import Nix.Fetch.FileUrl (isNetworkPath)
+import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TreeRequirement (..), inputFromAttrs, inputFromUrl, inputToUrlString)
 import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), bytesToTextLossy, decodeQuery, emptyAuthority, isAbsoluteHostPath, parseUrl, pathToUrlPath, percentDecode, refuse, runChecked)
 
 -- | A flake reference: the input that fetches the flake's tree, and the
@@ -66,17 +75,48 @@ data FlakeRef = FlakeRef
 -- plain @file:@ URL names a tarball; a search path entry's may name a
 -- file ('AllowFile').
 parseFlakeRefWithFragment :: InputContext -> TreeRequirement -> ByteString -> Checked (FlakeRef, ByteString)
-parseFlakeRefWithFragment ctx tree ref =
-  refSpelling (icPathRules ctx) ref >>= \case
-    SpelledUrl url -> flakeRefFromUrl ctx tree url
+parseFlakeRefWithFragment = parseReference RefuseRelative
+
+-- | What a path that is not absolute is as a flake reference.
+data RelativePath
+  = -- | No reference: there is no directory to read it from.
+    RefuseRelative
+  | -- | A @path@ input that keeps it as it is, to be read from the
+    -- directory of the flake that names it.
+    KeepRelative
+  deriving (Eq)
+
+-- | 'parseFlakeRefWithFragment', given what a relative path is.
+parseReference :: RelativePath -> InputContext -> TreeRequirement -> ByteString -> Checked (FlakeRef, ByteString)
+parseReference relative ctx tree ref =
+  refSpelling rules ref >>= \case
+    SpelledUrl url -> do
+      -- As the URL spells it, since the path made of the segments has one
+      -- separator where the URL has two.
+      when (keeps && urlScheme url == "path") $ fromFlake rules (BC.intercalate "/" (urlPath url))
+      flakeRefFromUrl ctx tree url
     SpelledPath spelled
-      | isAbsoluteHostPath (icPathRules ctx) (spelledPath spelled) -> flakeRefFromUrl ctx tree (pathSpellingUrl (icPathRules ctx) spelled)
+      | isAbsoluteHostPath rules (spelledPath spelled) -> flakeRefFromUrl ctx tree (pathSpellingUrl rules spelled)
+      | keeps -> fromFlake rules (spelledPath spelled) *> flakeRefFromUrl ctx tree (pathSpellingUrl rules spelled) {urlAuthority = Nothing}
       | otherwise -> refuse ("flake reference '" <> bytesToTextLossy ref <> "' is not an absolute path")
+  where
+    rules = icPathRules ctx
+    keeps = relative == KeepRelative
 
 -- | Read a flake reference that has no fragment.
 parseFlakeRef :: InputContext -> TreeRequirement -> ByteString -> Checked FlakeRef
-parseFlakeRef ctx tree ref = do
-  (flakeRef, fragment) <- parseFlakeRefWithFragment ctx tree ref
+parseFlakeRef = parseWithoutFragment RefuseRelative
+
+-- | Read the reference a flake gives for an input of its own, which may
+-- be a relative path: a @path@ input whose path is relative, to be read
+-- from the flake's directory.
+parseInputFlakeRef :: InputContext -> TreeRequirement -> ByteString -> Checked FlakeRef
+parseInputFlakeRef = parseWithoutFragment KeepRelative
+
+-- | 'parseReference' of a reference that has no fragment.
+parseWithoutFragment :: RelativePath -> InputContext -> TreeRequirement -> ByteString -> Checked FlakeRef
+parseWithoutFragment relative ctx tree ref = do
+  (flakeRef, fragment) <- parseReference relative ctx tree ref
   if BS.null fragment
     then pure flakeRef
     else refuse ("unexpected fragment '" <> bytesToTextLossy fragment <> "' in flake reference '" <> bytesToTextLossy ref <> "'")
@@ -170,6 +210,30 @@ flakeIdParts ref = do
     fragmentChar c =
       isLetter c || isDigit c || c `elem` ("-._~" :: String) || c `elem` ("!$&'\"()*+,;=" :: String) || c `elem` (":@/? ^" :: String)
 
+-- | Refuse, on Windows, a path that a flake cannot give for an input: one that
+-- is not on a drive ('onDrive'), and one that names a drive and no root, as
+-- @C:sub@ does, since it starts at a directory of that drive that is not known
+-- here.
+fromFlake :: PathRules -> ByteString -> Checked ()
+fromFlake rules path = do
+  onDrive rules path
+  when (rules == WindowsPaths && isDriveBytes drive && not (isAbsoluteHostPath rules path)) $
+    refuse ("path " <> quotedPath path <> " is relative to drive " <> bytesToTextLossy drive <> ", and an input's path must be absolute or relative to the flake")
+  where
+    drive = BS.take driveDesignatorLength path
+
+-- | Refuse, on Windows, what starts as the path of a network share or a device
+-- does, with two separators.  With one of them lost it would name another
+-- place, on a drive.
+onDrive :: PathRules -> ByteString -> Checked ()
+onDrive rules path =
+  when (rules == WindowsPaths && isNetworkPath path) $
+    refuse (quotedPath path <> " names a network share or a device, and a flake's path must be on a drive")
+
+-- | A path as a message quotes one.
+quotedPath :: ByteString -> Text
+quotedPath path = "\"" <> escapedControls (bytesToTextLossy path) <> "\""
+
 -- | A flake reference from attributes, as upstream's @FlakeRef::fromAttrs@
 -- reads them: @dir@ the subdirectory, the rest the input's.
 flakeRefFromAttrs :: InputContext -> Attrs -> Checked FlakeRef
@@ -177,6 +241,17 @@ flakeRefFromAttrs ctx attrs = do
   subdir <- maybeStrAttr dirKey attrs
   input <- inputFromAttrs ctx (Map.delete dirKey attrs)
   pure (FlakeRef input (fromMaybe BS.empty subdir))
+
+-- | 'flakeRefFromAttrs' for what a flake, or a lock file, gives for an input: a
+-- path is held to what a flake can give ('fromFlake'), as 'parseInputFlakeRef'
+-- holds one that is written as text.
+inputFlakeRefFromAttrs :: InputContext -> Attrs -> Checked FlakeRef
+inputFlakeRefFromAttrs ctx attrs = do
+  ref <- flakeRefFromAttrs ctx attrs
+  case flakeInput ref of
+    Input (Just SchemePath) given | Just (AttrString path) <- Map.lookup "path" given -> fromFlake (icPathRules ctx) path
+    _ -> pure ()
+  pure ref
 
 -- | A flake reference's attributes, the input's with @dir@ beside them
 -- for a subdirectory, an attribute the input has already keeping its

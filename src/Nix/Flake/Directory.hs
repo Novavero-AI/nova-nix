@@ -43,10 +43,9 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Nix.Eval.CanonPath (driveDesignatorLength)
 import Nix.Eval.Policy (PathRules (..), bytesComponents, isDriveBytes, joinUnder, lexicallyFrom, walkHostPath)
-import Nix.Fetch.FileUrl (isNetworkPath)
 import Nix.Fetch.Input (InputContext (..), TreeRequirement (..))
 import Nix.Fetch.Url (Checked, ParsedUrl (..), bytesToTextLossy, emptyAuthority, isAbsoluteHostPath, pathToUrlPath, refuse, runChecked, urlPathToPath)
-import Nix.Flake.Ref (FlakeRef, PathSpelling (..), RefSpelling (..), dirParam, flakeRefFromUrl, pathSpellingUrl, refSpelling)
+import Nix.Flake.Ref (FlakeRef, PathSpelling (..), RefSpelling (..), dirParam, flakeRefFromUrl, onDrive, pathSpellingUrl, quotedPath, refSpelling)
 
 -- ---------------------------------------------------------------------------
 -- Looking at a path
@@ -274,14 +273,6 @@ absoluteUnder rules directory path
       PosixPaths -> id
       WindowsPaths -> BC.map (\c -> if c == '\\' then '/' else c)
 
--- | Refuse, on Windows, what starts as the path of a network share or a device
--- does, with two separators.  With one of them lost it would name another
--- place, on a drive.
-onDrive :: PathRules -> ByteString -> Checked ()
-onDrive rules path =
-  when (rules == WindowsPaths && isNetworkPath path) $
-    refuse (quotedPath path <> " names a network share or a device, and a flake's path must be on a drive")
-
 -- | An absolute path's components with every symlink on the way followed,
 -- the last one too.  A name nothing has is kept, for the look at the path
 -- to refuse.
@@ -332,10 +323,6 @@ refuseLook path reason = throwError ("getting status of " <> quotedPath path <> 
 -- | Make a remark.
 remark :: (Monad m) => Remark -> Reading m ()
 remark said = lift (tell [said])
-
--- | A path as a message quotes one.
-quotedPath :: ByteString -> Text
-quotedPath path = "\"" <> bytesToTextLossy path <> "\""
 
 -- | 'quotedPath' of a path given by its components.
 shownPath :: PathRules -> [ByteString] -> Text
