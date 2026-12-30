@@ -260,7 +260,8 @@ describeStep = \case
   SetUpVolume work -> case work of
     PlainVolume -> "set up an APFS volume of its own for your store at /nix, which takes root"
     EncryptedVolume -> "set up an encrypted APFS volume of its own for your store at /nix, which takes root"
-    EncryptionAlone -> "encrypt nova-nix's volume, which takes root"
+    VolumeInPlace -> "have macOS mount nova-nix's volume at /nix, which takes root"
+    EncryptionInPlace -> "encrypt nova-nix's volume at /nix, which takes root"
   PlaceRelease version _ root -> "put " <> releaseName version <> " in " <> T.pack root
   WriteStartupLine (StartupFile path _ _) -> "have " <> T.pack path <> " put nova-nix and your profile on PATH"
 

@@ -1,0 +1,1 @@
+- **On macOS, `nova-nix self install` says what it does to a volume that is already there.** Its plan said it would set up a volume, also where it would only have macOS mount nova-nix's own at `/nix`.

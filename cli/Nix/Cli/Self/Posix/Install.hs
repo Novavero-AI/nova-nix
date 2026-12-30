@@ -192,7 +192,7 @@ lookStore say places = do
             Right [] -> lookFolder
             Right steps
               | placeUser common == rootUser -> pure (VolumeRefused (pure Volumes.rootAccountText))
-              | otherwise -> pure (VolumeToSetUp (Volumes.setUpWork facts steps))
+              | otherwise -> pure (VolumeToSetUp (Volumes.setUpWork steps))
   where
     common = placeCommon places
     rootUser = placeRootUser common
