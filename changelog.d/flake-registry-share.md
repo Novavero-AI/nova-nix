@@ -1,0 +1,1 @@
+- **On Windows the user's flake registry is read where it is on a share of a file server.** A search path entry such as `flake:nixpkgs` looked for it in a folder of the current drive, and took it for absent.

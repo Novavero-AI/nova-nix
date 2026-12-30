@@ -1,6 +1,6 @@
--- | Flake registries as upstream reads and consults them (registry.cc at
--- 2.36.0): where they are, what a registry file holds, and the input a
--- flake reference names once every registry has been consulted.
+-- | Flake registries as upstream reads and consults them: where they are,
+-- what a registry file holds, and the flake a reference names once the
+-- registries have been consulted.
 module Nix.Flake.Registry
   ( -- * Registries
     RegistryKind (..),
@@ -10,6 +10,8 @@ module Nix.Flake.Registry
     RegistryEntry (..),
     registryEntry,
     readRegistry,
+    registryFileVersion,
+    flakesMember,
 
     -- * Lookup
     RegistryUse (..),
@@ -22,6 +24,7 @@ where
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Int (Int32)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -104,16 +107,24 @@ registryEntry from to =
 dirAttr :: Text
 dirAttr = "dir"
 
+-- | The version of the registry files upstream reads and writes, the only
+-- one there is.
+registryFileVersion :: Int32
+registryFileVersion = 2
+
+-- | The member of a registry file that holds its entries.
+flakesMember :: Text
+flakesMember = "flakes"
+
 -- | A registry's entries from its file's bytes, with the warnings reading
--- them gave, as upstream's @Registry::read@ reads them through nlohmann's
--- JSON (registry.cc): the document's @version@ (@json.value("version", 0)@,
--- a number or a Boolean converted to a C @int@ as nlohmann converts one,
--- an integer wrapped to 32 bits) must be 2; its @flakes@, an array, an
--- object's members, a missing or null one none, or any other value read
--- as one entry, each map the input @from@'s attributes name
--- (@jsonToAttrs@) to the one @to@'s do, the @dir@ of @to@ set aside, and
--- @exact@ is a Boolean.  The entries read before a refusal are kept, as
--- upstream keeps them; nlohmann's refusals are warned of as
+-- them gave, as upstream reads them through nlohmann's JSON: the
+-- document's @version@ (a number or a Boolean converted to a C @int@ as
+-- nlohmann converts one, an integer wrapped to 32 bits, and 0 where there is
+-- none) must be 2; its @flakes@, an array, an object's members, a missing or
+-- null one none, or any other value read as one entry, each map the input
+-- @from@'s attributes name to the one @to@'s do, the @dir@ of @to@ set
+-- aside, and @exact@ is a Boolean.  The entries read before a refusal are
+-- kept, as upstream keeps them; nlohmann's refusals are warned of as
 -- @cannot parse@ and upstream's own as @cannot read@.  The registry is
 -- named in a warning as the caller gives it.
 readRegistry :: InputContext -> Text -> ByteString -> ([RegistryEntry], [Text])
@@ -121,8 +132,9 @@ readRegistry ctx shown bytes = case parseJsonBytes bytes of
   Left refusal -> ([], [cannotParse (refusalText refusal)])
   Right document -> case documentVersion document of
     Left typeError -> ([], [cannotParse typeError])
-    Right 2 -> readEntries [] (entriesOf (member "flakes" document))
-    Right version -> ([], [cannotRead ("flake registry '" <> shown <> "' has unsupported version " <> T.pack (show version))])
+    Right version
+      | version == registryFileVersion -> readEntries [] (entriesOf (member flakesMember document))
+      | otherwise -> ([], [cannotRead ("flake registry '" <> shown <> "' has unsupported version " <> T.pack (show version))])
   where
     cannotParse reason = "cannot parse flake registry '" <> shown <> "': " <> reason
     cannotRead reason = "cannot read flake registry '" <> shown <> "': error: " <> reason
