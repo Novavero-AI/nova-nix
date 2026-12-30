@@ -1,0 +1,2 @@
+- **`nova-nix flake prefetch-inputs` fetches the inputs of a flake.** Every input that the lock file names is put into the store. One that cannot be fetched is reported and the others are fetched all the same, and the status is then 1.
+- **Library API:** `Nix.Flake.Archive` exports `fetchingLine`.

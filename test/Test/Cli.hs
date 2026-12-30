@@ -5467,6 +5467,7 @@ cliOperands name flagName = case name of
   Ref.FlakeMetadataCommand -> []
   Ref.FlakeInfoCommand -> []
   Ref.FlakePrefetchCommand -> []
+  Ref.FlakePrefetchInputsCommand -> []
   Ref.FlakeArchiveCommand -> []
   Ref.FlakeCloneCommand -> []
   Ref.FlakeInitCommand -> []
@@ -5521,6 +5522,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.FlakeMetadataCommand, Cli.CmdFlake (FlakeMetadata _ _)) -> True
   (Ref.FlakeInfoCommand, Cli.CmdFlake (FlakeInfo _ _)) -> True
   (Ref.FlakePrefetchCommand, Cli.CmdFlake (FlakePrefetch _ _)) -> True
+  (Ref.FlakePrefetchInputsCommand, Cli.CmdFlake (FlakePrefetchInputs _)) -> True
   (Ref.FlakeArchiveCommand, Cli.CmdFlake (FlakeArchive _ _)) -> True
   (Ref.FlakeCloneCommand, Cli.CmdFlake (FlakeClone _ _)) -> True
   (Ref.FlakeInitCommand, Cli.CmdFlake (FlakeInit _)) -> True

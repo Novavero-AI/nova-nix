@@ -1,6 +1,6 @@
 -- | What the commands that put a flake's trees in the store say of them:
--- @flake prefetch@ of one tree, and @flake archive@ of a flake with every
--- tree its lock file names.
+-- @flake prefetch@ of one tree, @flake prefetch-inputs@ of every tree a
+-- flake's lock file names, and @flake archive@ of those with the flake's own.
 module Nix.Flake.Archive
   ( -- * One tree
     prefetchLine,
@@ -8,6 +8,7 @@ module Nix.Flake.Archive
 
     -- * A flake and its inputs
     inputsWithTrees,
+    fetchingLine,
     lockedStorePath,
     archiveJson,
   )
@@ -81,6 +82,11 @@ treeHash = TE.decodeUtf8Lenient . narHashText . fetchedNarHash
 -- inputs are here.
 inputsWithTrees :: InputContext -> LockFile -> Map NodeKey (LockedNode NodeKey)
 inputsWithTrees ctx = Map.filter (isNothing . inputRelativePath ctx . flakeInput . nodeLocked) . lockNodes
+
+-- | The line @flake prefetch-inputs@ prints of an input before it fetches it,
+-- given the input's locked reference.
+fetchingLine :: InputContext -> FlakeRef -> Checked Text
+fetchingLine ctx ref = (\url -> "fetching '" <> bytesToTextLossy url <> "'...") <$> flakeRefToString ctx ref
 
 -- | The store path of the tree a locked reference names, worked out from its
 -- NAR hash.  A reference with none is refused, as only a fetch can tell.

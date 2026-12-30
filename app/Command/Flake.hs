@@ -9,6 +9,7 @@ import Command.FlakeCheck (checkFlakeOutputs)
 import Command.FlakeClone (cloneFlake)
 import Command.FlakeMetadata (showFlakeMetadata)
 import Command.FlakePrefetch (prefetchFlake)
+import Command.FlakePrefetchInputs (prefetchFlakeInputs)
 import Command.FlakeShow (showFlakeOutputs)
 import Command.FlakeTemplate (TemplateTarget (..), makeFromTemplate)
 import Command.Locking (LockOptions, lockFlakeWith, readLockFlags, readWholeFlake, updating)
@@ -43,6 +44,7 @@ flakeCommand config opts assigned chosenStore openings dataDir command = do
       logWarning logger "'nix flake info' is a deprecated alias for 'nix flake metadata'"
       metadata options given flags
     FlakePrefetch given flags -> reading given $ \named store -> prefetchFlake config opts store openings dataDir flags named
+    FlakePrefetchInputs given -> reading given $ \named store -> prefetchFlakeInputs config opts store openings dataDir options named
     FlakeArchive given flags -> reading given $ \named store -> archiveFlake config opts store openings dataDir options flags named
     FlakeClone given to -> reading given $ \named store -> cloneFlake config opts store openings dataDir to named
     FlakeInit template -> makeFromTemplate config opts chosenStore openings dataDir WorkingDirectory template

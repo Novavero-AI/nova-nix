@@ -734,6 +734,9 @@ count first.
 this machine. Upstream stops at the second of them, with a part of the tree
 written.
 
+`flake prefetch-inputs` fetches one input after another. Upstream fetches several
+at once, and names them in no fixed order.
+
 ### Making a flake from a template
 
 A template is someone else's tree, written among your files, so `flake init` and
@@ -765,8 +768,7 @@ say how a flake is locked, as they lock none for you.
 
 ### What nova-nix does not implement
 
-- `nix flake prefetch-inputs` and `nix flake archive --to`, `nix-shell` and
-  `nix-env`, and `nix profile upgrade`.
+- `nix flake archive --to`, `nix-shell` and `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).
