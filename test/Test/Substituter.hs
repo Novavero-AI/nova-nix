@@ -539,6 +539,30 @@ testSubstituter = do
             | not ("hash mismatch" `T.isInfixOf` err) -> Fail ("unexpected failure: " <> err)
             | survived -> Fail "tree survived a digest mismatch"
             | otherwise -> Pass,
+      -- The file added while the archive is read stands for whatever a
+      -- filesystem makes of a tree that the NAR does not say.
+      runTestM "materialize refuses and removes a tree that is not on disk what the NAR says" $ do
+        tmpBase <- getTemporaryDirectory
+        let tmpStore = tmpBase </> "nova-nix-test-materialize-on-disk"
+        forceRemoveIfExists tmpStore
+        createDirectoryIfMissing True tmpStore
+        store <- openStore testLogger (StoreDir tmpStore)
+        let sp = StorePath sampleHash "stream"
+            destPath = storePathToFilePath (StoreDir tmpStore) sp
+        source <- chunkReader (streamChunks 7 streamTestNar)
+        let adding = do
+              unpacking <- doesDirectoryExist destPath
+              when unpacking (BS.writeFile (destPath </> "added") "in no NAR")
+              source
+        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) streamTestDigest [] Nothing Set.empty adding
+        survived <- doesDirectoryExist destPath
+        closeStore store
+        forceRemoveIfExists tmpStore
+        pure $
+          assertEqual
+            "the refusal, and whether the tree is left"
+            (Left ("unpacked tree does not reproduce the declared NAR hash at " <> T.pack destPath), False)
+            (either (Left . Subst.attemptFailureMessage) (Right . prNarHash) result, survived),
       runTestM "materialize removes the tree on a truncated stream" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-materialize-trunc"
@@ -1617,6 +1641,27 @@ testSubstituterRetry = do
                             "registered"
                             (Substituted [] Realise.Fetched True True (Just (either (const Nothing) Just (parseContentAddress (narAddressIn "sha256")))))
                             result,
+              -- No key vouches for such a narinfo, only its address, so the
+              -- NAR the cache serves is held to that address.
+              runTestM "an unsigned narinfo whose content address makes its path is refused when the NAR served is another's, in upstream's words" $
+                let stated = fromMaybe BS.empty (rawHashWithAlgo "sha256" "another NAR")
+                    spelled digest = "sha256:" <> Nix32.encode digest
+                 in case makeSourcePath "retry" stated Set.empty of
+                      Left err -> pure (Fail (T.pack (show err)))
+                      Right target ->
+                        let addressed = (statingAddress ("fixed:r:" <> spelled stated)) {NarInfo.niStorePath = storePathToText defaultStoreDir target}
+                            refusal dir =
+                              "ca hash mismatch importing path '"
+                                <> storePathToText dir target
+                                <> "';\n  specified: "
+                                <> spelled stated
+                                <> "\n  got:       "
+                                <> spelled (narDigestIn "sha256")
+                         in substitutedAs "another-tree-unsigned" trustingCache target (renderedNarInfo addressed) $ \dir result ->
+                              assertEqual
+                                "refused, nothing registered"
+                                (Substituted [(LevelError, "error: " <> T.replace "\n" "\n       " (refusal dir))] undelivered False False Nothing)
+                                result,
               -- Upstream decides trust outside the try that makes a failed
               -- narinfo query its cache's, so these end the query under
               -- every fallback, in their own words, which name no cache, and
@@ -2366,7 +2411,7 @@ testSubstituterRetry = do
     undelivered = Realise.NotFetched Realise.DeliveryFailed
     -- Substitute a path as a build does, in a store of its own, from a
     -- cache serving the narinfo given for it and the fixture's NAR, and
-    -- judge what came of it.
+    -- judge what came of it, given the store's directory.
     substitutedAs label cache target narInfoBytes judge =
       withBinaryCache (routeAt target (const (Send (httpResponse "200 OK" narInfoBytes))) (const (Send (httpResponse "200 OK" nar)))) $ \base _ -> do
         tmpBase <- getTemporaryDirectory
@@ -2387,7 +2432,7 @@ testSubstituterRetry = do
                 onDisk <- Dir.doesPathExist (storePathToFilePath storeDir target)
                 recorded <- queryPathInfo (stDB store) target
                 said <- readIORef logged
-                pure (judge base (Substituted said outcome valid onDisk (piContentAddress <$> recorded)))
+                pure (judge storeDir (Substituted said outcome valid onDisk (piContentAddress <$> recorded)))
     -- A narinfo signed by 'sigTestKeyText' and rendered, with the public
     -- key that verifies it.
     signedNarInfoFor info = do
