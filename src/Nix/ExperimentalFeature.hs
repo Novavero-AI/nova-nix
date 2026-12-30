@@ -37,12 +37,12 @@ module Nix.ExperimentalFeature
 where
 
 import Data.ByteString (ByteString)
-import qualified Data.ByteString.Char8 as BC
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Nix.Tokens (tokens)
 
 -- | A feature upstream knows, by its name.  The constructor is not
 -- exported: a feature is one of 'knownFeatureNames'.
@@ -147,8 +147,7 @@ featureSetWarnings = fsWarnings
 parseFeatures :: ByteString -> FeatureSet
 parseFeatures value = foldr add noFeatures (Set.toAscList names)
   where
-    names = Set.fromList (filter (not . BC.null) (BC.splitWith (`elem` separators) value))
-    separators = " \t\n\r" :: String
+    names = Set.fromList (tokens value)
     add raw (FeatureSet features warnings)
       | name `Set.member` knownFeatureNames = FeatureSet (Set.insert (ExperimentalFeature name) features) warnings
       | name == stabilizedUrlLiterals =

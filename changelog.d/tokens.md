@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Config`'s `configTokens` and `trimConfigSpace` are `tokens` and `trimSeparators` of the new `Nix.Tokens`, the one splitter of a list written as a string. `Nix.Daemon.Protocol` exports `featureExchangeSince`.

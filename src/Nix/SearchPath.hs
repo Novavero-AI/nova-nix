@@ -23,7 +23,7 @@
 --    set.
 --
 -- The entries are bytes, as upstream's are: a setting's value is cut
--- into entries at whitespace ('Nix.Config.configTokens'), and @NIX_PATH@
+-- into entries at whitespace ('Nix.Tokens.tokens'), and @NIX_PATH@
 -- at its colons and, on POSIX, at whitespace ('Nix.Builtins.splitNixPath').
 -- 'lookupPathEntries' assembles them from their sources and the
 -- evaluation's policy and does nothing else; reading the sources is the
@@ -56,12 +56,12 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Nix.Builtins (splitNixPath)
-import Nix.Config (configTokens)
 import Nix.Eval.Policy (EvalPolicy (..))
 import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathBytes)
 import Nix.Profile.Generation (ProfileLinkPlace, readDefaultExpressionDirectory)
 import Nix.StateDir (readSystemStateDirectory)
+import Nix.Tokens (tokens)
 import qualified System.Directory.OsPath as OsDir
 import System.OsPath (OsPath, (</>))
 
@@ -127,8 +127,8 @@ nixPathSetting :: Host -> [ByteString] -> Maybe ByteString -> [NixPathFlag ByteS
 nixPathSetting host configured variable = foldl' applyFlag (maybe configured (splitNixPath host) variable)
   where
     applyFlag entries flag = case flag of
-      SetNixPath value -> configTokens value
-      ExtendNixPath value -> entries ++ configTokens value
+      SetNixPath value -> tokens value
+      ExtendNixPath value -> entries ++ tokens value
 
 -- ---------------------------------------------------------------------------
 -- The default entries

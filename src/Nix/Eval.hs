@@ -304,6 +304,7 @@ import Nix.Parser (InternedNames (..), ParsedSource)
 import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
+import Nix.Tokens (tokens)
 import Nix.Toml (TOMLValue (..), parseTOML)
 import Nix.Version (compareVersions, isVersionAlpha)
 import qualified NovaCache.Base32 as Nix32
@@ -6433,7 +6434,7 @@ readEnvEntry drvName role _ thunk fields = do
     BuilderEntry -> pure entered {dfBuilder = Just bytes}
     SystemEntry -> pure entered {dfSystem = Just bytes}
     OutputsEntry -> do
-      outputs <- checkedOutputs =<< traverse (decodedText "derivation") (outputTokens bytes)
+      outputs <- checkedOutputs =<< traverse (decodedText "derivation") (tokens bytes)
       pure entered {dfOutputs = outputs}
     FixedOutputEntry field -> withFixedOutputField drvName field bytes entered
     PlainEntry -> pure entered
@@ -6513,14 +6514,6 @@ checkedOutputs names = do
       | Set.member outName seen = throwEvalError ("duplicate derivation output '" <> outName <> "'")
       | outName == "drvPath" = throwEvalError "invalid derivation output name 'drvPath'"
       | otherwise = pure (Set.insert outName seen)
-
--- | The output names an environment's @outputs@ entry holds: its bytes
--- split at the separators of upstream's @tokenizeString@ (util.hh at
--- 2.24.9, strings.hh at 2.36.0), empty pieces dropped.
-outputTokens :: BS.ByteString -> [BS.ByteString]
-outputTokens = filter (not . BS.null) . BS.splitWith (`BS.elem` tokenSeparators)
-  where
-    tokenSeparators = BC.pack " \t\n\r"
 
 -- | How a derivation hands its attributes to the builder.
 data AttrPassing

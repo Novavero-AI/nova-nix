@@ -238,6 +238,7 @@ library
     Nix.StateDir
     Nix.Substituter
     Nix.Suggestion
+    Nix.Tokens
     Nix.Toml
     Nix.Trust
     Nix.Trust.Fetch

@@ -33,7 +33,6 @@ where
 
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -42,6 +41,7 @@ import Nix.Derivation (Derivation (..))
 import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
 import Nix.Json (Json (..), expectJson, parseJsonBytes, refusalText)
 import Nix.Store.Path (StorePath, defaultStoreDir, storePathBasename, storePathToText)
+import Nix.Tokens (tokens)
 
 -- ---------------------------------------------------------------------------
 -- A derivation's attributes
@@ -147,16 +147,12 @@ derivationStringAttr _ _ (AttrsInJson _) = Right Nothing
 
 -- | An attribute of the derivation at a @.drv@ path that is a set of
 -- strings: 'Nothing' when the derivation lacks the attribute.  In the
--- environment it is the variable's bytes split at spaces, tabs, carriage
--- returns and newlines, the separators upstream splits at, with no empty
--- token; in structured attributes it is a JSON array of strings, and
+-- environment it is the variable's 'tokens'; in structured attributes it is a JSON array of strings, and
 -- anything else there is upstream's refusal of the first value of the
 -- wrong type ('attributeRefusal').
 derivationStringsAttr :: StorePath -> Text -> DerivationAttrs -> Either Text (Maybe [ByteString])
 derivationStringsAttr _ name (AttrsInEnvironment env) =
-  Right (filter (not . BS.null) . BS.splitWith (`BS.elem` tokenSeparators) <$> Map.lookup name env)
-  where
-    tokenSeparators = " \t\n\r"
+  Right (tokens <$> Map.lookup name env)
 derivationStringsAttr drvPath name (AttrsInJson (JsonObject members)) =
   traverse (first (attributeRefusal drvPath . AttributeRefusal name) . strings) (Map.lookup name members)
   where

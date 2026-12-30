@@ -48,7 +48,6 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.Ptr (castPtr)
-import Nix.Config (configTokens, trimConfigSpace)
 import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, evaluated, listedBuiltins, readThunkValue, sessionNames)
 import Nix.Eval.AllocSite (EnvSite (EnvRoot), SetSite (SetRoot))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName, builtinNamed)
@@ -63,6 +62,7 @@ import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Host (Host (..), currentHost)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
+import Nix.Tokens (tokens, trimSeparators)
 
 -- | The initial environment: every name upstream's base environment binds
 -- under the policy ('rootScopeNames'), each holding the value @builtins@
@@ -468,7 +468,7 @@ isNixPathDownload path =
 -- Upstream then joins the entries with spaces and cuts that at
 -- whitespace to fill the @nix-path@ setting, so no entry it takes from
 -- @NIX_PATH@ is empty or holds whitespace.  On POSIX each entry
--- is cut so here ('configTokens'): @a::b@ is @a@ and @b@, @::x@ is @x@,
+-- is cut so here ('tokens'): @a::b@ is @a@ and @b@, @::x@ is @x@,
 -- @a:@ is @a@, @a=\/x @ is @a=\/x@, a @NIX_PATH@ of one space gives no
 -- entry, and @a=\/x y@ is @a=\/x@ and @y@.  On Windows an entry is only
 -- trimmed of the whitespace around it, and dropped when nothing is left,
@@ -483,8 +483,8 @@ splitNixPath :: Host -> ByteString -> [ByteString]
 splitNixPath host = cut . go
   where
     cut = case host of
-      PosixHost -> concatMap configTokens
-      WindowsHost -> filter (not . BS.null) . map trimConfigSpace
+      PosixHost -> concatMap tokens
+      WindowsHost -> filter (not . BS.null) . map trimSeparators
     go remaining
       | BS.null remaining = []
       | otherwise =

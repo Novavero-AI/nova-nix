@@ -27,12 +27,13 @@ import Data.Maybe (mapMaybe)
 import qualified Data.Text as T
 import Nix.Builtins (isNixPathDownload, splitNixPath)
 import qualified Nix.Cli.Args as Cli
-import Nix.Config (ConfigAssignment (..), NixConfig (..), configTokens, defaultNixConfig, resolveConfig)
+import Nix.Config (ConfigAssignment (..), NixConfig (..), defaultNixConfig, resolveConfig)
 import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathBytes)
 import Nix.SearchPath (DefaultEntry (..), LookupPathSources (..), NixPathFlag (..), defaultEntries, existingDefaultEntries, hostDefaultEntries, lookupPathEntries, nixPathSetting, rootChannelsDirectory, usesDefaultEntries)
 import Nix.StateDir (absoluteStateDirectory)
+import Nix.Tokens (tokens, trimSeparators)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Exit (ExitCode (..))
@@ -158,7 +159,16 @@ testSearchPath = do
           `andThen` assertEqual "extend then set" ["q"] (nixPathSetting PosixHost ["a"] (Just "x") [ExtendNixPath "p", SetNixPath "q"]),
       runTestM "a --nix-path leaves nothing of what came before it" . checked $
         QC.forAll ((,,,,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genWord <*> genVariable <*> QC.listOf genFlag <*> genValue) $ \(host, configured, variable, flags, value) ->
-          nixPathSetting host configured variable (flags ++ [SetNixPath value]) QC.=== configTokens value,
+          nixPathSetting host configured variable (flags ++ [SetNixPath value]) QC.=== tokens value,
+      runTestM "a list's words come back from any separators between them, and a value loses only those around it" . checked $
+        let word = BS.pack <$> QC.listOf1 (QC.arbitrary `QC.suchThat` (`BS.notElem` " \t\n\r"))
+            gap = BS8.pack <$> QC.listOf1 (QC.elements " \t\n\r")
+            around = QC.oneof [pure "", gap]
+         in QC.forAll ((,,,) <$> around <*> word <*> QC.listOf ((,) <$> gap <*> word) <*> around) $ \(before, first, others, after) ->
+              let inner = BS.concat (first : concatMap (\(between, next) -> [between, next]) others)
+               in (tokens (before <> inner <> after), trimSeparators (before <> inner <> after)) QC.=== (first : map snd others, inner),
+      runTest "a form feed, a vertical tab and a non-ASCII space separate no words" $
+        assertEqual "one word" ["a\fb\vc\xA0\&d"] (tokens "a\fb\vc\xA0\&d"),
       runTestM "a set NIX_PATH makes the configuration's entries no difference" . checked $
         QC.forAll ((,,,,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genWord <*> QC.listOf genWord <*> (BS8.intercalate ":" <$> QC.listOf genWord) <*> QC.listOf genFlag) $ \(host, configured, other, variable, flags) ->
           nixPathSetting host configured (Just variable) flags QC.=== nixPathSetting host other (Just variable) flags,
