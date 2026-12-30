@@ -300,9 +300,9 @@ jobs:
         working-directory: assets
         run: sha256sum nova-nix-* gmp-* > SHA256SUMS
 
-      # Draft first: releases/latest/download is the installer's URL, and a
-      # published release with no assets attached yet 404s for every consumer
-      # that hits it in the window.
+      # Draft first: a release is the latest one from the moment it is
+      # published, and an install before its archives are attached finds none
+      # to download.
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
