@@ -92,6 +92,7 @@ module Nix.Eval
     fetchedTreeSet,
     MissingRevision (..),
     fetchGitTree,
+    workTreeChanges,
     heldPinnedPath,
     inputStep,
     inputAttr,
@@ -324,7 +325,7 @@ import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme
 import Nix.Fetch.Submodule (Submodule (..), commitSubmodules, isRelativeUrl, submoduleAttrs, submoduleUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
-import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
+import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeChanges (..), WorkTreeFiles, WorkTreeNode (..), WorkTreeSettings (..), blobAnswers, blobsHoldingCr, changedPaths, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Flake.Registry (RegistryUse (..))
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, hexToBytes, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
@@ -5437,7 +5438,7 @@ commitInPlace site ref pinned = do
 checkOutSubmodules :: (MonadEval m) => FetchGitArgs -> GitRemote -> GitSite -> m ()
 checkOutSubmodules args remote clone = do
   entries <- treeEntries <$> gitOutput clone ["ls-tree", "-r", "-z", "--full-tree", "HEAD"] ""
-  forM_ [teObject entry | entry <- entries, tePath entry == [".gitmodules"], isRegularFile (teMode entry)] $ \modules -> do
+  forM_ [teObject entry | entry <- entries, tePath entry == [gitModulesFile], isRegularFile (teMode entry)] $ \modules -> do
     -- Listed whole, since git gives a search that matches nothing and a file
     -- it cannot parse one exit code, and from standard input, since git does
     -- not know a byte order mark in what it reads as a blob.
@@ -5590,6 +5591,47 @@ workTreeIsDirty path = fst <$> (workTreeHead path >>= workTreeStatus path)
 -- files, so no filter program the configuration names runs.
 workTreeStatus :: (MonadEval m) => Text -> Maybe Text -> m (Bool, WorkTreeFiles)
 workTreeStatus path headRev = do
+  ComparedTree headTree entries states <- compareWorkTree path headRev
+  pure (indexDiffersFromHead headTree entries || any ((/= Unchanged) . snd) states, workTreeListing entries states)
+
+-- | What changed in the work tree at a path since its HEAD commit
+-- ('changedPaths'), each changed file read as it is on disk; or nothing for
+-- one whose @.gitmodules@ names a submodule, of whose files none of this
+-- tells.  Nothing is said of a tree that is dirty, which its fetch does.
+workTreeChanges :: (MonadEval m) => Text -> m (Maybe WorkTreeChanges)
+workTreeChanges path = do
+  submodules <- namesSubmodules
+  if submodules
+    then pure Nothing
+    else do
+      ComparedTree headTree entries states <- workTreeHead path >>= compareWorkTree path
+      let (changed, deleted) = changedPaths headTree entries states
+      files <- traverse onDisk (Map.fromSet id changed)
+      pure (Just (WorkTreeChanges files deleted))
+  where
+    -- git answers 1 where no key matches.
+    namesSubmodules =
+      workTreeNode path [gitModulesFile] >>= \case
+        NodeNone -> pure False
+        _ -> not . BS.null <$> gitOutputUnless [1] (workTreeSite path) ["config", "-z", "--file", TE.decodeUtf8Lenient gitModulesFile, "--get-regexp", "^submodule\\..*\\.path$"] ""
+    onDisk file =
+      workTreeNode path file >>= \case
+        NodeFile executable -> NAR.NarRegular executable <$> workTreeFile path file
+        NodeLink target -> pure (NAR.NarSymlink target)
+        NodeNone -> throwEvalError ("the file '" <> bytesToTextLossy (pathBytes file) <> "', which the index of the Git repository '" <> path <> "' has, is not there")
+
+-- | The file of a repository that names its submodules.
+gitModulesFile :: BS.ByteString
+gitModulesFile = ".gitmodules"
+
+-- | A work tree held against its HEAD commit: the commit's tree, if there is
+-- a commit, the index's entries, and how each stands against the files.
+data ComparedTree = ComparedTree !(Maybe [TreeEntry]) ![IndexEntry] ![(IndexEntry, EntryState)]
+
+-- | Hold the work tree at a path against its index, given its HEAD commit
+-- ('workTreeStatus').
+compareWorkTree :: (MonadEval m) => Text -> Maybe Text -> m ComparedTree
+compareWorkTree path headRev = do
   -- git answers 1 where no key matches, and the defaults stand.
   listedSettings <- gitOutputUnless [1] site ["config", "-z", "--get-regexp", "^core\\.(autocrlf|filemode|symlinks|eol|safecrlf)$"] ""
   settings <- either (throwOutside . ("Git repository '" <>) . ((path <> "': ") <>)) pure (workTreeSettings listedSettings)
@@ -5602,9 +5644,7 @@ workTreeStatus path headRev = do
       else pathAttributes <$> gitOutput site ["check-attr", "-z", "--stdin", "text", "crlf", "eol", "ident"] (BS.concat [pathBytes (iePath entry) <> "\0" | entry <- files])
   compared <- traverse (\entry -> (,) entry <$> compareIndexEntry path settings attributes entry) entries
   carriageReturns <- indexBlobsHoldingCr path (Set.toList (Set.fromList [object | (_, HangsOnIndexCr object _ _) <- compared]))
-  let states = [(entry, settledState carriageReturns outcome) | (entry, outcome) <- compared]
-      changed = any ((/= Unchanged) . snd) states
-  pure (indexDiffersFromHead headTree entries || changed, workTreeListing entries states)
+  pure (ComparedTree headTree entries [(entry, settledState carriageReturns outcome) | (entry, outcome) <- compared])
   where
     site = workTreeSite path
 

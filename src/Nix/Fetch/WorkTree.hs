@@ -40,6 +40,7 @@ module Nix.Fetch.WorkTree
     settledState,
     indexDiffersFromHead,
     WorkTreeChanges (..),
+    changedPaths,
     executablePaths,
     isGitlink,
     isRegularFile,
@@ -500,7 +501,12 @@ standsInForLink settings entry node = case node of
 -- does not hold, as the library drops a difference of one side whose
 -- entry it marks.
 indexDiffersFromHead :: Maybe [TreeEntry] -> [IndexEntry] -> Bool
-indexDiffersFromHead headTree entries = any unresolved entries || any differs (Set.toList paths)
+indexDiffersFromHead headTree entries = not (null (indexDifferences headTree entries))
+
+-- | The paths at which the index differs from the HEAD commit's tree
+-- ('indexDiffersFromHead'), each found as it is asked for.
+indexDifferences :: Maybe [TreeEntry] -> [IndexEntry] -> [[ByteString]]
+indexDifferences headTree entries = map iePath (filter unresolved entries) ++ filter differs (Set.toList paths)
   where
     unresolved entry = ieStage entry /= 0
     staged = Map.fromList [(iePath entry, entry) | entry <- entries, ieStage entry == 0]
@@ -521,6 +527,20 @@ data WorkTreeChanges = WorkTreeChanges
     wtcDeleted :: !(Set [ByteString])
   }
   deriving (Eq, Show)
+
+-- | The paths of the files that changed in a work tree or were added there,
+-- and of those that were deleted, as upstream's git library tells them for a
+-- status: given the HEAD commit's tree, the index's entries and how each
+-- stands against the work tree.  One the index no longer holds is deleted,
+-- though a file git does not track may still be there.  A submodule is
+-- neither.
+changedPaths :: Maybe [TreeEntry] -> [IndexEntry] -> [(IndexEntry, EntryState)] -> (Set [ByteString], Set [ByteString])
+changedPaths headTree entries compared = (Set.difference (Set.union staged (having (/= Unchanged))) deleted, deleted)
+  where
+    staged = Set.fromList (indexDifferences headTree entries)
+    held = Set.fromList (map iePath entries)
+    deleted = Set.union (Set.difference staged held) (having (== Gone))
+    having state = Set.fromList [iePath entry | (entry, found) <- compared, state found, not (isGitlink (ieMode entry))]
 
 -- | The paths of the entries git records as executable files, where the
 -- executable bit lives on a platform whose files carry none.
