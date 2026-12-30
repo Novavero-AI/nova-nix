@@ -22,7 +22,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Nix.Eval (MonadEval (..), NixValue, inputStep)
-import Nix.Eval.Types (bytesToTextLossy, warnMessage)
+import Nix.Eval.Types (bytesToTextLossy, throwOutside, warnMessage)
 import Nix.Fetch.Input (InputContext, finalInput)
 import Nix.Flake.Call (callFlake, withoutRevision)
 import Nix.Flake.File (FlakeFile (..))
@@ -94,7 +94,7 @@ evaluationSources ctx registries =
         direct <- throughRegistries registries ref
         (\location -> (lockedAt ref location, location)) <$> fetchSource direct {flakeSubdir = flakeSubdir ref},
       srcWarn = warnMessage,
-      srcRefuse = throwEvalError,
+      srcRefuse = throwOutside,
       srcWithin = \given -> handleEvalFailure (\raise -> foldr addErrorTrace raise given)
     }
   where

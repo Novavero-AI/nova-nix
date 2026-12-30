@@ -21,7 +21,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.ErrorText (escapedControls)
 import Nix.Eval.Policy (LinkRead, bytesComponents, directoryExpression, hostPathRules)
 import Nix.Eval.TreePath (PathRefusal (..), SourceTree (..), TreeLinks (..), TreePath, TreeWalk (..), importName, shownTreePath, treePathFrom, treePathValue, treeRoot, walkTree)
-import Nix.Eval.Types (FoundFile (..), MonadEval (..), PathExistence (..))
+import Nix.Eval.Types (FoundFile (..), MonadEval (..), PathExistence (..), throwOutside)
 
 -- | Where the file at a path of a source tree is ('walkTree'): the path is
 -- one with no link on the way, so that it is read in the tree by whatever
@@ -53,7 +53,7 @@ treeImport tree path = do
     inDirectory named = do
       found <- treeFile FollowLinks tree named
       directory <- isDirectory found
-      if directory then throwEvalError ("file '" <> shownTreePath tree found <> "' is not a regular file") else pure (TreeImport named found)
+      if directory then throwOutside ("file '" <> shownTreePath tree found <> "' is not a regular file") else pure (TreeImport named found)
 
 -- | A file of a source tree as an evaluator imports it.
 foundFile :: SourceTree -> TreeImport -> FoundFile
@@ -73,17 +73,17 @@ arrived tree path = \case
   LeadsTo found -> pure found
   LeadsNowhere -> refused path "' leads to no place in its source tree"
   MeetsLink link
-    | link == treeRoot -> throwEvalError ("file '" <> stShown tree <> "' is a symlink")
+    | link == treeRoot -> throwOutside ("file '" <> stShown tree <> "' is a symlink")
     | link == path -> refused link "' is a symlink"
     | otherwise -> refused link "' (or its ancestor) is a symlink"
-  EndlessLinks -> throwEvalError ("infinite symlink recursion in path '" <> shownTreePath tree path <> "'")
+  EndlessLinks -> throwOutside ("infinite symlink recursion in path '" <> shownTreePath tree path <> "'")
   where
-    refused at reason = throwEvalError ("path '" <> shownTreePath tree at <> reason)
+    refused at reason = throwOutside ("path '" <> shownTreePath tree at <> reason)
 
 -- | What a reading of a path in a source tree makes of its text, a refusal
 -- naming the text and the tree.
 pathOfTree :: (MonadEval m) => SourceTree -> (Text -> Either PathRefusal TreePath) -> Text -> m TreePath
-pathOfTree tree reading text = either (throwEvalError . refusal) pure (reading text)
+pathOfTree tree reading text = either (throwOutside . refusal) pure (reading text)
   where
     refusal = \case
       ClimbsOut -> "'" <> escapedControls text <> "' leads out of the source tree '" <> stShown tree <> "'"

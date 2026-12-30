@@ -19,7 +19,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Eval (EvalPolicy (..), MonadEval (..), NixValue (..), inputStep, noContextString, toStorePath)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.SourcePos (noPos, printPos)
-import Nix.Eval.Types (bytesToTextLossy, warnMessage)
+import Nix.Eval.Types (bytesToTextLossy, throwOutside, warnMessage)
 import Nix.ExperimentalFeature (flakesFeature, requireFeature)
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (Input (..), Scheme (..), TreeRequirement (..), inputLocked)
@@ -43,7 +43,7 @@ getFlake = \case
     locked <- inputStep (`inputLocked` flakeInput ref)
     when (pureEval && not locked) $ do
       at <- printPos noPos
-      throwEvalError ("cannot call 'getFlake' on unlocked flake reference '" <> bytesToTextLossy given <> "', at " <> at <> " (use --impure to override)")
+      throwOutside ("cannot call 'getFlake' on unlocked flake reference '" <> bytesToTextLossy given <> "', at " <> at <> " (use --impure to override)")
     inFetchedTree ref >>= maybe (referred ref) (uncurry flakeGiven)
   where
     referred ref = do
@@ -78,7 +78,7 @@ inFetchedTree ref = case (inputScheme (flakeInput ref), Map.lookup "path" (input
 openFlakeValue :: (MonadEval m) => Text -> OpenFlake -> m NixValue
 openFlakeValue asked flake = do
   policy <- evalPolicy
-  either throwEvalError pure (requireFeature flakesFeature (epExperimentalFeatures policy))
+  either throwOutside pure (requireFeature flakesFeature (epExperimentalFeatures policy))
   let unlocked = if epPureEval policy then RefuseUnlocked else LockUnlocked
       terms = LockTerms (registriesFor FlagsAndGlobal policy) (LockRequest Map.empty (TheseInputs Set.empty) unlocked) flakeLock usedOnly
   lockedFlake terms asked flake >>= callableValue

@@ -45,7 +45,7 @@ import Nix.Eval.Policy (hostPathRules)
 import Nix.Eval.RealiseContext (PendingOrigin (..))
 import Nix.Eval.TreeFile (TreeImport (..), foundFile, pathOfTree, treeFile, treeImport)
 import Nix.Eval.TreePath (SourceTree (..), TreeLinks (..), TreePath, belowDirectory, shownTreePath, treeDirectory, treePathFrom, treePathNames, treePathOf, treePathText, treePathValue)
-import Nix.Eval.Types (bytesToTextLossy, warnMessage)
+import Nix.Eval.Types (bytesToTextLossy, throwOutside, warnMessage)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
 import Nix.Fetch.Input (FetchedInput (..), Input (..), Scheme (..), finalInput, inputToUrlString, lockedInput)
 import Nix.Fetch.WorkTree (WorkTreeNode (..))
@@ -126,7 +126,7 @@ fetchFlake ref = do
   when changed warnLeftOut
   fetched <- inputTree input
   flake <- locatedIn ref fetched >>= openFlake
-  asked <- either throwEvalError pure (notAsked (fetchedInput fetched) (ffSelfAttrs (ofFile flake)))
+  asked <- either throwOutside pure (notAsked (fetchedInput fetched) (ffSelfAttrs (ofFile flake)))
   if Map.null asked
     then flake <$ holdUsedTree input fetched
     else do
@@ -200,7 +200,7 @@ shownReference ref = bytesToTextLossy <$> inputStep (`flakeRefToString` ref)
 -- below that path, which messages call by the reference given.
 flakeInStore :: (MonadEval m) => Text -> Text -> Text -> m OpenFlake
 flakeInStore named path subdir = do
-  store <- maybe (throwEvalError ("path '" <> path <> "' is not in the Nix store")) (either throwEvalError pure) (toStorePath path)
+  store <- maybe (throwOutside ("path '" <> path <> "' is not in the Nix store")) (either throwOutside pure) (toStorePath path)
   let root = storePathToText defaultStoreDir store
       tree = SourceTree root root
   above <- pathOfTree tree (treePathOf hostPathRules tree) path
@@ -229,7 +229,7 @@ openFlake :: (MonadEval m) => FlakeLocation -> m OpenFlake
 openFlake location = do
   file <- flakeFile source (TE.decodeUtf8Lenient flakeFileName) >>= treeImport tree
   exists <- doesPathExist ExistsAsEntry (treePathValue tree (tiFile file))
-  unless exists $ maybe (pure ("path '" <> shownTreePath tree (tiFile file) <> "' does not exist")) (untrackedFile (tiFile file)) (flWorkTree location) >>= throwEvalError
+  unless exists $ maybe (pure ("path '" <> shownTreePath tree (tiFile file) <> "' does not exist")) (untrackedFile (tiFile file)) (flWorkTree location) >>= throwOutside
   addErrorTrace ("while reading the flake.nix of '" <> fsReference source <> "'") . readingTree (stRoot tree) $
     OpenFlake location <$> (importWrittenSet (shownTreePath tree (tiNamed file)) (foundFile tree file) >>= readFlakeFile source)
   where

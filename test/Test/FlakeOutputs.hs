@@ -11,6 +11,7 @@ where
 import Control.Monad ((>=>))
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import qualified Data.List.NonEmpty as NE
@@ -26,6 +27,7 @@ import Nix.Eval.CallDepth (defaultMaxCallDepth, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (esCallDepth), SessionStore (..), allowEvalPath, evalBaseEnv, failureRaised, newEvalStateWith, refusingImports, renderEvalFailure, runEvalIOTraced, untracedFailure)
 import Nix.Eval.Policy (ImportFromDerivation (..))
+import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Flake.Check (CheckEffects (..), Checked (..), Verdict (..), checkOutputs, omittedSystemsWarning)
 import Nix.Flake.Output (Coverage (..), DerivationUse (..), OutputKind (..), Shape (..), Systems (..), outputKind)
 import Nix.Flake.Show (Leaf (..), LegacyPackages (..), NamedThing (..), Omission (..), Rail (..), ShowOptions (..), ShownLine (..), outputsJson, renderHeading, renderLine, showOutputs)
@@ -39,7 +41,7 @@ import Nix.Store.Refusal (StoreRefusal (..))
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.Process (callProcess)
-import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, nixQuotedPath, purePolicy, quickly, runTest, runTestM, symlinksAvailable, testSessionStore, unexpectedOps)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIO, evalNixIOStoreDir, fileUrlOf, fixtureGit, forceRemoveIfExists, makeGitFixture, nixQuotedPath, purePolicy, quickly, runTest, runTestM, symlinksAvailable, testSessionStore, unexpectedOps, urlPathOf)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -642,6 +644,27 @@ testFlakeShow = do
       endsLegacy "and one of them of another type than it has to be" "(derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; __structuredAttrs = true; allowSubstitutes = 1; }).drvPath" ("Expected JSON value to be of type 'boolean'" `T.isPrefixOf`),
       endsLegacy "and a string that JSON cannot hold" "builtins.toJSON (builtins.substring 0 1 \"\233\")" (== "builtins.toJSON: invalid UTF-8 in string"),
       lists wholly "but a variable that nothing binds in a file is the expression's mistake" "{ legacyPackages.x86_64-linux = { a = import (builtins.toFile \"unbound.nix\" \"unboundInFlakeOutputs\"); c = x; }; }" ["`---legacyPackages", "    `---x86_64-linux", "        `---c: package 'x'"],
+      endsLegacy "and a tarball that is not there" "builtins.fetchTarball { url = \"file:///nova-nix-absent.tar.gz\"; sha256 = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"; }" ("nova-nix-absent" `T.isInfixOf`),
+      endsLegacy "and a repository that is not there" "builtins.fetchGit { url = \"file:///nova-nix-absent\"; ref = \"main\"; }" ("nova-nix-absent" `T.isInfixOf`),
+      runTestM "and what a repository does not have, a revision, a ref or a count of revisions" . inTestDirectory $ \dir -> do
+        _ <- makeGitFixture (dir </> "repo") [("a", "1"), ("b", "2")]
+        _ <- fixtureGit dir ["clone", "--quiet", "--depth", "1", "--", T.unpack (fileUrlOf (dir </> "repo")), "cut"]
+        let fetched name more what = legacyOf ("(builtins.fetchGit { url = \"" <> fileUrlOf (dir </> name) <> "\"; " <> more <> "})." <> what)
+            absent = T.replicate 40 "1"
+        shown <- traverse (linesOf wholly) [fetched "repo" ("rev = \"" <> absent <> "\"; ") "outPath", fetched "repo" "ref = \"absent\"; " "outPath", fetched "cut" "" "revCount"]
+        pure (allFailures (zipWith endedBefore [T.isPrefixOf ("getting Git object '" <> absent), T.isPrefixOf "resolving Git reference 'absent'", T.isSuffixOf "is a shallow Git repository, so 'revCount' is not available"] shown)),
+      runTestM "and a flake that builtins.getFlake refuses, for its reference or for what is there" . inTestDirectory $ \dir -> do
+        mapM_ (createDirectoryIfMissing True . (dir </>)) ["none", "empty", "climbing"]
+        BS.writeFile (dir </> "empty" </> "flake.nix") "{ }"
+        BS.writeFile (dir </> "climbing" </> "flake.nix") "{ inputs.out.url = \"path:../outside\"; outputs = _: { }; }"
+        let getting policy ref = linesOf (Showing policy {epExperimentalFeatures = parseFeatures "flakes"} (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)) (legacyOf ("builtins.getFlake \"" <> ref <> "\""))
+            pathTo name = "path:" <> urlPathOf (dir </> name)
+        shown <- traverse (uncurry getting) [(purePolicy, "github:o/r"), (unrestrictedPolicy, pathTo "none"), (unrestrictedPolicy, pathTo "empty"), (unrestrictedPolicy, pathTo "climbing")]
+        pure (allFailures (zipWith endedBefore [T.isPrefixOf "cannot call 'getFlake' on unlocked flake reference 'github:o/r'", T.isSuffixOf "flake.nix' does not exist", T.isSuffixOf "lacks attribute 'outputs'", T.isPrefixOf "'../outside' leads out of the source tree"] shown)),
+      endsLegacy "and a hash that does not parse" "builtins.convertHash { hash = \"sha256-A\"; toHashFormat = \"base16\"; }" ("invalid SRI hash 'A'" `T.isPrefixOf`),
+      endsLegacy "and an algorithm there is none of" "builtins.hashString \"none\" \"\"" ("unknown hash algorithm 'none'" `T.isPrefixOf`),
+      endsLegacy "and an experimental feature that is off" "(derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; outputHash = \"\"; outputHashMode = \"git\"; }).drvPath" ("experimental Nix feature 'git-hashing' is disabled" `T.isPrefixOf`),
+      lists wholly "but a mode of hashing there is none of is the expression's mistake" "{ legacyPackages.x86_64-linux = { a = (derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; outputHash = \"\"; outputHashMode = \"none\"; }).drvPath; c = x; }; }" ["`---legacyPackages", "    `---x86_64-linux", "        `---c: package 'x'"],
       endsLegacy "and calls too deep" "let f = n: f n + 1; in f 0" (== "stack overflow; max-call-depth exceeded"),
       runTestM "and a path the policy forbids" $ do
         shown <- linesOf (Showing purePolicy (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)) (legacyOf "builtins.readFile /nova-nix-forbidden")
