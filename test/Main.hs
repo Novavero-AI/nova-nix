@@ -430,7 +430,7 @@ import Test.Flake (testCallFlake, testFlakeFiles, testFlakeTree, testGetFlake)
 import Test.FlakeLock (testLockFileChanges, testLockFileInputs, testLockFileReading, testLockFileWriting)
 import Test.FlakeLocking (testLockPlan, testLockWalk)
 import Test.FlakeOutputs (testFlakeCheck, testFlakeShow)
-import Test.FlakeTarget (testFlakeAttributes, testFlakeDirectories, testSuggestions)
+import Test.FlakeTarget (testFlakeAttributes, testFlakeDirectories, testFlakeLook, testSuggestions)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Init (testInitIO, testInitPure)
@@ -962,6 +962,7 @@ runSuite = do
           testLockFileChanges,
           testLockWalk,
           testLockPlan,
+          testFlakeLook,
           testTarReader,
           testTarSink,
           testTarTimes,

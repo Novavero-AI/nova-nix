@@ -1,15 +1,19 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TupleSections #-}
 
 -- | Tests of a flake named as a command names one: its reference read
--- against a directory on a file system held in memory, what its fragment
--- and its outputs select, and the names offered for one that is not there.
+-- against a directory on a file system held in memory, how a path is looked
+-- at on this host's, what its fragment and its outputs select, and the names
+-- offered for one that is not there.
 module Test.FlakeTarget
   ( testFlakeDirectories,
+    testFlakeLook,
     testFlakeAttributes,
     testSuggestions,
   )
 where
 
+import Control.Exception (finally)
 import Control.Monad.Writer.Strict (runWriter, tell)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -24,6 +28,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (OutputName (..), OutputsSpec (AllOutputs), namedOutputs)
 import Nix.Eval.Policy (ForgeArchives (..), PathRules (..))
@@ -32,9 +37,14 @@ import Nix.Fetch.Input (InputContext (..), TreeRequirement (..))
 import Nix.Fetch.Url (bytesToTextLossy, runChecked)
 import Nix.Flake.Attribute (Lookup (..), Wanted (..), attributeCandidates, findAttribute, splitOutputs)
 import Nix.Flake.Directory (FlakeSearch (..), LookAt, PathKind (..), PathLook (..), PathNode (..), Remark (..), parseFlakeRefIn)
+import Nix.Flake.Look (lookAtPath)
 import Nix.Flake.Ref (FlakeRef, flakeRefToString, parseFlakeRef)
+import Nix.HostPath (hostPathBytes)
 import Nix.Suggestion (didYouMean, editDistance)
-import Test.Harness (andThen, assertEqual, quickly, runTest)
+import System.Directory (createDirectoryIfMissing, createDirectoryLink, createFileLink, getTemporaryDirectory, removePathForcibly)
+import System.FilePath ((</>))
+import System.OsPath (encodeFS)
+import Test.Harness (andThen, assertEqual, quickly, runTest, runTestM, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -361,6 +371,48 @@ chainReadsBack levels = case readChain levels of
   Right (flakeRef, _) -> fst (runChecked (flakeRefToString ctx flakeRef >>= parseFlakeRef ctx RequireTree)) == Right flakeRef
   where
     ctx = flakesOn PosixPaths
+
+-- ---------------------------------------------------------------------------
+-- Looking at a path
+-- ---------------------------------------------------------------------------
+
+-- | A look at paths of this host's file system.
+testFlakeLook :: IO [Bool]
+testFlakeLook = do
+  putStrLn "flake-target/look"
+  mayLink <- symlinksAvailable
+  root <- (</> "nova-nix-test-flake-look") <$> getTemporaryDirectory
+  removePathForcibly root
+  flip finally (removePathForcibly root) $ do
+    createDirectoryIfMissing True (root </> "directory")
+    writeFile (root </> "file") "text"
+    let look name = encodeFS (root </> name) >>= maybe (fail "the temporary directory has no UTF-8 form") lookAtPath . hostPathBytes
+        kindOf = \case
+          PathThere node -> Just (nodeKind node)
+          _ -> Nothing
+        deviceOf = \case
+          PathThere node -> Just (nodeDevice node)
+          _ -> Nothing
+        absent = \case
+          PathAbsent reason -> not (T.null reason)
+          _ -> False
+    sequence $
+      [ runTestM "a directory and a file are told apart, on one file system" $ do
+          directory <- look "directory"
+          file <- look "file"
+          pure $
+            assertEqual "kinds" [Just DirectoryPath, Just OtherPath] (map kindOf [directory, file])
+              `andThen` assertEqual "one file system" (deviceOf directory) (deviceOf file),
+        runTestM "nothing is at a name no file has, nor below a file, and the reason is given" $
+          assertEqual "absent" [True, True, True] . map absent <$> traverse look ["nothing", "nothing" </> "below", "file" </> "below"]
+      ]
+        ++ [ runTestM "a symlink is itself, with its target, whatever it leads to" $ do
+               createFileLink "file" (root </> "to-file")
+               createDirectoryLink "directory" (root </> "to-directory")
+               createFileLink "nothing" (root </> "to-nothing")
+               assertEqual "links" (map (Just . LinkPath) ["file", "directory", "nothing"]) . map kindOf <$> traverse look ["to-file", "to-directory", "to-nothing"]
+           | mayLink
+           ]
 
 -- ---------------------------------------------------------------------------
 -- Attributes and outputs

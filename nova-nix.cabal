@@ -230,6 +230,7 @@ library
     Nix.Flake.Lock
     Nix.Flake.Lock.Plan
     Nix.Flake.Lock.Walk
+    Nix.Flake.Look
     Nix.Flake.Open
     Nix.Flake.Output
     Nix.Flake.Ref
