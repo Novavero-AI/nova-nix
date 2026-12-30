@@ -226,6 +226,7 @@ library
     Nix.Flake.Call
     Nix.Flake.Callable
     Nix.Flake.Check
+    Nix.Flake.Clone
     Nix.Flake.Directory
     Nix.Flake.File
     Nix.Flake.Get
@@ -682,8 +683,11 @@ executable nova-nix
   autogen-modules:  Paths_nova_nix
   other-modules:
     Command.Flake
+    Command.FlakeArchive
     Command.FlakeCheck
+    Command.FlakeClone
     Command.FlakeMetadata
+    Command.FlakePrefetch
     Command.FlakeShow
     Command.Locking
     Command.NamedFlake

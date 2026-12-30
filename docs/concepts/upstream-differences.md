@@ -707,8 +707,8 @@ so these are stricter than upstream's:
 
 In what `flake check` says and in the lines of `flake show`, a control character
 in an attribute's name, a description or a template's path is written as an
-escape such as `\u001b`, where upstream writes most of them to a terminal as they
-are, and so is a character that ends a line or sets the direction of text. A
+escape such as `\u001b`, and so is a character that ends a line or sets the
+direction of text. Upstream writes most of them to a terminal as they are. A
 flake could otherwise change the terminal, show a name in another order than it
 has, or make a line that looks like one of the command's own. JSON is written as
 upstream writes it.
@@ -730,11 +730,18 @@ Where the revisions of a flake cannot be counted, as in a shallow clone,
 `flake metadata` prints the reason alone. Upstream prints the lines before the
 count first.
 
+`flake clone` refuses to copy a tree in which two names would be one file on
+this machine. Upstream stops at the second of them, with a part of the tree
+written.
+
+`flake clone` and `flake prefetch` do not take the flags that say how a flake is
+locked, as they lock none for you.
+
 ### What nova-nix does not implement
 
-- The flake commands other than `flake check`, `flake lock`, `flake metadata`,
-  `flake show` and `flake update`, `nix-shell` and `nix-env`, and
-  `nix profile upgrade`.
+- `nix flake info`, `nix flake init`, `nix flake new`,
+  `nix flake prefetch-inputs` and `nix flake archive --to`, `nix-shell` and
+  `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).

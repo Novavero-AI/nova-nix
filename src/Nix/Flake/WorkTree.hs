@@ -11,6 +11,7 @@ module Nix.Flake.WorkTree
     gitAt,
     gitSaid,
     gitFailed,
+    gitResult,
     literally,
     pathArgument,
   )
@@ -93,21 +94,25 @@ gitAt directory = runExceptT $ do
 -- | Run Git at a path, without some of the variables of this process.
 runIn :: Text -> [Text] -> GitRunner IO
 runIn directory without arguments input =
+  gitResult
+    ProgramRun
+      { runName = "git",
+        runArguments = ["-C", directory, "-c", "core.fsmonitor="] ++ arguments,
+        runWithout = without,
+        runWith = [],
+        runInput = input,
+        runErrors = InheritedErrors
+      }
+
+-- | Run Git as a run says, to its status and what it wrote on its standard
+-- output, or to why it came to none.
+gitResult :: ProgramRun -> IO (Either Text (ProgramResult ByteString))
+gitResult git =
   tryIOError (foldHostProgram git BS.empty (<>)) >>= \case
     Left failure -> pure (Left ("executing \"git\": " <> failureReason failure))
     Right result -> case endingOfStatus hostStatusReading (resultStatus result) of
       ExitedWith _ -> pure (Right result)
       signalled@(SignalledBy _) -> Left . ("program \"git\" " <>) <$> endingText hostStatusReading signalled
-  where
-    git =
-      ProgramRun
-        { runName = "git",
-          runArguments = ["-C", directory, "-c", "core.fsmonitor="] ++ arguments,
-          runWithout = without,
-          runWith = [],
-          runInput = input,
-          runErrors = InheritedErrors
-        }
 
 -- | The variable that names the index Git works on.
 indexVariable :: Text
