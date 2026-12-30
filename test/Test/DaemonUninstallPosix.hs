@@ -56,7 +56,8 @@ ourAccount number = Account (30000 + number) 30000 ("nova-nix build user " <> T.
 installed :: Found
 installed =
   Found
-    { foundNixPath = "/nix",
+    { foundConvention = linuxConvention,
+      foundNixPath = "/nix",
       foundOwnerId = 1000,
       foundOwner = Just installer,
       foundRootUser = 0,
@@ -183,7 +184,7 @@ applied found = \case
   RemoveUsers gone ->
     found
       { foundUsers = filter ((`notElem` gone) . fst) (foundUsers found),
-        foundGroup = fmap (\group -> group {groupMembers = filter (`notElem` fmap buildUserName gone) (groupMembers group)}) (foundGroup found)
+        foundGroup = fmap (\group -> group {groupMembers = filter (`notElem` fmap (buildUserName linuxConvention) gone) (groupMembers group)}) (foundGroup found)
       }
   RemoveGroup -> found {foundGroup = Nothing}
   RemoveDaemonDir gone ->
@@ -257,7 +258,7 @@ testDaemonUninstallPosix = do
         assertEqual
           "mounts"
           ["/nix/store/x", "/nix/var/nix/userpool", "/nix/var"]
-          ( refusedMounts "/nix" . mconcat $
+          ( refusedMounts "/nix" . mountInfo . mconcat $
               [ "1 0 8:1 / " <> point <> " rw shared:1 - " <> kind <> " src rw\n"
               | (point, kind) <- [("/nix", "ext4"), ("/nix/store", "ext4"), ("/nix/store/x", "ext4"), ("/nix/store-x", "fuse"), ("/nix/var/nix/userpool", "tmpfs"), ("/nix/var", "fuse.sshfs"), ("/nix/var/log", "ext4")]
               ]
@@ -296,7 +297,7 @@ testDaemonUninstallPosix = do
               ],
       runTest "the build users are removed in one step, named by the ends of a run" $
         allFailures
-          [ assertEqual "words" ("remove the build " <> named) (describeStep (RemoveUsers numbers))
+          [ assertEqual "words" ("remove the build " <> named) (describeStep linuxConvention (RemoveUsers numbers))
           | (numbers, named) <-
               [ (1 :| [2 .. 32], "users nixbld1 to nixbld32"),
                 (5 :| [], "user nixbld5"),
@@ -307,7 +308,7 @@ testDaemonUninstallPosix = do
         assertEqual
           "mounts"
           ["/nix/var", "/nix/var/nix"]
-          (ownMounts "/nix" (mconcat ["1 0 8:1 / " <> point <> " rw - ext4 src rw\n" | point <- ["/nix", "/nix/var", "/nix/var/nix", "/nix/var/log"]])),
+          (ownMounts "/nix" (mountInfo (mconcat ["1 0 8:1 / " <> point <> " rw - ext4 src rw\n" | point <- ["/nix", "/nix/var", "/nix/var/nix", "/nix/var/log"]]))),
       runTest "who the store goes to" $
         let asked user sudo = ownerAsked "uninstall" (Caller user sudo "/p q/nova-nix") MakeChanges
          in allFailures
@@ -462,7 +463,7 @@ testDaemonUninstallPosixIO = do
         let point = base </> "nix/store"
             fused =
               places
-                { placeMounts = pure (T.pack ("1 0 0:1 / " <> point <> " rw - fuse src rw\n")),
+                { placeMounts = pure (mountInfo (T.pack ("1 0 0:1 / " <> point <> " rw - fuse src rw\n"))),
                   placeSystemd = base </> "no-systemd"
                 }
         found <- lookedFor fused

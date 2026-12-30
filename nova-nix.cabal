@@ -609,6 +609,8 @@ library cli
     -- (Nix.Cli.Daemon.Posix).
     exposed-modules:
         Nix.Cli.Daemon.Posix
+        Nix.Cli.Daemon.Posix.Host
+        Nix.Cli.Daemon.Posix.Linux
         Nix.Cli.Self.Posix
         Nix.Cli.Self.Posix.Files
         Nix.Cli.Self.Posix.Install

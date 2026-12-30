@@ -26,13 +26,12 @@ import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
-import Data.Either (isRight)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (intercalate, nub)
 import Data.List.NonEmpty (nonEmpty)
+import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, isJust, listToMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -44,19 +43,15 @@ import Foreign.C.String (CString)
 import Foreign.C.Types (CInt (..))
 import Nix.Builder.Sandbox.Spawn (bytesFilePath)
 import Nix.Builder.Settings (bundledFolder, helperBeside)
+import Nix.Cli.Daemon.Posix.Host
 import Nix.Cli.Daemon.Posix.InstallPlan
+import Nix.Cli.Daemon.Posix.Linux (linuxPlaces)
 import Nix.Cli.Daemon.Posix.Plan
-import Nix.Cli.Exchange (posixDaemonUnit)
 import Nix.Cli.Self.Posix.Files (statusAt)
-import Nix.Cli.Self.Posix.Install (privateGroup)
-import Nix.Process (readCreateProcessWithExitCode)
-import Nix.Store.Metadata (removableAttributes, removeExtendedAttributes)
-import Nix.Store.Path (StoreDir (..), defaultStoreDir)
 import Nix.Store.Tree (flushFile, removeTree)
 import Nix.Store.Upstream (upstreamDatabasePath)
 import qualified System.Directory as Dir
-import System.Exit (ExitCode (..))
-import System.FilePath (isAbsolute, splitDirectories, takeDirectory, takeFileName, (</>))
+import System.FilePath (isAbsolute, splitDirectories, takeDirectory, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Directory.ByteString (closeDirStream, readDirStream)
@@ -65,135 +60,14 @@ import qualified System.Posix.Files as Posix
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, dup, fdToHandle, openFd)
 import System.Posix.IO.ByteString (openFdAt)
 import System.Posix.Types (Fd (..))
-import qualified System.Posix.User as User
-import qualified System.Process as Process
 
 -- ---------------------------------------------------------------------------
 -- The machine
 -- ---------------------------------------------------------------------------
 
--- | The user database, as both commands read it.  Each answers 'Nothing'
--- where there is no such entry.
-data Accounts = Accounts
-  { accountNamed :: !(Text -> IO (Maybe Account)),
-    nameOfId :: !(Word32 -> IO (Maybe Text)),
-    ownerOfId :: !(Word32 -> IO (Maybe Owner)),
-    groupNamed :: !(Text -> IO (Maybe Group)),
-    groupNameOfId :: !(Word32 -> IO (Maybe Text)),
-    -- | The owner's primary group, where it is theirs alone.
-    privateGroupOf :: !(Owner -> IO (Maybe Word32))
-  }
-
--- | Where the parts of an install for every user are.
-data Places = Places
-  { -- | The folder that holds the store.
-    placeNix :: !FilePath,
-    placeUnit :: !FilePath,
-    -- | The folder that is there where systemd runs the machine.
-    placeSystemd :: !FilePath,
-    -- | The startup files of the system that an install adds its @PATH@
-    -- lines to.
-    placeStartup :: ![FilePath],
-    placeRootUser, placeRootGroup :: !Word32,
-    placeAccounts :: !Accounts,
-    -- | The folder of the system's own files, @\/@.
-    placeRoot :: !FilePath,
-    -- | The folders the system's programs are in.
-    placePrograms :: ![FilePath],
-    -- | The text of the table of mounts.
-    placeMounts :: !(IO Text),
-    -- | The id of the user a node of the store belongs to.
-    placeUserOf :: !(Posix.FileStatus -> Word32),
-    -- | Run a program of the system's, by its name, and answer what it wrote,
-    -- or why it failed with what it said.
-    placeRun :: !(FilePath -> [String] -> IO (Either Text Text))
-  }
-
+-- | This machine.
 thisMachine :: Places
-thisMachine =
-  Places
-    { placeNix = takeDirectory (unStoreDir defaultStoreDir),
-      placeUnit = posixDaemonUnit,
-      placeSystemd = "/run/systemd/system",
-      placeStartup =
-        [ "/etc/profile.d/nova-nix.sh",
-          "/etc/bash.bashrc",
-          "/etc/bashrc",
-          "/etc/zsh/zshrc",
-          "/etc/zshrc",
-          "/etc/fish/conf.d/nova-nix.fish",
-          "/usr/local/etc/fish/conf.d/nova-nix.fish"
-        ],
-      placeRootUser = 0,
-      placeRootGroup = 0,
-      placeAccounts = systemAccounts,
-      placeRoot = "/",
-      placePrograms = folders,
-      placeMounts = TE.decodeUtf8Lenient <$> BS.readFile "/proc/self/mountinfo",
-      placeUserOf = fromIntegral . Posix.fileOwner,
-      placeRun = runProgram folders
-    }
-  where
-    folders = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
-
--- | Run a program from the system's own folders, with an environment that
--- holds nothing of the caller's.  What it says is shown only where it fails:
--- some warn about what an install does on purpose.
-runProgram :: [FilePath] -> FilePath -> [String] -> IO (Either Text Text)
-runProgram folders name arguments = do
-  found <- findProgram folders name
-  case found of
-    Nothing -> pure (Left (T.pack name <> " is not on this system"))
-    Just program -> do
-      (exit, out, err) <- readCreateProcessWithExitCode (Process.proc program arguments) {Process.env = Just environment} ""
-      pure $ case exit of
-        ExitSuccess -> Right (T.pack out)
-        ExitFailure status -> Left (said status (T.strip (T.pack (err <> out))))
-  where
-    environment = [("PATH", intercalate ":" folders), ("LC_ALL", "C")]
-    said status text
-      | T.null text = "it exited " <> T.pack (show status)
-      | otherwise = text
-
-findProgram :: [FilePath] -> FilePath -> IO (Maybe FilePath)
-findProgram folders name = listToMaybe <$> filterM Dir.doesFileExist (map (</> name) folders)
-
-systemAccounts :: Accounts
-systemAccounts =
-  Accounts
-    { accountNamed = \name ->
-        fmap account <$> entry (User.getUserEntryForName (T.unpack name)),
-      nameOfId = \user -> fmap (T.pack . User.userName) <$> entry (User.getUserEntryForID (fromIntegral user)),
-      ownerOfId = \user ->
-        fmap (Owner user . fromIntegral . User.userGroupID) <$> entry (User.getUserEntryForID (fromIntegral user)),
-      groupNamed = \name ->
-        entry (User.getGroupEntryForName (T.unpack name)) >>= traverse group,
-      groupNameOfId = \number -> fmap (T.pack . User.groupName) <$> entry (User.getGroupEntryForID (fromIntegral number)),
-      privateGroupOf = \owner ->
-        fmap fromIntegral <$> privateGroup (fromIntegral (ownerUser owner)) (fromIntegral (ownerGroup owner))
-    }
-  where
-    -- A database that cannot be read is a failure, and not an absence.
-    entry look =
-      try look >>= \case
-        Right found -> pure (Just found)
-        Left failure
-          | isDoesNotExistError failure -> pure Nothing
-          | otherwise -> ioError failure
-    account found =
-      Account
-        (fromIntegral (User.userID found))
-        (fromIntegral (User.userGroupID found))
-        (T.pack (User.userGecos found))
-    group found = do
-      users <- User.getAllUserEntries
-      let primary = [User.userName user | user <- users, User.userGroupID user == User.groupID found]
-      pure
-        ( Group
-            (fromIntegral (User.groupID found))
-            (map T.pack (nub (User.groupMembers found <> primary)))
-            (map T.pack (User.groupMembers found))
-        )
+thisMachine = linuxPlaces
 
 -- ---------------------------------------------------------------------------
 -- Looking
@@ -207,7 +81,7 @@ lookAt places ownerId = do
   let installed =
         foundService found
           || foundRecord found /= NoRecord
-          || any (uncurry isOurAccount) (foundUsers found)
+          || any (uncurry (isOurAccount (foundConvention found))) (foundUsers found)
   case (foundOwner found, foundNix found) of
     (Just owner, Just _)
       | installed,
@@ -229,8 +103,10 @@ lookToInstall places ownerId program configRead = do
   found <- lookAround places ownerId
   let nix = foundNixPath found
       accounts = placeAccounts places
+      host = placeHost places
+      convention = hostConvention host
       readable path = not (any (`covers` path) (foundMounts found))
-  platform <- platformOf places (isJust (foundNix found))
+  platform <- hostPlatform host places (isJust (foundNix found))
   -- A finished install is not walked: a build that runs writes in its store.
   let finished = foundRecord found == RecordedInstalled && fmap nixUser (foundNix found) == Just (placeRootUser places)
   survey <- case (foundOwner found, foundNix found) of
@@ -255,10 +131,10 @@ lookToInstall places ownerId program configRead = do
       -- The folder of the store and the store are 'foundLinks' already.
       others = [path | (path, status) <- there, not (Posix.isDirectory status), path `notElem` [nix, storeIn nix]]
   private <- maybe (pure Nothing) (privateGroupOf accounts) (foundOwner found)
-  gidName <- groupNameOfId accounts buildGroupId
+  gidName <- groupNameOfId accounts (conventionGroupId convention)
   holders <- fmap catMaybes . for buildUserNumbers $ \number -> do
-    name <- nameOfId accounts (buildUserId number)
-    pure ((number,) <$> mfilter (/= buildUserName number) name)
+    name <- nameOfId accounts (buildUserId convention number)
+    pure ((number,) <$> mfilter (/= buildUserName convention number) name)
   -- A take gives root what is in the folder of the store, so what is there is
   -- looked at where there is none.
   let taking = surveyToGive survey
@@ -274,18 +150,12 @@ lookToInstall places ownerId program configRead = do
   open <- nubOrd . concat <$> traverse (openToOthers places taking) ([program, helper, bundled] <> inBundled)
   settings <- for (either (const []) snd configRead) $ \file ->
     fmap (file,) . nonEmpty <$> openToOthers places taking file
+  service <- for (NE.toList (hostServiceFiles host places program)) $ \file -> do
+    written <- mfilter Posix.isRegularFile <$> statusAt (serviceFilePath file)
+    (file,) <$> traverse (\_ -> TE.decodeUtf8Lenient <$> BS.readFile (serviceFilePath file)) written
   unit <- mfilter Posix.isRegularFile <$> statusAt (placeUnit places)
-  content <- traverse (\_ -> TE.decodeUtf8Lenient <$> BS.readFile (placeUnit places)) unit
-  let service = takeFileName (placeUnit places)
-      ask arguments = placeRun places "systemctl" (arguments <> [service])
-  -- Asked about a unit that is not there, systemd has no answer.
-  hasUnit <-
-    if isJust unit
-      then do
-        enabled <- isRight <$> ask ["is-enabled", "--quiet"]
-        reload <- ask ["show", "--property=NeedDaemonReload", "--value"]
-        pure (enabled && fmap T.strip reload == Right "no")
-      else pure False
+  -- Asked about a unit that is not there, its manager has no answer.
+  enabled <- if isJust unit then hostServiceEnabled host places else pure False
   pure
     InstallFound
       { installSeen = found {foundSurvey = survey, foundLinks = foundLinks found <> others},
@@ -300,39 +170,10 @@ lookToInstall places ownerId program configRead = do
         installProgram = program,
         installProgramOpen = open,
         installNoHelper = if hasHelper then Nothing else Just helper,
-        installUnitPath = placeUnit places,
-        installUnit = content,
-        installSystemdHasUnit = hasUnit,
+        installService = service,
+        installServiceEnabled = enabled,
         installRootGroup = placeRootGroup places
       }
-
-platformOf :: Places -> Bool -> IO Platform
-platformOf places hasNix = do
-  let at path = placeRoot places </> path
-      textOf path =
-        statusAt path >>= \case
-          Just _ -> BS.readFile path
-          Nothing -> pure BS.empty
-  nixos <- isJust <$> statusAt (at "etc/NIXOS")
-  kernel <- textOf (at "proc/sys/kernel/osrelease")
-  enforcing <- textOf (at "sys/fs/selinux/enforce")
-  missing <- filterM (fmap isNothing . findProgram (placePrograms places)) ["useradd", "groupadd"]
-  -- A system whose root or /etc is read-only cannot take an install, whatever
-  -- its name is.
-  unwritable <-
-    filterM
-      (\path -> not <$> Posix.fileAccess path False True False)
-      (at "etc" : [placeRoot places | not hasNix])
-  pure
-    Platform
-      { platformNixOS = nixos,
-        platformWsl = "microsoft" `BS.isInfixOf` BS.map lower kernel,
-        platformSelinux = BS.take 1 enforcing == "1",
-        platformMissing = map T.pack missing,
-        platformUnwritable = unwritable
-      }
-  where
-    lower byte = if byte >= 65 && byte <= 90 then byte + 32 else byte
 
 -- | What lets an account other than root change what is at a path the daemon
 -- reads or runs: the walk the system makes to it, from the top down, through
@@ -384,7 +225,7 @@ openToOthers places taking path = from 0 (splitDirectories path)
     open at status =
       not (roots status)
         || fromIntegral (Posix.fileMode status) .&. groupAndOthersWrite /= (0 :: Word32)
-          && not (at == storeIn nix && nixDirOf places status == NixDir (placeRootUser places) buildGroupId sharedStoreMode)
+          && not (at == storeIn nix && nixDirOf places status == NixDir (placeRootUser places) (conventionGroupId (hostConvention (placeHost places))) sharedStoreMode)
     groupAndOthersWrite = 0o022
     -- The most links a system follows on the way to one file.
     mostLinks = 40
@@ -397,7 +238,7 @@ lookAround places ownerId = do
       accounts = placeAccounts places
   owner <- ownerOfId accounts ownerId
   unit <- isJust <$> statusAt (placeUnit places)
-  active <- if unit then pure True else isRight <$> placeRun places "systemctl" ["is-active", "--quiet", takeFileName (placeUnit places)]
+  active <- if unit then pure True else hostServiceRuns (placeHost places) places
   table <- placeMounts places
   let mounts = refusedMounts nix table
       -- Root may not read a mount another user made of their own, so
@@ -406,7 +247,7 @@ lookAround places ownerId = do
       statusUnder path = if readable path then statusAt path else pure Nothing
   systemd <- isJust <$> statusAt (placeSystemd places)
   record <- if readable (recordIn nix) then recordAt places else pure NoRecord
-  users <- for buildUserNumbers $ \number -> fmap (number,) <$> accountNamed accounts (buildUserName number)
+  users <- hostBuildUsers (placeHost places) places
   group <- groupNamed accounts buildGroupName
   nixStatus <- statusUnder nix
   storeStatus <- if maybe False Posix.isDirectory nixStatus then statusUnder store else pure Nothing
@@ -422,13 +263,14 @@ lookAround places ownerId = do
   holds <- holdingPath places (readable (programDirIn nix))
   pure
     Found
-      { foundNixPath = nix,
+      { foundConvention = hostConvention (placeHost places),
+        foundNixPath = nix,
         foundOwnerId = ownerId,
         foundOwner = owner,
         foundRootUser = placeRootUser places,
         foundService = active,
         foundRecord = record,
-        foundUsers = catMaybes users,
+        foundUsers = users,
         foundGroup = group,
         foundNix = nixDirOf places <$> mfilter Posix.isDirectory nixStatus,
         foundLinks = links,
@@ -510,8 +352,8 @@ recordAt places = do
 -- there, so a run cut short leaves a whole one.  The owner and mode are set
 -- through the descriptor, since the folder may be another account's, who
 -- could put a link at the name.
-writeRootFile :: Places -> FilePath -> ByteString -> IO ()
-writeRootFile places path bytes = do
+writeRootFile :: Places -> FilePath -> Word32 -> ByteString -> IO ()
+writeRootFile places path mode bytes = do
   let beside = path <> ".new"
   stale <- statusAt beside
   when (isJust stale) $ Posix.removeLink beside
@@ -522,11 +364,13 @@ writeRootFile places path bytes = do
   flushFile beside
   Posix.rename beside path
   where
-    fileMode = 0o644
+    fileMode = fromIntegral mode
     newFile = defaultFileFlags {creat = Just fileMode, exclusive = True, nofollow = True, cloexec = True}
 
 writeRecord :: Places -> FilePath -> ByteString -> IO ()
-writeRecord places record state = writeRootFile places record (BS.concat [recordNote, "\n", state, "\n"])
+writeRecord places record state = writeRootFile places record recordMode (BS.concat [recordNote, "\n", state, "\n"])
+  where
+    recordMode = 0o644
 
 -- ---------------------------------------------------------------------------
 -- The walk of the store
@@ -548,7 +392,9 @@ data Tree = Tree
 -- | The store, handed back to an owner.
 handBackTrees :: Places -> Owner -> [Tree]
 handBackTrees places owner =
-  [Tree (storeIn (placeNix places)) (handBackRule owner (placeRootUser places) (map buildUserId buildUserNumbers)) (const (handBackStore owner)) [] []]
+  [Tree (storeIn (placeNix places)) (handBackRule owner (placeRootUser places) builders) (const (handBackStore owner)) [] []]
+  where
+    builders = map (buildUserId (hostConvention (placeHost places))) buildUserNumbers
 
 -- | The folder of the store and then the store, taken for root from the owner
 -- given.  The mounts are those of the machine's own.
@@ -557,9 +403,10 @@ takeTrees places owner mounts = do
   builders <- buildIds places
   let nix = placeNix places
       root = Owner (placeRootUser places) (placeRootGroup places)
+      host = placeHost places
   pure
     [ Tree nix (takeOutsideRule root owner mounts) (const (takeTop root)) [storeIn nix] [socketDirIn nix, poolDirIn nix],
-      Tree (storeIn nix) (takeStoreRule root owner builders (buildsIn nix)) (takeStoreTop root) [] []
+      Tree (storeIn nix) (takeStoreRule root owner builders (buildsIn nix)) (takeStoreTop root (conventionGroupId (hostConvention host))) [] []
     ]
 
 -- | Open a folder a walk starts from, itself and no link to it, and give it
@@ -577,10 +424,11 @@ folderFlags = defaultFileFlags {directory = True, nofollow = True, cloexec = Tru
 buildIds :: Places -> IO [Word32]
 buildIds places =
   fmap catMaybes . for buildUserNumbers $ \number -> do
-    name <- nameOfId (placeAccounts places) (buildUserId number)
+    let convention = hostConvention (placeHost places)
+    name <- nameOfId (placeAccounts places) (buildUserId convention number)
     pure $ case name of
-      Just other | other /= buildUserName number -> Nothing
-      _ -> Just (buildUserId number)
+      Just other | other /= buildUserName convention number -> Nothing
+      _ -> Just (buildUserId convention number)
 
 -- | What is in the daemon's socket and pool folders that is not root's, which
 -- an install removes: a single-user daemon leaves its socket there.
@@ -657,16 +505,17 @@ surveyTrees places trees = do
   for_ trees $ \tree -> withTree places tree $ \rule fd root -> do
     let settled attributes should node
           | not (asItShould should node) = pure False
-          | shouldStrip should = null <$> (attributes >>= removableAttributes)
-          | otherwise = pure True
+          | otherwise = not <$> hostHasAttributes (placeHost places) should attributes
         note path attributes should above node = do
           asIs <- settled attributes should node
           modifyIORef' tally (tallied path asIs (faultOf rule path above node) node)
         walk path above folder = forEntries path folder $ \name child ->
           unless (child `elem` treeSkips tree) $ do
-            found <- holding folder name child (nodeOfFd places)
-            for_ found $ \node -> do
+            found <- holding folder name child $ \held -> do
+              node <- nodeOfFd places held
               unlessGone $ note child (heldEntry folder name) (ruleShould rule child node) (Just above) node
+              pure node
+            for_ found $ \node ->
               when (nodeKind node == Directory && entered rule child node && child `notElem` treeShut tree) $
                 unlessGone . inFolder folder name $ \deeper -> do
                   opened <- nodeOfFd places deeper
@@ -761,7 +610,7 @@ changeTrees places trees = do
     -- A node's attributes go once it has changed hands, so its owner of
     -- before cannot put one back, and before its mode is set, which the
     -- group's bits of an ACL stand in.
-    strip should at = when (shouldStrip should) $ at >>= removeExtendedAttributes
+    strip = hostStripAttributes (placeHost places)
 
 -- | A folder held open, named through the process's own descriptors, the
 -- final part so that the folder is meant and not the link to it.
@@ -779,10 +628,10 @@ heldEntry (Fd fd) name = (\entry -> "/proc/self/fd" </> show fd </> entry) <$> b
 perform :: Places -> Step -> IO ()
 perform places step = case step of
   MarkRemoving record -> writeRecord places record removingState
-  RemoveService -> removeService places
+  RemoveService -> hostRemoveService host places
   GiveStore _ owner -> changeTrees places (handBackTrees places owner)
-  RemoveUsers numbers -> for_ numbers $ \number -> run "userdel" [T.unpack (buildUserName number)]
-  RemoveGroup -> run "groupdel" [group]
+  RemoveUsers numbers -> for_ numbers $ hostRemoveUser host places
+  RemoveGroup -> hostRemoveGroup host places
   RemoveDaemonDir folder -> removeTree folder
   RemoveEmptyDir folder -> Dir.removeDirectory folder
   GiveNixDir nix owner -> give nix (ownerUser owner) (ownerGroup owner) folderMode
@@ -795,43 +644,23 @@ perform places step = case step of
     trees <- takeTrees places owner mounts
     changeTrees places [tree | tree <- trees, there || treeRoot tree == nix]
     strays places >>= traverse_ removeTree
-  MakeGroup -> run "groupadd" ["--system", "--gid", show buildGroupId, group]
-  MakeUsers numbers -> for_ numbers $ \number ->
-    run
-      "useradd"
-      [ "--system",
-        "--no-user-group",
-        "--uid",
-        show (buildUserId number),
-        "--gid",
-        group,
-        "--groups",
-        group,
-        "--home-dir",
-        "/var/empty",
-        "--shell",
-        "/sbin/nologin",
-        "--comment",
-        T.unpack (buildUserNote number),
-        "--password",
-        "!",
-        T.unpack (buildUserName number)
-      ]
-  JoinGroup numbers -> for_ numbers $ \number ->
-    run "usermod" ["--append", "--groups", group, T.unpack (buildUserName number)]
+  MakeGroup -> hostMakeGroup host places
+  MakeUsers numbers -> for_ numbers $ hostMakeUser host places
+  JoinGroup numbers -> for_ numbers $ hostJoinGroup host places
   ShareStore store -> do
     there <- isJust <$> statusAt store
     unless there $ Dir.createDirectory store
-    give store (placeRootUser places) buildGroupId sharedStoreMode
+    give store (placeRootUser places) (conventionGroupId (hostConvention host)) sharedStoreMode
   MakeDaemonDir folder -> makeFolder folder
-  WriteUnit unit text -> writeRootFile places unit (TE.encodeUtf8 text)
-  EnableUnit -> do
-    run "systemctl" ["daemon-reload"]
-    run "systemctl" ["enable", takeFileName (placeUnit places)]
+  WriteUnit file -> do
+    let folder = takeDirectory (serviceFilePath file)
+    there <- isJust <$> statusAt folder
+    unless there $ makeFolder folder
+    writeRootFile places (serviceFilePath file) (serviceFileMode file) (TE.encodeUtf8 (serviceFileText file))
+  EnableUnit -> hostEnableService host places
   MarkInstalled record -> writeRecord places record installedState
   where
-    run = succeeding places
-    group = T.unpack buildGroupName
+    host = placeHost places
     folderMode = 0o755
     give folder user groupId' mode =
       bracket (openFd folder ReadOnly folderFlags) closeFd $ \fd -> do
@@ -841,26 +670,6 @@ perform places step = case step of
       there <- isJust <$> statusAt folder
       unless there $ Dir.createDirectory folder
       give folder (placeRootUser places) (placeRootGroup places) folderMode
-
-succeeding :: Places -> FilePath -> [String] -> IO ()
-succeeding places name arguments =
-  placeRun places name arguments >>= either failed (const (pure ()))
-  where
-    failed why = ioError (userError (unwords (name : arguments) <> " failed: " <> T.unpack why))
-
--- | Stop the daemon and take its unit away.  Stopping waits until every
--- process of the service has ended, its builds among them.
-removeService :: Places -> IO ()
-removeService places = do
-  let unit = placeUnit places
-      name = takeFileName unit
-  there <- isJust <$> statusAt unit
-  succeeding places "systemctl" (if there then ["disable", "--now", name] else ["stop", name])
-  -- systemd lists a failed unit until it is cleared, the file gone or not.
-  failed <- isRight <$> placeRun places "systemctl" ["is-failed", "--quiet", name]
-  when failed $ succeeding places "systemctl" ["reset-failed", name]
-  when there $ Posix.removeLink unit
-  succeeding places "systemctl" ["daemon-reload"]
 
 -- ---------------------------------------------------------------------------
 -- Calls

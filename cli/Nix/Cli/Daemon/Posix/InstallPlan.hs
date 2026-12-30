@@ -1,5 +1,6 @@
 -- | What @nova-nix daemon install@ does on Linux, given what it found: the
--- reasons to refuse, the steps still to be done, and the service's unit.
+-- reasons to refuse, the steps still to be done, and the files of the
+-- service.
 module Nix.Cli.Daemon.Posix.InstallPlan
   ( InstallFound (..),
     Platform (..),
@@ -56,12 +57,14 @@ data InstallFound = InstallFound
     -- | What lets an account other than root change that program or what it
     -- runs.
     installProgramOpen :: ![FilePath],
-    -- | The sandbox helper beside the program, where it is missing.
+    -- | The sandbox helper beside the program, where every build runs through
+    -- it and it is missing.
     installNoHelper :: !(Maybe FilePath),
-    installUnitPath :: !FilePath,
-    installUnit :: !(Maybe Text),
-    -- | Whether systemd has the unit as it is and starts it at boot.
-    installSystemdHasUnit :: !Bool,
+    -- | Each file of the service as it is to be, with what is there.
+    installService :: ![(ServiceFile, Maybe Text)],
+    -- | Whether the service's manager has it as its files are and starts it
+    -- at boot.
+    installServiceEnabled :: !Bool,
     installRootGroup :: !Word32
   }
   deriving (Eq, Show)
@@ -76,7 +79,10 @@ installPlan found = maybe (Right steps) Left (nonEmpty refusals)
     nix = foundNixPath seen
     store = storeIn nix
     rootUser = foundRootUser seen
-    ours = [number | (number, account) <- foundUsers seen, isOurAccount number account]
+    convention = foundConvention seen
+    userName = buildUserName convention
+    gid = conventionGroupId convention
+    ours = [number | (number, account) <- foundUsers seen, isOurAccount convention number account]
     named = map fst (foundUsers seen)
     refusals =
       [NixOSMachine | platformNixOS platform]
@@ -107,8 +113,8 @@ installPlan found = maybe (Right steps) Left (nonEmpty refusals)
              not (foundService seen),
              null ours
            ]
-        <> [ForeignUser (buildUserName number) | (number, account) <- foundUsers seen, not (isOurAccount number account)]
-        <> [UserIdTaken number name | (number, name) <- installUserIdHolders found, number `notElem` named]
+        <> [ForeignUser (userName number) | (number, account) <- foundUsers seen, not (isOurAccount convention number account)]
+        <> [UserIdTaken (buildUserId convention number) (userName number) name | (number, name) <- installUserIdHolders found, number `notElem` named]
         <> map ForeignGroup groupFaults
         <> [ConfigGroup group | Right (Just group) <- [installConfigGroup found], group /= buildGroupName]
         <> [ConfigUnread why | Left why <- [installConfigGroup found]]
@@ -124,36 +130,35 @@ installPlan found = maybe (Right steps) Left (nonEmpty refusals)
     -- one cut short between an owner and a mode leaves it.
     trusted folder group =
       takes && (Just group == installPrivateGroup found || group == installRootGroup found)
-        || folder == store && group == buildGroupId
-    buildNames = map buildUserName buildUserNumbers
+        || folder == store && group == gid
+    buildNames = map userName buildUserNumbers
     groupFaults = case foundGroup seen of
       Just group
-        | groupId group /= buildGroupId -> ["its id is " <> decimal (groupId group) <> ", not " <> decimal buildGroupId]
+        | groupId group /= gid -> ["its id is " <> decimal (groupId group) <> ", not " <> decimal gid]
         | otherwise -> ["it holds " <> member | member <- groupMembers group, member `notElem` buildNames]
-      Nothing -> ["its id " <> decimal buildGroupId <> " belongs to " <> holder | Just holder <- [installGroupIdHolder found]]
+      Nothing -> ["its id " <> decimal gid <> " belongs to " <> holder | Just holder <- [installGroupIdHolder found]]
     decimal = T.pack . show
     takes = surveyToGive (foundSurvey seen)
     -- The record says the install is being made before anything is taken,
     -- and that it is made once it is.
     marks = foundRecord seen /= RecordedInstalled || takes
-    shared = lookup store (installFolders found) == Just (NixDir rootUser buildGroupId 0o1775)
+    shared = lookup store (installFolders found) == Just (NixDir rootUser gid 0o1775)
     listed = maybe [] groupListed (foundGroup seen)
-    unit = unitText nix (installProgram found)
-    writesUnit = installUnit found /= Just unit
+    unwritten = [file | (file, there) <- installService found, there /= Just (serviceFileText file)]
     steps =
       [MakeNixDir nix | isNothing (foundNix seen)]
         <> [MarkConverting (recordIn nix) | marks, foundRecord seen /= RecordedConverting]
         <> [TakeNix nix owner | takes, Just owner <- [foundOwner seen]]
         <> [MakeGroup | isNothing (foundGroup seen)]
         <> each MakeUsers [new | new <- buildUserNumbers, new `notElem` named]
-        <> each JoinGroup [old | old <- ours, buildUserName old `notElem` listed]
+        <> each JoinGroup [old | old <- ours, userName old `notElem` listed]
         <> [ShareStore store | not shared]
         <> [ MakeDaemonDir folder
            | folder <- [varDirIn nix, stateDirIn nix, socketDirIn nix, poolDirIn nix],
              lookup folder (installFolders found) /= Just (NixDir rootUser (installRootGroup found) 0o755)
            ]
-        <> [WriteUnit (installUnitPath found) unit | writesUnit]
-        <> [EnableUnit | writesUnit || not (installSystemdHasUnit found)]
+        <> map WriteUnit unwritten
+        <> [EnableUnit | not (null unwritten) || not (installServiceEnabled found)]
         <> [MarkInstalled (recordIn nix) | marks]
     each step = foldMap (pure . step) . nonEmpty
     -- What systemd reads as something else in a unit, or not at all.

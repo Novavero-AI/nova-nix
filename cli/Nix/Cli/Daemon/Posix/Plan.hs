@@ -10,12 +10,15 @@ module Nix.Cli.Daemon.Posix.Plan
     Caller (..),
     ownerAsked,
 
+    -- * What the systems differ by
+    Convention (..),
+    linuxConvention,
+
     -- * The build users
     buildGroupName,
     buildUserNumbers,
     buildUserName,
     buildUserId,
-    buildGroupId,
     buildUserNote,
     isOurAccount,
 
@@ -27,6 +30,7 @@ module Nix.Cli.Daemon.Posix.Plan
     stateDirIn,
     varDirIn,
     programDirIn,
+    mountInfo,
     refusedMounts,
     ownMounts,
     covers,
@@ -60,6 +64,7 @@ module Nix.Cli.Daemon.Posix.Plan
     cleanSurvey,
 
     -- * The plan
+    ServiceFile (..),
     Step (..),
     Plan,
     planSteps,
@@ -127,6 +132,24 @@ ownerAsked verb caller changes named
           <> ["--dry-run" | changes == DryRun]
 
 -- ---------------------------------------------------------------------------
+-- What the systems differ by
+-- ---------------------------------------------------------------------------
+
+-- | What the plans of one system differ by from another's.
+data Convention = Convention
+  { -- | What the name of a build user begins with.
+    conventionUserPrefix :: !Text,
+    -- | The id of the build users' group, which their ids follow.
+    conventionGroupId :: !Word32,
+    -- | What starts the daemon with the machine.
+    conventionManager :: !Text
+  }
+  deriving (Eq, Show)
+
+linuxConvention :: Convention
+linuxConvention = Convention "nixbld" 30000 "systemd"
+
+-- ---------------------------------------------------------------------------
 -- The build users
 -- ---------------------------------------------------------------------------
 
@@ -134,20 +157,19 @@ ownerAsked verb caller changes named
 buildGroupName :: Text
 buildGroupName = "nixbld"
 
-buildGroupId, buildUserCount :: Word32
-buildGroupId = 30000
+buildUserCount :: Word32
 buildUserCount = 32
 
 -- | The build users an install makes, by number.
 buildUserNumbers :: [Word32]
 buildUserNumbers = [1 .. buildUserCount]
 
-buildUserName :: Word32 -> Text
-buildUserName number = buildGroupName <> T.pack (show number)
+buildUserName :: Convention -> Word32 -> Text
+buildUserName convention number = conventionUserPrefix convention <> T.pack (show number)
 
 -- | The id of a build user: the ids follow the group's.
-buildUserId :: Word32 -> Word32
-buildUserId number = buildGroupId + number
+buildUserId :: Convention -> Word32 -> Word32
+buildUserId convention number = conventionGroupId convention + number
 
 -- | An account of the user database.
 data Account = Account
@@ -158,9 +180,9 @@ data Account = Account
 
 -- | Whether the account of a build user's name is the one an install makes:
 -- its id, its group and its note.
-isOurAccount :: Word32 -> Account -> Bool
-isOurAccount number account =
-  account == Account (buildUserId number) buildGroupId (buildUserNote number)
+isOurAccount :: Convention -> Word32 -> Account -> Bool
+isOurAccount convention number account =
+  account == Account (buildUserId convention number) (conventionGroupId convention) (buildUserNote number)
 
 -- | The note an install gives a build user, by which it knows its own.
 buildUserNote :: Word32 -> Text
@@ -184,14 +206,25 @@ varDirIn nix = nix </> "var"
 programDirIn :: FilePath -> FilePath
 programDirIn nix = varDirIn nix </> takeFileName posixDaemonFolder
 
+-- | The mount points of the text of @\/proc\/self\/mountinfo@, each with its
+-- file system.
+mountInfo :: Text -> [(FilePath, Text)]
+mountInfo = mapMaybe (entry . T.words) . T.lines
+  where
+    entry = \case
+      _ : _ : _ : _ : point : rest
+        | _ : kind : _ <- dropWhile (/= "-") rest -> Just (T.unpack point, kind)
+      _ -> Nothing
+
 -- | The mounts that keep a store from being handed over, given the folder of
--- the store and the text of @\/proc\/self\/mountinfo@.  A mount inside the
+-- the store and the mount points with their file systems, "fuse" among which
+-- is one an account other than root can make.  A mount inside the
 -- store, or inside a folder that is removed, would be walked into.  One at
 -- @\/nix@, @\/nix\/var@ or the store itself is the machine's own unless it is
 -- a FUSE mount, which an account other than root can make.
-refusedMounts :: FilePath -> Text -> [FilePath]
+refusedMounts :: FilePath -> [(FilePath, Text)] -> [FilePath]
 refusedMounts nix table =
-  nub [point | (point, kind) <- mounted table, refused point kind]
+  nub [point | (point, kind) <- table, refused point kind]
   where
     refused point kind =
       any (\folder -> folder `covers` point && folder /= point) [storeIn nix, socketDirIn nix, poolDirIn nix]
@@ -201,18 +234,9 @@ refusedMounts nix table =
 
 -- | Which of the folders an uninstall removes once empty are mounts of
 -- their own, which stay.
-ownMounts :: FilePath -> Text -> [FilePath]
+ownMounts :: FilePath -> [(FilePath, Text)] -> [FilePath]
 ownMounts nix table =
-  nub [point | (point, _) <- mounted table, point `elem` [varDirIn nix, stateDirIn nix]]
-
--- | The mount points of a table of mounts, each with its file system.
-mounted :: Text -> [(FilePath, Text)]
-mounted = mapMaybe (entry . T.words) . T.lines
-  where
-    entry = \case
-      _ : _ : _ : _ : point : rest
-        | _ : kind : _ <- dropWhile (/= "-") rest -> Just (T.unpack point, kind)
-      _ -> Nothing
+  nub [point | (point, _) <- table, point `elem` [varDirIn nix, stateDirIn nix]]
 
 -- | Whether the path is the folder or is under it.
 covers :: FilePath -> FilePath -> Bool
@@ -356,12 +380,12 @@ takeTop root = Should root 0o755 True
 
 -- | What the store's own folder is to be once taken: as it is where the build
 -- users may add to it, which 'ShareStore' sees to, and closed otherwise.
-takeStoreTop :: Owner -> Node -> Should
-takeStoreTop root node
+takeStoreTop :: Owner -> Word32 -> Node -> Should
+takeStoreTop root builders node
   | Node Directory mode user group _ _ _ <- node,
     mode == sharedStoreMode,
     user == ownerUser root,
-    group == buildGroupId =
+    group == builders =
       Should (Owner user group) mode True
   | otherwise = takeTop root
 
@@ -435,7 +459,8 @@ cleanSurvey = Survey False []
 
 -- | What a look at the machine found.
 data Found = Found
-  { -- | The folder that holds the store.
+  { foundConvention :: !Convention,
+    -- | The folder that holds the store.
     foundNixPath :: !FilePath,
     foundOwnerId :: !Word32,
     -- | 'Nothing' where the id names no account.
@@ -473,6 +498,14 @@ data Found = Found
 -- The plan
 -- ---------------------------------------------------------------------------
 
+-- | A file that makes the daemon's service, as an install writes it.
+data ServiceFile = ServiceFile
+  { serviceFilePath :: !FilePath,
+    serviceFileMode :: !Word32,
+    serviceFileText :: !Text
+  }
+  deriving (Eq, Show)
+
 -- | One thing an install or an uninstall does.  Each can be done again after it was cut
 -- short.
 data Step
@@ -498,8 +531,8 @@ data Step
     JoinGroup !(NonEmpty Word32)
   | ShareStore !FilePath
   | MakeDaemonDir !FilePath
-  | WriteUnit !FilePath !Text
-  | -- | Have systemd read the unit and start the daemon with the machine.
+  | WriteUnit !ServiceFile
+  | -- | Have the service's manager start the daemon with the machine.
     EnableUnit
   | MarkInstalled !FilePath
   deriving (Eq, Show)
@@ -542,7 +575,8 @@ data Refusal
   | OthersWrite !FilePath
   | AnotherTool !FilePath
   | ForeignUser !Text
-  | UserIdTaken !Word32 !Text
+  | -- | The id, the build user it is for, and who has it.
+    UserIdTaken !Word32 !Text !Text
   | ForeignGroup !Text
   | ConfigGroup !Text
   | ConfigUnread !Text
@@ -565,8 +599,10 @@ uninstallPlan found
   | otherwise = maybe (Right (Plan steps notes True)) Left (nonEmpty refusals)
   where
     nix = foundNixPath found
-    ours = [buildUserName number | (number, account) <- foundUsers found, isOurAccount number account]
-    others = [buildUserName number | (number, account) <- foundUsers found, not (isOurAccount number account)]
+    convention = foundConvention found
+    userName = buildUserName convention
+    ours = [userName number | (number, account) <- foundUsers found, isOurAccount convention number account]
+    others = [userName number | (number, account) <- foundUsers found, not (isOurAccount convention number account)]
     installed = foundService found || foundRecord found /= NoRecord || not (null ours)
     refusals =
       map NotAFolder (foundLinks found)
@@ -587,9 +623,9 @@ uninstallPlan found
     -- The group goes once no one is in it but the build users that go.
     -- A build user's name with no account is what a removal cut short
     -- leaves in the group.
-    gone = [buildUserName number | number <- buildUserNumbers, number `notElem` map fst (foundUsers found)]
+    gone = [userName number | number <- buildUserNumbers, number `notElem` map fst (foundUsers found)]
     strangers = maybe [] (filter (`notElem` (ours <> gone)) . groupMembers) (foundGroup found)
-    removesGroup = fmap groupId (foundGroup found) == Just buildGroupId && null strangers
+    removesGroup = fmap groupId (foundGroup found) == Just (conventionGroupId convention) && null strangers
     stateStays = maybe [] (filter (`notElem` map (takeFileName . ($ nix)) [socketDirIn, poolDirIn])) (foundState found)
     ownMount folder = folder `elem` foundOwnMounts found
     removesState = isJust (foundState found) && null stateStays && not (ownMount (stateDirIn nix))
@@ -601,7 +637,7 @@ uninstallPlan found
         [MarkRemoving (recordIn nix) | isJust (foundNix found), foundRecord found /= RecordedRemoving]
           <> [RemoveService | foundService found]
           <> [GiveStore (storeIn nix) owner | surveyToGive (foundSurvey found)]
-          <> foldMap (pure . RemoveUsers) (nonEmpty [number | (number, account) <- foundUsers found, isOurAccount number account])
+          <> foldMap (pure . RemoveUsers) (nonEmpty [number | (number, account) <- foundUsers found, isOurAccount convention number account])
           <> [RemoveGroup | removesGroup]
           <> map RemoveDaemonDir (foundDaemonDirs found)
           <> [RemoveEmptyDir (stateDirIn nix) | removesState]
@@ -644,7 +680,7 @@ uninstallPlan found
              name <- names
            ]
     groupStays group
-      | groupId group /= buildGroupId = Just ("its id is " <> T.pack (show (groupId group)) <> ", not " <> T.pack (show buildGroupId))
+      | groupId group /= conventionGroupId convention = Just ("its id is " <> T.pack (show (groupId group)) <> ", not " <> T.pack (show (conventionGroupId convention)))
       | not (null strangers) = Just ("it holds " <> T.intercalate ", " strangers)
       | otherwise = Nothing
     left what why = "Left " <> what <> " in place: " <> why <> "."
@@ -656,21 +692,23 @@ uninstallPlan found
 
 -- | The build users with these numbers, as one line names them: the first and
 -- the last where they are all of those between.
-usersText :: NonEmpty Word32 -> Text
-usersText numbers = case numbers of
-  only :| [] -> "user " <> buildUserName only
+usersText :: Convention -> NonEmpty Word32 -> Text
+usersText convention numbers = case numbers of
+  only :| [] -> "user " <> userName only
   first :| _
     | NE.toList numbers == [first .. NE.last numbers] ->
-        "users " <> buildUserName first <> " to " <> buildUserName (NE.last numbers)
-    | otherwise -> "users " <> T.intercalate ", " (map buildUserName (NE.toList numbers))
+        "users " <> userName first <> " to " <> userName (NE.last numbers)
+    | otherwise -> "users " <> T.intercalate ", " (map userName (NE.toList numbers))
+  where
+    userName = buildUserName convention
 
 -- | A step as a line of the plan, of a dry run and of the progress.
-describeStep :: Step -> Text
-describeStep = \case
+describeStep :: Convention -> Step -> Text
+describeStep convention = \case
   MarkRemoving record -> "record in " <> T.pack record <> " that the install is being removed"
   RemoveService -> "stop the daemon, which ends its builds, and remove its service"
   GiveStore store owner -> "give " <> T.pack store <> " and all in it to " <> who owner
-  RemoveUsers numbers -> "remove the build " <> usersText numbers
+  RemoveUsers numbers -> "remove the build " <> usersText convention numbers
   RemoveGroup -> "remove the group " <> buildGroupName
   RemoveDaemonDir folder -> "remove " <> T.pack folder
   RemoveEmptyDir folder -> "remove the empty folder " <> T.pack folder
@@ -680,12 +718,12 @@ describeStep = \case
   MarkConverting record -> "record in " <> T.pack record <> " that the install is being made"
   TakeNix nix _ -> "give " <> T.pack nix <> " and all in it to root, closed to every other account"
   MakeGroup -> "make the group " <> buildGroupName
-  MakeUsers numbers -> "make the build " <> usersText numbers
-  JoinGroup numbers -> "add the build " <> usersText numbers <> " to the group " <> buildGroupName
+  MakeUsers numbers -> "make the build " <> usersText convention numbers
+  JoinGroup numbers -> "add the build " <> usersText convention numbers <> " to the group " <> buildGroupName
   ShareStore store -> "let the build users add to " <> T.pack store
   MakeDaemonDir folder -> "make " <> T.pack folder
-  WriteUnit unit _ -> "write " <> T.pack unit
-  EnableUnit -> "have systemd start the daemon when the machine starts"
+  WriteUnit file -> "write " <> T.pack (serviceFilePath file)
+  EnableUnit -> "have " <> conventionManager convention <> " start the daemon when the machine starts"
   MarkInstalled record -> "record in " <> T.pack record <> " that the install is made"
   where
     who owner = "the user with id " <> T.pack (show (ownerUser owner))
@@ -715,7 +753,7 @@ refusalText = \case
   OthersWrite path -> "accounts other than its owner can change " <> T.pack path
   AnotherTool nix -> T.pack nix <> " is root's and holds something, with no record, service or build user of nova-nix, so another tool may have made it; if it is root's own store, name root with --owner 0"
   ForeignUser name -> "the user " <> name <> " exists and nova-nix did not make it"
-  UserIdTaken number name -> "the id " <> T.pack (show (buildUserId number)) <> " of the build user " <> buildUserName number <> " belongs to " <> name
+  UserIdTaken number user holder -> "the id " <> T.pack (show number) <> " of the build user " <> user <> " belongs to " <> holder
   ForeignGroup why -> "the group " <> buildGroupName <> " cannot be used: " <> why
   ConfigGroup group -> "the system's configuration sets build-users-group to '" <> group <> "', and the build users are in " <> buildGroupName
   ConfigUnread why -> "the system's configuration cannot be read: " <> why
