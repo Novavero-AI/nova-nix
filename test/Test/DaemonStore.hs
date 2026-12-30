@@ -113,7 +113,8 @@ import Nix.Store (DeadPath (..), GcRoot (..), LeaseLost (..), LockPlacement (..)
 import Nix.Store.CaseSensitive (processCaseHack)
 import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
 import Nix.Store.Import (SourceMethod (..), SourceRead (..), readSourceAdd, sourceAddPath)
-import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
+import Nix.Store.Lock (LockMode (..), releasePathLock, tryAcquireLockFileWith)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), holdPaths, madeAnotherPath, withLocalStore)
 import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -1201,6 +1202,21 @@ memoryTests narHash =
         pure $
           assertEqual "held" (Right (), Set.singleton fooPath) held
             `andThen` assertEqual "calls" [TempRooted fooPath, Queried (Set.singleton fooPath)] (heldCalls state),
+      runTestM "a daemon is asked to hold each path that is to be held for the connection, and a local store is opened, which keeps a collection out" $ do
+        daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty), (barPath, Set.empty)]
+        let paths = Set.fromList [fooPath, barPath]
+        held <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) (`holdPaths` paths)
+        state <- readIORef (fakeHeld daemon)
+        (locally, collector, afterwards) <- withScratch "nn-store-held" $ \root -> do
+          let storeDir = StoreDir (root </> "store")
+              collecting = tryAcquireLockFileWith LockExclusive (gcLockFilePath storeDir)
+              given = traverse_ releasePathLock
+          (heldLocally, refused) <- withLocalStore quietLogger (defaultBuildConfig storeDir) $ \ops -> (,) <$> holdPaths ops paths <*> bracket collecting given (pure . isNothing)
+          (,,) heldLocally refused <$> bracket collecting given (pure . isNothing)
+        pure $
+          assertEqual "held" (Right ()) held
+            `andThen` assertEqual "calls" (map TempRooted (Set.toAscList paths)) (heldCalls state)
+            `andThen` assertEqual "locally" (Right (), True, False) (locally, collector, afterwards),
       runTestM "a copy that changed after evaluation hashed it is refused in the local words, and no derivation is sent after it" $
         withScratch "nn-store-changed" $ \root -> do
           let sourceDir = root </> "src"

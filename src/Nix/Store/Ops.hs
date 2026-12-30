@@ -36,6 +36,7 @@ module Nix.Store.Ops
     nothingToAdd,
     EvalWrites (..),
     MadeOps (..),
+    holdPaths,
     EvalWrite (..),
     evalWriteContents,
     madeAnotherPath,
@@ -55,8 +56,10 @@ where
 import Control.Concurrent.MVar (modifyMVarMasked, newMVar, swapMVar)
 import Control.Exception (bracket, catch, displayException)
 import Control.Monad (filterM, void)
+import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
+import Data.Foldable (traverse_)
 import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
@@ -256,6 +259,16 @@ data MadeOps m = MadeOps
     moHold :: !(StorePath -> m (Either Text ()))
   }
 
+-- | Keep paths the store holds from a collection for as long as it is open, or
+-- say why they cannot be.  A local store is opened for that, since an open one
+-- keeps every collection out by itself ("Nix.Store.Handle"), and a daemon is
+-- asked to hold each path for the connection ('moHold').  In a store upstream
+-- Nix's database also manages nothing is opened, and so nothing is held.
+holdPaths :: (Monad m) => StoreOps m -> Set StorePath -> m (Either Text ())
+holdPaths ops paths = case soEvalWrites ops of
+  WrittenInDirectory -> Right () <$ soOpen ops
+  AddedAsMade made -> runExceptT (traverse_ (ExceptT . moHold made) paths)
+
 -- | A tree evaluation made, as a store adds it.  Only a text refers to
 -- other paths.
 data EvalWrite
@@ -289,9 +302,9 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- opens it first ('soOpen'), and closed once, when the action ends, by
 -- returning or by an exception, so an action that asks nothing of the
 -- store never opens it, and one handle serves every operation
--- ("Nix.Store.Handle" says why a process keeps one).  A build and a check
--- run under the configuration ('buildRequests', 'checkStored'), whatever
--- its 'bcMode' says.  The operations report through the logger given.
+-- ("Nix.Store.Handle" says which process must not open a second).  A build
+-- and a check run under the configuration ('buildRequests', 'checkStored'),
+-- whatever its 'bcMode' says.  The operations report through the logger given.
 --
 -- The store optimises each path it adds as the configuration says
 -- ('bcAutoOptimise').
