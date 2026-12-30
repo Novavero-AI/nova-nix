@@ -23,6 +23,7 @@ module Nix.Flake.Lock
     InputName,
     InputPath (..),
     inputPathText,
+    parseInputPath,
 
     -- * Making one
     emptyLockFile,
@@ -50,6 +51,8 @@ where
 import Control.Monad (foldM, unless, when)
 import Control.Monad.State.Strict (State, evalState, evalStateT, get, gets, lift, modify', put, runStateT, state)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
 import Data.Foldable (for_)
 import Data.Int (Int32, Int64)
 import Data.List (sortOn)
@@ -64,7 +67,7 @@ import Data.Time (showGregorian, utctDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Nix.ErrorText (escapedControls)
 import Nix.Fetch.Attrs (AttrValue (..), attrsFromJson, attrsJsonText, maybeIntAttr)
-import Nix.Fetch.Input (Input (..), InputContext (..), finalAttr, inputLocked, inputNarHash, inputRelativePath, notFinalInput)
+import Nix.Fetch.Input (Input (..), InputContext (..), finalAttr, inputLocked, inputNarHash, inputRelativePath, isFlakeId, notFinalInput)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, refuse, warn)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefToString, inputFlakeRefFromAttrs)
 import Nix.Json (Json (..), documentVersion, jsonAsArray, jsonAsBool, jsonAsText, jsonItems, jsonMembers, parseJsonBytes, refusalText, renderIndentedJson, utf8Text, versionMember)
@@ -143,6 +146,15 @@ instance Semigroup InputPath where
 -- names of a lock file are someone else's.
 inputPathText :: InputPath -> Text
 inputPathText (InputPath names) = T.intercalate "/" (map escapedControls names)
+
+-- | Read the path that a @follows@ or a command names an input by, its names
+-- separated by slashes, an empty one passed over.
+parseInputPath :: ByteString -> Either Text InputPath
+parseInputPath = fmap InputPath . traverse name . filter (not . BS.null) . BC.split '/'
+  where
+    name element
+      | isFlakeId element = Right (bytesToTextLossy element)
+      | otherwise = Left ("invalid flake input attribute path element '" <> escapedControls (bytesToTextLossy element) <> "'")
 
 -- ---------------------------------------------------------------------------
 -- Making one
