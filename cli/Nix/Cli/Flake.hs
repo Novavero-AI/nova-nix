@@ -10,7 +10,7 @@ where
 
 import Data.Maybe (isJust)
 import Nix.Cli.FlakeOutputs (CheckFlags, ShowFlags, checkFlag, defaultCheckFlags, defaultShowFlags, showFlag)
-import Nix.Cli.FlakeTrees (JsonFlags, defaultJsonFlags, jsonFlag)
+import Nix.Cli.FlakeTrees (ArchiveFlags, JsonFlags, PrefetchFlags, archiveFlag, defaultArchiveFlags, defaultJsonFlags, defaultPrefetchFlags, destinationFlag, jsonFlag, prefetchFlag)
 import Nix.Cli.Locking (Locker (..))
 
 -- | What is asked of a flake, given by its reference as the command line
@@ -28,6 +28,12 @@ data FlakeCommand
     FlakeShow !(Maybe String) !ShowFlags
   | -- | @flake metadata@: what is known of its tree and its inputs is told.
     FlakeMetadata !(Maybe String) !JsonFlags
+  | -- | @flake prefetch@: its tree is put into the store.
+    FlakePrefetch !(Maybe String) !PrefetchFlags
+  | -- | @flake archive@: its tree is, and those of its inputs.
+    FlakeArchive !(Maybe String) !ArchiveFlags
+  | -- | @flake clone@: its repository is cloned into a directory.
+    FlakeClone !(Maybe String) !(Maybe FilePath)
   deriving (Eq, Show)
 
 -- | The commands by the word that names each, before any argument is read.
@@ -37,17 +43,24 @@ flakeCommands =
     ("update", FlakeUpdate Nothing []),
     ("check", FlakeCheck Nothing defaultCheckFlags),
     ("show", FlakeShow Nothing defaultShowFlags),
-    ("metadata", FlakeMetadata Nothing defaultJsonFlags)
+    ("metadata", FlakeMetadata Nothing defaultJsonFlags),
+    ("prefetch", FlakePrefetch Nothing defaultPrefetchFlags),
+    ("archive", FlakeArchive Nothing defaultArchiveFlags),
+    ("clone", FlakeClone Nothing Nothing)
   ]
 
--- | What a command locks the flake for.
-flakeLocker :: FlakeCommand -> Locker
+-- | What a command locks the flake for, where it takes the flags that say how
+-- one is locked.  Those that only fetch a tree lock nothing.
+flakeLocker :: FlakeCommand -> Maybe Locker
 flakeLocker command = case command of
-  FlakeLock _ -> LocksInputs
-  FlakeUpdate _ _ -> UpdatesInputs
-  FlakeCheck _ _ -> UsesFlake
-  FlakeShow _ _ -> UsesFlake
-  FlakeMetadata _ _ -> UsesFlake
+  FlakeLock _ -> Just LocksInputs
+  FlakeUpdate _ _ -> Just UpdatesInputs
+  FlakeCheck _ _ -> Just UsesFlake
+  FlakeShow _ _ -> Just UsesFlake
+  FlakeMetadata _ _ -> Just UsesFlake
+  FlakeArchive _ _ -> Just UsesFlake
+  FlakePrefetch _ _ -> Nothing
+  FlakeClone _ _ -> Nothing
 
 -- | Whether a command evaluates what the flake's outputs hold, and so takes
 -- the flags of an evaluation and of the builds one can ask for.
@@ -58,6 +71,9 @@ evaluatesOutputs command = case command of
   FlakeCheck _ _ -> True
   FlakeShow _ _ -> True
   FlakeMetadata _ _ -> False
+  FlakePrefetch _ _ -> False
+  FlakeArchive _ _ -> False
+  FlakeClone _ _ -> False
 
 -- | Read a command's own argument, the first of those that are left, which
 -- is no flag that commands share, and give the arguments after it.  The
@@ -80,7 +96,14 @@ flakeArgument command argument rest = case command of
   FlakeMetadata given flags -> case jsonFlag argument of
     Just change -> Right (FlakeMetadata given (change flags), rest)
     Nothing -> operand "metadata" (`FlakeMetadata` flags) given
+  FlakePrefetch given flags -> own prefetchFlag (FlakePrefetch given) flags (operand "prefetch" (`FlakePrefetch` flags) given)
+  FlakeArchive given flags -> own archiveFlag (FlakeArchive given) flags (operand "archive" (`FlakeArchive` flags) given)
+  FlakeClone given to -> case destinationFlag (argument : rest) of
+    Just named -> (\(path, after) -> (FlakeClone given (Just path), after)) <$> named
+    Nothing -> operand "clone" (`FlakeClone` to) given
   where
+    -- One of the flags a command has to itself, or what else it takes.
+    own flag named flags other = maybe other (fmap (\(change, after) -> (named (change flags), after))) (flag (argument : rest))
     unknown word = Left ("unknown flake " ++ word ++ " flag: " ++ argument)
     -- A command's one operand, the flake.
     operand word named given = case argument of

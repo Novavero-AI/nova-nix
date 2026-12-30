@@ -44,6 +44,7 @@ module Nix.Eval.IO
     searchPathEntryText,
 
     -- * Source files
+    sourceTree,
     ImportTarget (..),
     resolveImportTarget,
     readImportTarget,
@@ -3948,6 +3949,17 @@ withScratchDirectory prefix use = EvalIO $ do
 -- path through the host's accessor.  A host source's path is canonical
 -- lexically already, so no @..@ in it is read through a link.
 data SourceReach = CheckedSource | HostSource
+
+-- | The tree at a path, read through the evaluation's access checks and kept
+-- nowhere.  A link on the way to the path is refused, and one at the path is
+-- the tree, as upstream reads a tree through its source accessor.
+sourceTree :: Text -> EvalIO NAR.NarEntry
+sourceTree path = do
+  accessPathDirect path
+  refuseSymlinkedAncestor path
+  resolved <- evalStoreTextPath path
+  caseHack <- readCaseHack path
+  fst <$> serialiseSource CheckedSource path caseHack resolved
 
 -- | Copy a path (file or directory) to the store, as 'copyPathToStore'
 -- does.

@@ -7,23 +7,28 @@ module Nix.Flake.Archive
     prefetchJson,
 
     -- * A flake and its inputs
+    inputsWithTrees,
+    lockedStorePath,
     archiveJson,
   )
 where
 
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Nix.ErrorText (escapedControls)
-import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext, Scheme (..), lockedInput, narHashText)
+import Nix.Fetch.Input (FetchedInput (..), Input (..), InputContext (..), Scheme (..), inputName, inputNarHash, inputRelativePath, inputToUrlString, lockedInput, narHashText)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, refuse)
 import Nix.Flake.Lock (InputName, LockFile, LockedNode (..), NodeInput (..), NodeKey, lockInputs, lockNodes, nodeKeyText)
 import Nix.Flake.Metadata (countedRevisions)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefJson, flakeRefToString)
+import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath)
 import Nix.Json (Json (..))
+import Nix.Store.Path (StorePath, badStorePathText)
 
 -- ---------------------------------------------------------------------------
 -- One tree
@@ -70,6 +75,25 @@ treeHash = TE.decodeUtf8Lenient . narHashText . fetchedNarHash
 -- ---------------------------------------------------------------------------
 -- A flake and its inputs
 -- ---------------------------------------------------------------------------
+
+-- | The nodes of a lock file that have a tree of their own.  One whose path is
+-- relative is in the tree of the flake that has it as an input, but its own
+-- inputs are here.
+inputsWithTrees :: InputContext -> LockFile -> Map NodeKey (LockedNode NodeKey)
+inputsWithTrees ctx = Map.filter (isNothing . inputRelativePath ctx . flakeInput . nodeLocked) . lockNodes
+
+-- | The store path of the tree a locked reference names, worked out from its
+-- NAR hash.  A reference with none is refused, as only a fetch can tell.
+lockedStorePath :: InputContext -> FlakeRef -> Checked StorePath
+lockedStorePath ctx ref = do
+  name <- inputName attrs >>= either (const (refuse "the name of an input: invalid UTF-8 in string")) pure . TE.decodeUtf8'
+  digest <- inputNarHash (icFeatures ctx) attrs >>= maybe unlocked pure
+  either (refuse . badStorePathText) pure (makeFixedOutputPath name "sha256" NarIngestion digest)
+  where
+    attrs = inputAttrs (flakeInput ref)
+    unlocked = do
+      url <- bytesToTextLossy <$> inputToUrlString ctx [] (flakeInput ref)
+      refuse ("cannot compute store path for unlocked input '" <> url <> "'")
 
 -- | What @flake archive --json@ prints of a flake, given its store path, that
 -- of each node of its lock file that has a tree of its own, and the lock

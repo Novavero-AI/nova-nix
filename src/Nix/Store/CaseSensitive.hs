@@ -16,6 +16,7 @@
 module Nix.Store.CaseSensitive
   ( CaseSensitivity (..),
     probeCaseSensitivity,
+    nearestCaseSensitivity,
     trySetCaseSensitiveDir,
 
     -- * Reading a tree back
@@ -28,6 +29,8 @@ where
 import Data.Text (Text)
 import Nix.Store.Path (isCanonicalStoreText)
 import qualified NovaCache.NAR as NAR
+import qualified System.Directory.OsPath as OsDir
+import System.OsPath (OsPath, decodeFS, takeDirectory)
 
 #if defined(darwin_HOST_OS)
 
@@ -49,6 +52,15 @@ data CaseSensitivity
   | -- | Names differing only by case resolve to one entry.
     CaseInsensitive
   deriving (Eq, Show)
+
+-- | How the filesystem compares names at a path that need not be there yet:
+-- in the directory it is, or in the nearest one above it that is there.
+nearestCaseSensitivity :: OsPath -> IO CaseSensitivity
+nearestCaseSensitivity path = do
+  there <- OsDir.doesDirectoryExist path
+  if there || takeDirectory path == path
+    then decodeFS path >>= probeCaseSensitivity
+    else nearestCaseSensitivity (takeDirectory path)
 
 -- | The case-hack mode a tree on a volume of the given sensitivity is
 -- read back under.  A folding volume holds a case-variant sibling

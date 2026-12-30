@@ -1230,11 +1230,11 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goDerivation _ (sub : _) = Left ("unknown derivation subcommand: " ++ sub ++ " (expected: show)")
     -- Sub-parser for the commands under flake: the flags they share with
     -- others, and what each reads itself ('flakeArgument').
-    goFlake _ [] = Left "flake: expected a subcommand (check, lock, metadata, show or update)"
+    goFlake _ [] = Left "flake: expected a subcommand (archive, check, clone, lock, metadata, prefetch, show or update)"
     goFlake opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goFlake opts (sub : rest) = case lookup sub flakeCommands of
       Just command -> goFlakeCommand command opts rest
-      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: check, lock, metadata, show or update)")
+      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: archive, check, clone, lock, metadata, prefetch, show or update)")
     goFlakeCommand command opts [] = Right opts {optCommand = CmdFlake command}
     goFlakeCommand _ opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goFlakeCommand command opts ("--store" : dir : rest) =
@@ -1250,7 +1250,7 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
       | evaluatesOutputs command,
         Just (apply, rest) <- lookupPathFlag args =
           goFlakeCommand command (apply opts) rest
-      | Just given <- lockFlag (flakeLocker command) args =
+      | Just given <- flakeLocker command >>= (`lockFlag` args) =
           given >>= \(flag, rest) -> goFlakeCommand command (opts {optLockFlags = optLockFlags opts ++ [flag]}) rest
       | Just given <- registryFlag args =
           given >>= \(flag, rest) -> goFlakeCommand command (withRegistryFlag flag opts) rest

@@ -14,6 +14,7 @@ module Test.FlakeCli
     testFlakeShowCLI,
     testFlakeMetadataCLI,
     testFlakeFetchedCLI,
+    testFlakeTreesCLI,
   )
 where
 
@@ -23,7 +24,7 @@ import Control.Monad (filterM)
 import DaemonLink (builtExecutable, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.Either (isLeft)
+import Data.Either (fromRight, isLeft)
 import Data.Foldable (for_)
 import Data.List (isPrefixOf, isSuffixOf, sort)
 import qualified Data.Map.Strict as Map
@@ -37,7 +38,7 @@ import HttpFixture (Reply (..), httpResponse, withCountedDirectoryServer, withHt
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Flake (FlakeCommand (..))
 import Nix.Cli.FlakeOutputs (CheckFlags (..), ChecksBuilt (..), PathsPrinted (..), ShowFlags (..), ShownAs (..))
-import Nix.Cli.FlakeTrees (JsonFlags (..))
+import Nix.Cli.FlakeTrees (ArchiveFlags (..), JsonFlags (..), PrefetchFlags (..))
 import Nix.Cli.Locking (LockFlag (..))
 import Nix.Eval (currentSystemStr)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -161,7 +162,19 @@ testFlakeArguments = do
           ]
           (map parsed [["flake", "metadata", "--json", "./x", "--no-pretty"], ["flake", "metadata", ".", "."]])
           `andThen` assertEqual "pure" (Right False) (purely ["flake", "metadata"])
-          `andThen` assertEqual "locking" False (refusesLocking ["metadata"])
+          `andThen` assertEqual "locking" False (refusesLocking ["metadata"]),
+      runTest "so do the commands that fetch a flake's trees, and only flake archive locks it" $
+        assertEqual
+          "read"
+          [ Right (Cli.CmdFlake (FlakePrefetch Nothing (PrefetchFlags (JsonFlags ShownAsLines Cli.IndentedOnTerminal) (Just "r")))),
+            Right (Cli.CmdFlake (FlakeArchive (Just "./x") (ArchiveFlags (JsonFlags ShownAsJson Cli.IndentedOnTerminal) Gen.DryRun))),
+            Right (Cli.CmdFlake (FlakeClone (Just "./x") (Just "d"))),
+            Left "unknown flake prefetch flag: --dry-run",
+            Left "-f requires a value"
+          ]
+          (map parsed [["flake", "prefetch", "-o", "r"], ["flake", "archive", "--dry-run", "./x", "--json"], ["flake", "clone", "./x", "--dest", "d"], ["flake", "prefetch", "--dry-run"], ["flake", "clone", "-f"]])
+          `andThen` assertEqual "pure" (Right False) (purely ["flake", "prefetch"])
+          `andThen` assertEqual "locking" [False, True, True] (map refusesLocking [["archive"], ["prefetch"], ["clone"]])
     ]
   where
     -- Whether a command is refused a flag that says how a flake is locked.
@@ -1324,15 +1337,90 @@ testFlakeFetchedCLI =
     -- its arguments for the first and the second run.
     commands :: [(Text, [Int], Int -> String -> [String])]
     commands =
-      [ ("metadata", [1, 1], \_ flake -> ["metadata", "--no-write-lock-file", flake])
+      [ ("metadata", [1, 1], \_ flake -> ["metadata", "--no-write-lock-file", flake]),
+        ("prefetch", [1, 0], \_ flake -> ["prefetch", flake]),
+        ("archive", [1, 1], \_ flake -> ["archive", "--no-write-lock-file", flake]),
+        ("clone", [1, 0], \time flake -> ["clone", flake, "--dest", "clone" <> show time])
       ]
     -- A tarball of a tree with these files.
     served files =
       Send . httpResponse "200 OK" . BL.toStrict . Tar.write $
         tarDir "tree" : [tarFile ("tree/" <> file) (BL.fromStrict text) | (file, text) <- files]
     -- Each target's tree is another, as it names the target.  Evaluating the
-    -- template needs the input only once it has read all else.
+    -- template needs the input only once it has read all else.  The flake of
+    -- @flake metadata@ has no lock file, since that fetches an input only to
+    -- lock it.
     flakeWith inputsAt target =
       [ ("flake.nix", "{ inputs.source = { url = \"" <> TE.encodeUtf8 inputsAt <> target <> "\"; flake = false; }; outputs = { self, source }: { templates.default = { path = ./.; welcomeText = source.narHash; }; }; }"),
         ("of", target)
       ]
+        ++ [("flake.lock", lockOf (TE.encodeUtf8 inputsAt <> target) target) | target /= "/metadata.tar"]
+    lockOf url target =
+      let input = "\"type\":\"tarball\",\"url\":\"" <> url <> "\"}"
+          narHash = narHashText (sha256Digest (NAR.serialise (NAR.NarDirectory [("of", NAR.NarRegular False target)])))
+       in "{\"nodes\":{\"root\":{\"inputs\":{\"source\":\"source\"}},\"source\":{\"flake\":false,\"locked\":{\"narHash\":\"" <> narHash <> "\"," <> input <> ",\"original\":{" <> input <> "}},\"root\":\"root\",\"version\":7}"
+
+-- ---------------------------------------------------------------------------
+-- Fetching a flake's trees
+-- ---------------------------------------------------------------------------
+
+-- | @flake prefetch@, @flake archive@ and @flake clone@.
+testFlakeTreesCLI :: IO [Bool]
+testFlakeTreesCLI =
+  withFlakes "flake-trees" [("leaf", [("flake.nix", "{ outputs = { self }: { }; }")]), ("tree", [("file", "text")]), ("work", [("there", "")])] $ \root run -> do
+    links <- symlinksAvailable
+    createDirectoryIfMissing True (root </> "mid")
+    BS.writeFile (root </> "mid" </> "flake.nix") (TE.encodeUtf8 ("{ inputs.leaf.url = \"path:" <> urlPathOf (root </> "leaf") <> "\"; inputs.same.follows = \"leaf\"; outputs = inputs: { }; }"))
+    commits <- makeGitFixture (root </> "repository") [("flake.nix", "{ outputs = { self }: { }; }")]
+    let flake name args = run name "" ("flake" : args)
+        inStore path = Dir.doesPathExist (root </> "store" </> takeFileName (T.unpack path))
+        gitUrl = "git+file://" <> T.unpack (urlPathOf (root </> "repository"))
+        withoutUrl = T.replace (urlPathOf root) "ROOT"
+        paths value = case value of
+          JsonObject members -> [path | Just (JsonString path) <- [Map.lookup "path" members]] ++ concat [paths inner | Just (JsonObject inputs) <- [Map.lookup "inputs" members], inner <- Map.elems inputs]
+          _ -> []
+        printed (_, out, _) = fromRight JsonNull (parseJson (T.concat out))
+    sequence $
+      [ runTestM "flake prefetch puts a tree that holds no flake into the store, and says where" $ do
+          (code, out, err) <- flake "work" ["prefetch", "path:../tree"]
+          json <- flake "work" ["prefetch", "--json", "path:../tree"]
+          let known = printedObject json
+              said = [(path, hash) | Just (JsonString path) <- [Map.lookup "storePath" known], Just (JsonString hash) <- [Map.lookup "hash" known]]
+          held <- traverse (inStore . fst) said
+          pure $
+            assertEqual "json" (["hash", "locked", "original", "storePath"], [True]) (Map.keys known, held)
+              `andThen` assertEqual "line" (ExitSuccess, [], [True]) (code, out, [("Downloaded 'path:ROOT/tree?lastModified=" `T.isPrefixOf` withoutUrl line) && (("' to '" <> path <> "' (hash '" <> hash <> "').") `T.isSuffixOf` line) | line <- err, (path, hash) <- said]),
+        runTestM "flake archive tells the same store paths whether it fetches the inputs or not, and then they are there" $ do
+          _ <- flake "mid" ["lock"]
+          worked <- flake "mid" ["archive", "--json", "--dry-run"]
+          fetched <- flake "mid" ["archive", "--json"]
+          quiet <- flake "mid" ["archive"]
+          held <- traverse inStore (paths (printed fetched))
+          pure $
+            assertEqual "same" (printed worked) (printed fetched)
+              `andThen` assertEqual "there" [True, True] held
+              `andThen` assertEqual "quiet" (ExitSuccess, [], []) quiet,
+        runTestM "flake clone clones a repository" $ do
+          (code, _, _) <- flake "work" ["clone", gitUrl, "--dest", "cloned"]
+          at <- fixtureGit (root </> "work" </> "cloned") ["rev-parse", "HEAD"]
+          pure (assertEqual "cloned" (ExitSuccess, commits) (code, [at])),
+        fails "but not at a revision" (flake "work" ["clone", gitUrl <> "?rev=" <> concatMap T.unpack commits, "--dest", "at"]) ["error: cloning a specific revision is not implemented"],
+        runTestM "and copies any other tree, where nothing is yet" $ do
+          first <- flake "work" ["clone", "path:../tree", "--dest", "copied"]
+          copied <- BS.readFile (root </> "work" </> "copied" </> "file")
+          again <- flake "work" ["clone", "path:../tree", "--dest", "copied"]
+          pure (assertEqual "copied" ((ExitSuccess, [], []), "text") (first, copied) `andThen` assertEqual "again" (ExitFailure 1, [], ["error: cannot clone into existing path \"copied\""]) again),
+        runTestM "a separator after the name of the copy is no part of it" $ do
+          first <- flake "work" ["clone", "path:../tree", "--dest", "parted/"]
+          copied <- BS.readFile (root </> "work" </> "parted" </> "file")
+          again <- flake "work" ["clone", "path:../tree", "--dest", "parted//"]
+          pure (assertEqual "copied" ((ExitSuccess, [], []), "text") (first, copied) `andThen` assertEqual "again" (ExitFailure 1, [], ["error: cannot clone into existing path \"parted//\""]) again),
+        fails "it has to be told where to" (flake "work" ["clone", gitUrl]) ["error: missing flag '--dest'"],
+        fails "an empty path is no answer to that" (flake "work" ["clone", gitUrl, "--dest", ""]) ["error: missing flag '--dest'"]
+      ]
+        ++ [ runTestM "a link keeps a tree that was fetched" $ do
+               (code, _, _) <- flake "work" ["prefetch", "path:../tree", "--out-link", "kept"]
+               target <- Dir.getSymbolicLinkTarget (root </> "work" </> "kept")
+               pure (assertEqual "linked" (ExitSuccess, "source") (code, drop 33 (takeFileName target)))
+           | links
+           ]

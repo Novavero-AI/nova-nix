@@ -4,8 +4,11 @@ module Command.Flake
   )
 where
 
+import Command.FlakeArchive (archiveFlake)
 import Command.FlakeCheck (checkFlakeOutputs)
+import Command.FlakeClone (cloneFlake)
 import Command.FlakeMetadata (showFlakeMetadata)
+import Command.FlakePrefetch (prefetchFlake)
 import Command.FlakeShow (showFlakeOutputs)
 import Command.Locking (LockOptions, lockFlakeWith, readLockFlags, readWholeFlake, updating)
 import Command.NamedFlake (NamedFlake, openNamedFlake, settleFlake)
@@ -15,7 +18,7 @@ import Data.Foldable (traverse_)
 import Data.Maybe (fromMaybe)
 import Nix.Cli.Args (CliOpts (..), flakeByDefault)
 import Nix.Cli.Flake (FlakeCommand (..), flakeLocker)
-import Nix.Cli.Locking (updatedInputs)
+import Nix.Cli.Locking (Locker (..), updatedInputs)
 import Nix.Config (AssignedSettings, NixConfig (..))
 import Nix.Flake.Directory (FlakeSearch (..))
 import Nix.Flake.Lock.Walk (UpdatedInputs)
@@ -27,13 +30,16 @@ import Nix.Substituter (OpeningScope)
 -- environment or a flag has set.
 flakeCommand :: NixConfig -> CliOpts -> AssignedSettings -> IO CommandStore -> OpeningScope -> FilePath -> FlakeCommand -> IO ()
 flakeCommand config opts assigned chosenStore openings dataDir command = do
-  options <- readLockFlags config (flakeLocker command) (optLockFlags opts)
+  options <- readLockFlags config (fromMaybe UsesFlake (flakeLocker command)) (optLockFlags opts)
   case command of
     FlakeLock given -> lockedAs options given
     FlakeUpdate given inputs -> inputsToUpdate inputs >>= \updates -> lockedAs (updating updates options) given
     FlakeCheck given flags -> reading given $ \named store -> checkFlakeOutputs config opts assigned store openings dataDir options flags named
     FlakeShow given flags -> reading given $ \named store -> showFlakeOutputs config opts assigned store openings dataDir options flags named
     FlakeMetadata given flags -> reading given $ \named store -> showFlakeMetadata config opts store openings dataDir options flags named
+    FlakePrefetch given flags -> reading given $ \named store -> prefetchFlake config opts store openings dataDir flags named
+    FlakeArchive given flags -> reading given $ \named store -> archiveFlake config opts store openings dataDir options flags named
+    FlakeClone given to -> reading given $ \named store -> cloneFlake config opts store openings dataDir to named
   where
     lockedAs options given = reading given (\named store -> lockGivenFlake config opts store openings dataDir options named)
     reading given action = do

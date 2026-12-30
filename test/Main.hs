@@ -442,6 +442,7 @@ import Test.FlakeCli
     testFlakeSettingsCLI,
     testFlakeShellCLI,
     testFlakeShowCLI,
+    testFlakeTreesCLI,
   )
 import Test.FlakeInstallable (testFlakeInstallables)
 import Test.FlakeLock (testLockFileChanges, testLockFileInputs, testLockFileReading, testLockFileWriting)
@@ -1010,6 +1011,7 @@ runSuite = do
           testFlakeShowCLI,
           testFlakeMetadataCLI,
           testFlakeFetchedCLI,
+          testFlakeTreesCLI,
           testTarReader,
           testTarSink,
           testTarTimes,
