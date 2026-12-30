@@ -70,17 +70,25 @@ It can be an older one:
 nova-nix self upgrade VERSION
 ```
 
-On Windows a release has to have `self install`, which 0.25.0.0 and the
-releases before it do not. Version 1.9.2 of the installer goes to one of them.
-For an install for every user, add `-Daemon` and run it in a PowerShell window
+The release has to have `self install`, which on Windows 0.25.0.0 and the
+releases before it do not, and on Linux and macOS 0.26.0.0 and the releases
+before it. Version 1.9.2 of the installer goes to one of them. On Linux and
+macOS, with `--daemon` for an install for every user:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.sh | sh -s -- --version 0.26.0.0
+```
+
+On macOS it does not install over a store that nova-nix 0.27.0.0 or later set
+up. Remove that store first, with `nova-nix self uninstall --remove-store`, and
+`--daemon` for an install for every user.
+
+On Windows, with `-Daemon` for an install for every user, in a PowerShell window
 that runs as administrator:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.ps1))) -Version 0.25.0.0
 ```
-
-On Linux and macOS a release has to have `self install` too, which 0.26.0.0 and
-the releases before it do not.
 
 ## When an upgrade stops
 

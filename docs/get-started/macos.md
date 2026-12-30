@@ -8,8 +8,7 @@ needs another Nix installation, a compiler or git.
 ## What you need
 
 - macOS 26 or newer on Apple silicon.
-- Your password. The installer uses `sudo` to create the store volume and asks
-  for it.
+- Your password, which `sudo` asks for to create the store's volume.
 - No other Nix installation. Where upstream Nix manages `/nix/store`, nova-nix
   needs a store of its own, which this page does not set up.
 
@@ -17,16 +16,16 @@ needs another Nix installation, a compiler or git.
 
 In Terminal, as yourself:
 
-```console
-$ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
 ```
 
-The installer checks the release against its published checksums, puts
-nova-nix in `~/.nova-nix`, creates the store at `/nix` and adds nova-nix to
-`PATH` in your shell's startup files, including `~/.zshenv`. The store is a
-case-sensitive APFS volume of its own, named `nova-nix Store`, that is not
-encrypted even when FileVault is on. Open a new terminal, so your shell reads
-the changed startup files, and check that nova-nix runs:
+This checks the release against its published checksums and runs it. nova-nix
+says what it will do and asks before it does it: it puts itself in
+`~/.nova-nix`, creates the store in `/nix` and adds a line to your shells'
+startup files that puts nova-nix on `PATH`. The store is a case-sensitive APFS
+volume of its own, named `nova-nix Store`, encrypted where FileVault is on. Open
+a new terminal, so your shell reads the startup files, and check that it runs:
 
 ```console
 $ nova-nix eval --expr '1 + 2'
@@ -75,21 +74,23 @@ as `history` numbers them.
 
 ## Uninstall
 
-Run the installer with `--uninstall` and `--remove-store`. That removes
-nova-nix, the lines the installer added to your startup files, the store and
-your profiles. It may ask for your password again, to
-delete the `nova-nix Store` volume, and macOS then removes the empty `/nix` at
-its next restart:
-
-```console
-$ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --remove-store
+```sh
+nova-nix self uninstall
 ```
 
-Leave out `--remove-store` to keep the store, so a later install finds
-everything you built or downloaded.
+It says what it would remove and asks before it does. It keeps the store in
+`/nix`, so a later install finds everything you built or downloaded. To remove
+the store, your profiles and what nova-nix has downloaded as well:
 
-The `result` link the build left in the current folder leads into the store
-that is gone. `rm result` removes the link alone:
+```sh
+nova-nix self uninstall --remove-store
+```
+
+`nova-nix self uninstall --help` says what each removes and what it leaves.
+After `--remove-store`, macOS removes the empty `/nix` at its next restart.
+
+After `--remove-store`, the `result` link the build left in the current folder
+leads into a store that is gone. This removes the link alone:
 
 ```console
 $ rm result

@@ -54,10 +54,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The Windows installer asks before it installs, and nobody can answer
-      # here, so its page shows the command in a block that is not run and
-      # this gives the answer.
-      - name: Install nova-nix as the Windows page says
+      # The installer asks before it installs, and nobody can answer here, so
+      # each page shows the command in a block that is not run and these give
+      # the answer.
+      - name: Install nova-nix as the page says (Linux and macOS)
+        if: runner.os != 'Windows'
+        run: curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --yes
+
+      - name: Install nova-nix as the page says (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         run: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Yes'
