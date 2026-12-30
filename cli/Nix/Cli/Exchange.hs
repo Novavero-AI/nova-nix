@@ -798,10 +798,9 @@ describeUpgrade host install root from offer =
 
 -- | How a release is put in an install's folder.
 data Steps = Steps
-  { -- | Writes the release in the second folder, which is not there, given the
-    -- folder it arrives in, and answers the path in the second of every file
-    -- and folder written.
-    fillRelease :: !(FilePath -> FilePath -> ExceptT Text IO [FilePath]),
+  { -- | Writes the release in this folder, which is not there, and answers the
+    -- path in it of every file and folder written.
+    fillRelease :: !(FilePath -> ExceptT Text IO [FilePath]),
     -- | Checks the release's program, at this path, once it is there.
     checkProgram :: !(FilePath -> IO (Either Text ())),
     -- | Says that it waits.
@@ -931,7 +930,7 @@ replaceRelease steps root = do
     -- Answers what a whole release has in its folder and in its @bin@.
     arrive = do
       lift (createDirectoryIfMissing True next *> patiently says (const True) next empty)
-      placed <- fillRelease steps next release
+      placed <- fillRelease steps release
       unless (programEntry `elem` placed) (throwError ("the release's archive does not hold " <> T.pack programEntry))
       ExceptT (checkProgram steps (release </> programEntry))
       gone <- lift (filterM (fmap not . doesPathExist . (release </>)) placed)

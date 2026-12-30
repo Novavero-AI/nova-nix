@@ -227,7 +227,7 @@ perform say places = \case
 place :: (Text -> IO ()) -> Places -> Maybe Service -> FilePath -> IO (Either Text ())
 place say places served from = do
   let root = programFolder places
-      fill _ to = do
+      fill to = do
         placed <- copyRelease say (const False) from to
         liftIO (traverse_ (setMode . (to </>)) placed)
         pure placed

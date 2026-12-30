@@ -354,7 +354,7 @@ perform say places = \case
       Dir.createDirectoryIfMissing True (root </> binFolder)
       replaceRelease
         Steps
-          { fillRelease = \_ to -> copyRelease say heldByAnother from to,
+          { fillRelease = copyRelease say heldByAnother from,
             checkProgram = check,
             sayWaiting = say,
             servedBy = service,
