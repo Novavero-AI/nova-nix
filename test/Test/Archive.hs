@@ -6,6 +6,7 @@
 module Test.Archive
   ( testTarReader,
     testTarSink,
+    testTarTimes,
     testArchiveProperties,
     testFetchTarballIO,
     archiveOf,
@@ -32,7 +33,7 @@ import qualified Codec.Compression.GZip as GZip
 import Control.Exception (evaluate)
 import Control.Monad (void)
 import Control.Monad.State.Strict (State, evalState, gets, modify, state)
-import Data.Bifunctor (second)
+import Data.Bifunctor (bimap, second)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -52,7 +53,7 @@ import Nix.Compression.Stream (Compression (Bzip2, Uncompressed), compressionOf)
 import Nix.Eval (unrestrictedPolicy)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (newEvalStateWith)
-import Nix.Fetch.Archive (Allowance (..), ArchiveEntry (..), ArchiveNode (..), ArchiveSink, FetchFailure (..), Opening (..), Unpacking (..), drainFile, emptySink, finishSink, limitedSink, readArchive, sinkEntry, sinkRemainingBytes, unpackArchive, unpackDirectory)
+import Nix.Fetch.Archive (Allowance (..), ArchiveEntry (..), ArchiveNode (..), ArchiveSink, DatedTree (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainFile, emptySink, finishDated, finishSink, limitedSink, readArchive, sinkEntry, sinkRemainingBytes, unpackArchive, unpackDirectory)
 import Nix.Fetch.Tar (TarFailure (..), TarStep (..), tarReader)
 import Nix.Fetch.Tree (Blob (..), NarPiece (..), Tree (..), blobFile, dereferenceSingleton, narPieces)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
@@ -78,7 +79,11 @@ import Test.Zip (deflated, directoryMember, gitArchive, stored, withMode, zipOf)
 -- | Unpack an archive's bytes, fed in the chunks given, with each file's
 -- contents as its blob.
 unpackChunks :: [ByteString] -> ([Text], Either FetchFailure (Tree ByteString))
-unpackChunks chunks = evalState (readArchive (Unpacking OpenedStream finishSink Unbounded (const 0)) pull store) (chunks, [])
+unpackChunks = unpackChunksTo finishSink
+
+-- | 'unpackChunks' for what the finish makes of the entries.
+unpackChunksTo :: Finish ByteString result -> [ByteString] -> ([Text], Either FetchFailure result)
+unpackChunksTo finish chunks = evalState (readArchive (Unpacking OpenedStream finish Unbounded (const 0)) pull store) (chunks, [])
   where
     pull :: State ([ByteString], [ByteString]) (Either Text ByteString)
     pull = state $ \(remaining, held) -> case remaining of
@@ -455,7 +460,7 @@ placedIn = go []
         (Right updated, given) -> go (warnings ++ given) updated rest
 
 at :: ByteString -> ArchiveNode Text -> ArchiveEntry Text
-at = ArchiveEntry
+at path node = ArchiveEntry path node 0
 
 -- | The rules of upstream's tar sink.
 testTarSink :: IO [Bool]
@@ -644,6 +649,73 @@ testArchiveProperties = do
               [] -> [remaining]
 
 -- ---------------------------------------------------------------------------
+-- Times
+-- ---------------------------------------------------------------------------
+
+-- | A header block with another modification time field, of 12 bytes.
+withTimeField :: ByteString -> ByteString -> ByteString
+withTimeField time block = withChecksum (BS.take 136 block <> time <> BC.replicate 8 ' ' <> BS.drop 156 block)
+
+-- | A ustar member with a time in its header.
+memberAt :: Int -> Char -> ByteString -> ByteString -> ByteString -> ByteString
+memberAt time flag name link body = withTimeField (octal 12 time) (headerBlock MagicUstar flag name (BS.length body) link) <> blocks body
+
+-- | The warnings an archive gives, and when its tree was last modified, or
+-- why it does not unpack.
+modifiedOf :: ByteString -> ([Text], Either Text Int64)
+modifiedOf bytes = bimap fetchMessage datedModified <$> unpackChunksTo finishDated [bytes]
+
+-- | An archive is dated by its newest entry, whatever becomes of that entry
+-- in the tree, and an entry by its pax record or else its header.
+testTarTimes :: IO [Bool]
+testTarTimes = do
+  putStrLn "fetch/tar-times"
+  let pax value = member MagicUstar 'x' "PaxHeader" "" (paxBytes [("mtime", value)])
+      dated = memberAt 100 '0' "f" "" "x" <> endMark
+      ofPax value = modifiedOf (pax value <> dated)
+      malformed time = (["getting archive member 'f': Ignoring malformed pax mtime"], Right time)
+      ofField field = modifiedOf (withTimeField field (headerBlock MagicUstar '0' "f" 0 "") <> endMark)
+  newest <-
+    quickCheckPasses $
+      QC.forAll (QC.listOf ((,) <$> QC.elements ["a", "b", "c/d", ""] <*> QC.oneof [QC.arbitrary, QC.choose (0, 2000000000)])) $ \entries ->
+        let place sink (path, time) = sink >>= \current -> fst (sinkEntry current (ArchiveEntry path ArchiveDirectory time))
+         in (datedModified <$> (foldl' place (Right emptySink) entries >>= finishDated)) == Right (maximum (0 : map snd entries))
+  sequence
+    [ runTest "a tree is dated by the newest entry placed, and by the epoch when none is later" newest,
+      runTest "every kind of entry counts, and so does the directory taken as the root" $
+        assertEqual
+          "times"
+          (replicate 4 ([], Right 900))
+          [ modifiedOf (BS.concat [memberAt a '5' "top/" "" "", memberAt b '0' "top/f" "" "x", memberAt c '1' "top/hard" "top/f" "", memberAt d '2' "top/soft" "f" "", endMark])
+          | (a, b, c, d) <- [(900, 1, 2, 3), (1, 900, 2, 3), (1, 2, 900, 3), (1, 2, 3, 900)]
+          ],
+      runTest "an entry that a later one replaces counts" $
+        assertEqual "time" ([], Right 900) (modifiedOf (memberAt 900 '0' "f" "" "x" <> memberAt 5 '0' "f" "" "y" <> endMark)),
+      runTest "a time in a header is octal, or base 256, before the epoch too" $
+        assertEqual
+          "times"
+          [([], Right 0o17777777777), ([], Right 0x200000000), ([], Right 0)]
+          [ofField "17777777777\0", ofField (BS.pack [0x80, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]), ofField (BS.replicate 12 0xff)],
+      runTest "a pax time stands in place of the header's, the earlier one too" $
+        assertEqual "times" [([], Right 1234567), ([], Right 7), ([], Right 0)] (map ofPax ["1234567", "7", "-5"]),
+      runTest "a pax time is of the entry after it alone" $
+        assertEqual "time" ([], Right 100) (modifiedOf (pax "7" <> memberAt 0 '0' "e" "" "" <> dated)),
+      runTest "a pax time loses its fraction, however long" $
+        assertEqual "times" (replicate 3 ([], Right 1234567)) (map ofPax ["1234567.999999999", "1234567.", "1234567.12345678901"]),
+      runTest "a pax time with no digits is the epoch" $
+        assertEqual "times" (replicate 3 ([], Right 0)) (map ofPax ["", "-", ".5"]),
+      runTest "a malformed pax time warns, naming the member, and leaves the header's" $
+        assertEqual "times" (replicate 6 (malformed 100)) (map ofPax ["soon", "5x", "5.x", "5.123456789x", "+5", "9223372036854775808"]),
+      runTest "the longest seconds of 64 bits are a pax time" $
+        assertEqual "time" ([], Right maxBound) (ofPax "9223372036854775807"),
+      runTest "a pax time of more than 128 bytes is refused, and one of 128 is read" $
+        assertEqual
+          "times"
+          [([], Right 5), ([], Left "cannot get archive member name: Ignoring malformed pax mtime")]
+          [ofPax (BC.replicate 127 '0' <> "5"), ofPax (BC.replicate 128 '0' <> "5")]
+    ]
+
+-- ---------------------------------------------------------------------------
 -- fetchTarball
 -- ---------------------------------------------------------------------------
 
@@ -748,7 +820,7 @@ testFetchTarballIO = do
           createDirectoryIfMissing True scratch
           source <- chunkSource (BL.toChunks (archiveOf [file "PK\x03\x04name" "x"]))
           (_, unpacked) <- unpackArchive scratch source
-          contents <- traverse (readBlobs scratch) unpacked
+          contents <- traverse (readBlobs scratch . datedTree) unpacked
           pure (assertEqual "tree" (Right (dir [("PK\x03\x04name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
         runTestM "a compressed tar whose first name begins as a zip's entry does is read as tar, as the bids are made once the compression is removed" $ do
           let scratch = root </> "compressed-bid-scratch"
@@ -756,7 +828,7 @@ testFetchTarballIO = do
           createDirectoryIfMissing True scratch
           source <- chunkSource (BL.toChunks (GZip.compress (archiveOf [file "PK\x03\x04name" "x"])))
           (_, unpacked) <- unpackArchive scratch source
-          contents <- traverse (readBlobs scratch) unpacked
+          contents <- traverse (readBlobs scratch . datedTree) unpacked
           pure (assertEqual "tree" (Right (dir [("PK\x03\x04name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
         runTestM "a compressed tar whose first name begins as a bzip2 stream does is read as tar, as libarchive's bzip2 bid also asks for a block or end-of-stream magic" $ do
           let scratch = root </> "bzip2-bid-scratch"
@@ -764,7 +836,7 @@ testFetchTarballIO = do
           createDirectoryIfMissing True scratch
           source <- chunkSource (BL.toChunks (GZip.compress (archiveOf [file "BZh9name" "x"])))
           (_, unpacked) <- unpackArchive scratch source
-          contents <- traverse (readBlobs scratch) unpacked
+          contents <- traverse (readBlobs scratch . datedTree) unpacked
           pure (assertEqual "tree" (Right (dir [("BZh9name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
         runTest "a bzip2 stream is told by a block size digit and then a block or end-of-stream magic, in the 14 bytes of the smallest stream" $
           let stream :: ByteString -> ByteString -> ByteString
@@ -812,7 +884,7 @@ testFetchTarballIO = do
           (warnings, unpacked) <- unpackArchive scratch source
           case unpacked of
             Left failure -> pure (Fail (fetchMessage failure))
-            Right tree -> do
+            Right (DatedTree tree _) -> do
               contents <- readBlobs scratch tree
               pure (assertEqual "unpacked" ([], [0, 1], dir [("a", TreeFile False "first"), ("b", TreeFile False "second"), ("l", TreeSymlink "a")]) (warnings, blobNumbers tree, contents))
       ]

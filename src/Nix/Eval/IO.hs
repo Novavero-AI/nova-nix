@@ -287,11 +287,12 @@ import Nix.Eval.Types
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.AccessToken (AccessTokens)
-import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
+import Nix.Fetch.Archive (DatedTree (..), FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
 import Nix.Fetch.Cache
   ( Decision (..),
     DownloadCache (..),
+    Downloaded (..),
     Entry (..),
     Key (..),
     decide,
@@ -3656,7 +3657,7 @@ fetchArchive tree parsed name pin = do
 -- ('isZipUrl', as @downloadTarball_@ in tarball.cc decides), is
 -- downloaded to a file first, so the archive is read through its central
 -- directory, as upstream reads it.
-downloadArchive :: EvalState -> FilePath -> TarballUrl -> DownloadSource -> Maybe (ETag, Entry) -> IO (Either Text (Delivery Entry ([Text], Either FetchFailure (Tree Blob))))
+downloadArchive :: EvalState -> FilePath -> TarballUrl -> DownloadSource -> Maybe (ETag, Entry) -> IO (Either Text (Delivery Entry ([Text], Either FetchFailure (DatedTree Blob))))
 downloadArchive st scratch parsed source held
   | isZipUrl (tarballParsedUrl parsed) = downloadFileConditional (esLogger st) (esTransferPolicy st) held url source archive >>= traverse (traverse (const (unpackArchiveFile scratch archive)))
   | otherwise = withUrlBodyConditional (esLogger st) (esTransferPolicy st) held url source (unpackArchive scratch)
@@ -3697,7 +3698,7 @@ fetchFile credential url name pin = do
       | Just message <- pinMismatch pin digest = pure (Left (FetchFailure [] message))
       | otherwise = do
           path <- addFixedOutputFile Fetched name bytes
-          pure (Right (path, digest))
+          pure (Right (path, Downloaded {downloadedDigest = digest, downloadedModified = 0}))
       where
         digest = sha256Digest bytes
 
@@ -3774,14 +3775,14 @@ fetchIngestion kind = case kind of
 -- The caller gives the kind of fetch, the URL, the name the result is
 -- stored under, the pin its digest is held to, and how a body is
 -- downloaded (given the held copy to ask about) and added to the store
--- (giving the store path and the digest the entry keeps).
+-- (giving the store path and what the entry keeps of it).
 cachedFetch ::
   FetchKind ->
   Text ->
   Text ->
   Maybe (BS.ByteString, BS.ByteString -> Text) ->
   (Maybe (ETag, Entry) -> IO (Either Text (Delivery Entry body))) ->
-  (body -> EvalIO (Either FetchFailure (Text, BS.ByteString))) ->
+  (body -> EvalIO (Either FetchFailure (Text, Downloaded))) ->
   EvalIO (Either FetchFailure Text)
 cachedFetch kind url name pin download store = do
   available <- EvalIO (asks esDownloadCache) >>= wrapIO
@@ -3800,22 +3801,22 @@ cachedFetch kind url name pin download store = do
             _ -> decide (dcTtl cache) now held
       case decision of
         Download -> transfer (Just cache) Nothing
-        UseHeld entry -> reuse (entryDigest entry)
+        UseHeld entry -> reuse entry
         Revalidate entry -> transfer (Just cache) (Just entry)
   where
     key = fetchKey kind url name
     method = fetchIngestion kind
-    reuse = reuseHeld name method pin
+    reuse = reuseHeld name method pin . downloadedDigest . entryDownloaded
     transfer cache held = do
       delivered <- wrapIO (download (held >>= validatorOf))
       case delivered of
         Left message -> failedTransfer held message
         Right (Delivered provenance body) -> do
           stored <- store body
-          traverse (\(path, digest) -> path <$ traverse_ (\kept -> keepDownload kept key (keptUrls kind (pvUrls provenance)) (pvETag provenance) digest) cache) stored
+          traverse (\(path, downloaded) -> path <$ traverse_ (\kept -> keepDownload kept key (keptUrls kind (pvUrls provenance)) (pvETag provenance) downloaded) cache) stored
         Right (NotModified entry provenance) -> do
-          result <- reuse (entryDigest entry)
-          traverse (\path -> path <$ traverse_ (\kept -> keepDownload kept key (keptUrls kind (pvUrls provenance)) (notModifiedETag key entry (pvETag provenance)) (entryDigest entry)) cache) result
+          result <- reuse entry
+          traverse (\path -> path <$ traverse_ (\kept -> keepDownload kept key (keptUrls kind (pvUrls provenance)) (notModifiedETag key entry (pvETag provenance)) (entryDownloaded entry)) cache) result
     -- What a request carries to ask whether an entry is current: its
     -- validator, when it has one.
     validatorOf entry = case entryETag entry of
@@ -3824,14 +3825,14 @@ cachedFetch kind url name pin download store = do
     failedTransfer held message = case (kind, held) of
       (FileFetch, Just entry) -> do
         warnMessage (message <> "; using cached version")
-        reuse (entryDigest entry)
+        reuse entry
       _ -> pure (Left (FetchFailure [] message))
 
 -- | Whether the store holds what an entry names.  A store that is told
 -- what is wanted is told of it first, so that it is not collected before
 -- the fetch's result is used.
 entryHeld :: Text -> FileIngestionMethod -> Entry -> EvalIO Bool
-entryHeld name method entry = case makeFixedOutputPath name "sha256" method (entryDigest entry) of
+entryHeld name method entry = case makeFixedOutputPath name "sha256" method (downloadedDigest (entryDownloaded entry)) of
   Left _ -> pure False
   Right sp -> do
     st <- EvalIO ask
@@ -3850,10 +3851,10 @@ reuseHeld name method pin digest = case pinMismatch pin digest of
 -- | Keep a download in the cache under each URL given ('keptUrls'), with
 -- the validator it is to be asked about next.  A cache that cannot be
 -- written is warned of, and the download stands.
-keepDownload :: DownloadCache -> Key -> NE.NonEmpty Text -> Maybe ETag -> BS.ByteString -> EvalIO ()
-keepDownload cache key urls validator digest = do
+keepDownload :: DownloadCache -> Key -> NE.NonEmpty Text -> Maybe ETag -> Downloaded -> EvalIO ()
+keepDownload cache key urls validator downloaded = do
   now <- clockSeconds
-  let entry = Entry {entryTime = now, entryETag = validator, entryDigest = digest}
+  let entry = Entry {entryTime = now, entryETag = validator, entryDownloaded = downloaded}
   outcomes <- wrapIO (traverse (\url -> recordEntry cache (withKeyUrl url key) entry) (NE.toList urls))
   case lefts outcomes of
     failure : _ -> warnMessage ("cannot update the download cache: " <> T.pack (displayException failure))
@@ -3866,8 +3867,8 @@ clockSeconds = wrapIO (floor <$> getPOSIXTime)
 -- | Hash a fetched tree's NAR, hold it to the pin, and restore it at the
 -- store path its name and hash give, as a fetch result.  The tree's files
 -- are read from the scratch directory the fetch wrote them to.
-storeArchive :: FilePath -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> Tree Blob -> EvalIO (Either FetchFailure (Text, BS.ByteString))
-storeArchive scratch name pin tree = do
+storeArchive :: FilePath -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> DatedTree Blob -> EvalIO (Either FetchFailure (Text, Downloaded))
+storeArchive scratch name pin (DatedTree tree modified) = do
   Hash.NixHash digest <- wrapIO (treeNarHash scratch tree)
   case pin of
     Just (expected, mismatch) | expected /= digest -> pure (Left (FetchFailure [] (mismatch digest)))
@@ -3877,7 +3878,7 @@ storeArchive scratch name pin tree = do
       writtenFor Fetched sp (NarWrite name <$> wrapIO (treeNarBytes scratch tree)) $
         placeInDirectory sp (unpackFetchedTree scratch tree digest)
       recordStoreWrite Fetched destPath [] SP.WriteRecursive
-      pure (Right (destPath, digest))
+      pure (Right (destPath, Downloaded {downloadedDigest = digest, downloadedModified = modified}))
 
 -- | Unpack a fetched tree at the path given from its NAR, whose SHA-256 is
 -- given, streamed into the store's unpack sink so its names are spelled for

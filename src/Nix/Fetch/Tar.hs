@@ -55,6 +55,8 @@ data TarEntry = TarEntry
     tarPath :: !ByteString,
     -- | The owner's execute bit of the entry's mode.
     tarExecutable :: !Bool,
+    -- | When the entry was last modified, in seconds since the epoch.
+    tarModified :: !Int64,
     -- | What libarchive warns of while reading the entry's headers: the
     -- last warning, as its error string holds only the last.
     tarWarning :: !(Maybe Text)
@@ -400,6 +402,8 @@ data Pending = Pending
   { pendingPath :: !(Maybe ByteString),
     pendingLink :: !(Maybe ByteString),
     pendingSize :: !(Maybe Int64),
+    -- | When the entry was last modified, by a pax record.
+    pendingModified :: !(Maybe Int64),
     pendingSparse :: !Bool,
     pendingWarning :: !(Maybe Text),
     -- | Whether the headers seen are written plainly, apart from what
@@ -418,7 +422,7 @@ data Pending = Pending
   }
 
 noPending :: Pending
-noPending = Pending Nothing Nothing Nothing False Nothing True False BS.empty [] False
+noPending = Pending Nothing Nothing Nothing Nothing False Nothing True False BS.empty [] False
 
 -- | Whether the headers before an entry's own leave no doubt about it.
 undisputed :: Pending -> Bool
@@ -592,13 +596,14 @@ applyNames names pending =
     }
 
 -- | What a pax key is for.
-data PaxKey = PathKey | LinkKey | SizeKey | SparseKey | OtherKey
+data PaxKey = PathKey | LinkKey | SizeKey | ModifiedKey | SparseKey | OtherKey
 
 paxKeyOf :: ByteString -> PaxKey
 paxKeyOf key
   | key == "path" = PathKey
   | key == "linkpath" = LinkKey
   | key == "size" = SizeKey
+  | key == "mtime" = ModifiedKey
   | "GNU.sparse." `BS.isPrefixOf` key = SparseKey
   | otherwise = OtherKey
 
@@ -612,12 +617,12 @@ data PaxRecord = PaxRecord
   }
 
 -- | Read a pax body a record at a time, as libarchive does, and keep only
--- what it applies: the size, a sparse marker and the names, which are set
--- once the body is read through.  A malformed record warns and ends the
--- reading, the rest of the body passed over, and the names before it are
--- not set; a value is applied before its record's newline is checked.  A
--- global body applies nothing and refuses the attributes that libarchive
--- would have to apply to every entry.
+-- what it applies: the size, the time of the last modification, a sparse
+-- marker and the names, which are set once the body is read through.  A
+-- malformed record warns and ends the reading, the rest of the body passed
+-- over, and the names before it are not set; a value is applied before its
+-- record's newline is checked.  A global body applies nothing and refuses
+-- the attributes that libarchive would have to apply to every entry.
 --
 -- @finish@ goes on from the headers once the body, with its padding, is
 -- read.
@@ -651,6 +656,9 @@ paxBody scope finish marking size = records marking (PaxNames Nothing Nothing) s
           | len > paxNumberLimit -> failFor pending ""
           | otherwise ->
               collect (fromIntegral len) bytes sized (const metadataShort)
+        ModifiedKey
+          | len > paxTimeLimit -> failFor pending malformedModified
+          | otherwise -> collect (fromIntegral len) bytes modified (const (failFor pending malformedModified))
         SparseKey -> ignored pending {pendingSparse = True}
         OtherKey -> ignored pending
       where
@@ -677,6 +685,13 @@ paxBody scope finish marking size = records marking (PaxNames Nothing Nothing) s
           | otherwise = terminated (plainIf (isDecimal v && isNothing (pendingSize pending)) pending {pendingSize = Just number}) names left
           where
             number = baseN 10 v
+        -- A malformed time leaves the entry the one it has.
+        modified v = terminated (plainIf (onOneLine v) dated) names left
+          where
+            dated = case paxTime v of
+              Just time -> pending {pendingModified = Just time}
+              Nothing -> pending {pendingWarning = Just malformedModified}
+        malformedModified = "Ignoring malformed pax mtime"
     -- A record ends in a newline, checked once its value is applied.
     terminated pending names remaining bytes =
       peeking 1 bytes check (failFor pending "Truncated tar archive detected while completing pax attribute")
@@ -704,6 +719,26 @@ paxLineLimit = 99999999
 -- | The longest number a pax record may hold, as libarchive reads one.
 paxNumberLimit :: Int64
 paxNumberLimit = 64
+
+-- | The longest time a pax record may hold, as libarchive reads one.
+paxTimeLimit :: Int64
+paxTimeLimit = 128
+
+-- | The whole seconds of a time a pax record gives: decimal digits after an
+-- optional minus sign, then nothing, or a point and the digits of a
+-- fraction.  libarchive takes a time with no digits for 0, and refuses
+-- seconds that 64 bits do not hold.
+paxTime :: ByteString -> Maybe Int64
+paxTime value
+  | seconds > toInteger (maxBound :: Int64) || not wellEnded = Nothing
+  | otherwise = Just (fromInteger (if negative then negate seconds else seconds))
+  where
+    negative = BS.take 1 value == BS.singleton minus
+    (whole, rest) = BS.span isDigit (if negative then BS.drop 1 value else value)
+    seconds = BS.foldl' (\acc c -> acc * 10 + toInteger (c - zero)) 0 whole
+    wellEnded = case BS.uncons rest of
+      Nothing -> True
+      Just (c, fraction) -> c == point && BS.all isDigit fraction
 
 -- | The first record of what is left of a pax body, from the window
 -- libarchive looks at, or why it is malformed.
@@ -736,7 +771,11 @@ onOneLine = BS.notElem lineFeed
 
 -- | Whether a value is decimal digits alone.
 isDecimal :: ByteString -> Bool
-isDecimal digits = not (BS.null digits) && BS.all (\c -> c >= zero && c <= nine) digits
+isDecimal digits = not (BS.null digits) && BS.all isDigit digits
+
+-- | Whether a byte is a decimal digit.
+isDigit :: Word8 -> Bool
+isDigit c = c >= zero && c <= nine
 
 -- | The length a record opens with, and the bytes it and the space after
 -- it take.
@@ -855,6 +894,7 @@ entryHeader format pending block rest
       TarEntry
         { tarPath = path,
           tarExecutable = testBit (fieldNumber modeField block) ownerExecuteBit,
+          tarModified = fromMaybe (fieldNumber mtimeField block) (pendingModified pending),
           tarWarning = pendingWarning pending
         }
     next after
@@ -982,10 +1022,11 @@ truncatedDataMessage = "Truncated tar archive detected while reading data"
 -- Bytes
 -- ---------------------------------------------------------------------------
 
-space, tab, minus, zero, seven, nine, equals, lineFeed, slash, upperA, upperZ, lowerA, lowerZ :: Word8
+space, tab, minus, point, zero, seven, nine, equals, lineFeed, slash, upperA, upperZ, lowerA, lowerZ :: Word8
 space = 0x20
 tab = 0x09
 minus = 0x2d
+point = 0x2e
 zero = 0x30
 seven = 0x37
 nine = 0x39
