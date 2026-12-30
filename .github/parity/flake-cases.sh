@@ -1933,6 +1933,33 @@ lockCases() {
   fi
   echo
 
+  echo "== a relative input whose flake.nix was edited after it was locked =="
+  # Four rows of a flake with a relative input: a name for it, what became of an
+  # input in the relative one's flake.nix, that file as it is now, the lock file
+  # from before, and how the two sides' evals are compared.
+  edited() {
+    local name="edited-$1"
+    flake "$name" '{ inputs.sub.url = "path:./sub"; outputs = { self, sub }: { inherit (sub) value; }; }' "$4"
+    mkdir "$flakes/$name/sub"
+    printf '%s\n' "$3" >"$flakes/$name/sub/flake.nix"
+    settle "$flakes/$name"
+    inCopyOf "$flakes/$name" writing lockFile running "$5" "eval of a relative input with an input $2" eval --json .#value
+    locks "flake lock of a relative input with an input $2" "$name" lock
+    after "flake lock" locks "a second flake lock of a relative input with an input $2" "$name" lock
+    inCopyOf "$flakes/$name" writing lockFile running sameProduct "flake update of a relative input with an input $2" flake update sub
+  }
+  if upstreamAtLeast 2.34.9; then
+    # A flake.nix whose input leaf is the flake named.
+    takingLeaf() { printf '{ inputs.leaf.url = "path:%s"; outputs = { self, leaf }: { inherit (leaf) value; }; }' "$flakes/$1"; }
+    local lockedWith lockedWithout
+    lockedWith=$(lockOf "\"sub\":{\"inputs\":{\"leaf\":\"leaf\"},\"locked\":{\"path\":\"./sub\",\"type\":\"path\"},\"original\":{\"path\":\"./sub\",\"type\":\"path\"},\"parent\":[]},$(pathNode leaf leaf),$(rootNode '{"sub":"sub"}')")
+    lockedWithout=$(lockOf "$(relativeNode sub ./sub),$(rootNode '{"sub":"sub"}')")
+    edited added added "$(takingLeaf leaf)" "$lockedWithout" sameMessageLine
+    edited removed removed '{ outputs = { self }: { value = "sub alone"; }; }' "$lockedWith" sameMessageLine
+    edited moved "given another URL" "$(takingLeaf other)" "$lockedWith" sameOutput
+  fi
+  echo
+
   echo "== flake lock with its flags =="
   inCopyOf "$flakes/one" writing otherLockFile prints "flake lock with --output-lock-file" flake lock --output-lock-file other.lock
   inCopyOf "$flakes/one" writing lockFile prints "flake lock with --reference-lock-file" flake lock --reference-lock-file "$flakes/gaining/flake.lock"
