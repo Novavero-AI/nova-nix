@@ -1032,6 +1032,31 @@
       ]
     },
     {
+      "description": "Does what `flake metadata` does, and warns that this name for it is deprecated, as `nix flake info` does.\n\nWhat the flake asks for in its `nixConfig` is not used. `--accept-flake-config` and `--no-accept-flake-config` are taken and have no effect.\n\nThe experimental feature `flakes` has to be on. An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. With an input that is not locked, such as a Git work tree with changes, the file is not written, with a warning, unless `--allow-dirty-locks` is given. A flake that has no place for the file, such as one on GitHub or in the store, is refused where the file would have to change, unless a flag such as `--no-write-lock-file` or `--output-lock-file` keeps it from being written there.",
+      "examples": [
+        {
+          "arguments": [
+            "flake",
+            "info"
+          ],
+          "command": "nova-nix flake info",
+          "description": "Print what is known of the working directory's flake.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix flake info",
+      "synopsis": [
+        {
+          "summary": "Print what `flake metadata` prints, under a deprecated name",
+          "usage": "nova-nix flake info FLAKE"
+        },
+        {
+          "summary": "Print it of the working directory's flake",
+          "usage": "nova-nix flake info"
+        }
+      ]
+    },
+    {
       "description": "Fetches the tree that `FLAKE` names into the store, as `nix flake prefetch` does, and says on stderr where it is and what its NAR hash is, or with `--json` prints an object with both and with the reference as it was fetched and as it locks the tree. The tree need not hold a flake.\n\nThe registries are asked of any reference, also of one that is no flake ID, whatever `use-registries` says.\n\nWhat the flake asks for in its `nixConfig` is not used. `--accept-flake-config` and `--no-accept-flake-config` are taken and have no effect.\n\nThe experimental feature `flakes` has to be on.",
       "examples": [
         {
@@ -2899,6 +2924,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix flake clone",
@@ -2928,6 +2954,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix flake clone",
@@ -2957,6 +2984,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix flake clone",
@@ -2986,6 +3014,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix flake clone",
@@ -3026,6 +3055,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3051,6 +3081,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3076,6 +3107,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3100,6 +3132,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3123,6 +3156,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3253,6 +3287,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3278,6 +3313,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3303,6 +3339,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3374,6 +3411,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix flake clone",
@@ -4139,6 +4177,7 @@
         "nova-nix trust",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix profile list"
@@ -4157,6 +4196,7 @@
         "nova-nix derivation show",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix profile list"
@@ -4175,6 +4215,7 @@
         "nova-nix derivation show",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix profile list"
@@ -4267,6 +4308,7 @@
         "nova-nix flake check",
         "nova-nix flake show",
         "nova-nix flake metadata",
+        "nova-nix flake info",
         "nova-nix flake prefetch",
         "nova-nix flake archive",
         "nova-nix flake clone",

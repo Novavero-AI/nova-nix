@@ -765,8 +765,8 @@ say how a flake is locked, as they lock none for you.
 
 ### What nova-nix does not implement
 
-- `nix flake info`, `nix flake prefetch-inputs` and `nix flake archive --to`,
-  `nix-shell` and `nix-env`, and `nix profile upgrade`.
+- `nix flake prefetch-inputs` and `nix flake archive --to`, `nix-shell` and
+  `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).

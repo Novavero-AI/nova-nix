@@ -166,6 +166,15 @@ testFlakeArguments = do
           (map parsed [["flake", "metadata", "--json", "./x", "--no-pretty"], ["flake", "metadata", ".", "."]])
           `andThen` assertEqual "pure" (Right False) (purely ["flake", "metadata"])
           `andThen` assertEqual "locking" False (refusesLocking ["metadata"]),
+      runTest "flake info takes the same" $
+        assertEqual
+          "read"
+          [ Right (Cli.CmdFlake (FlakeInfo (Just "./x") (JsonFlags ShownAsJson Cli.Compact))),
+            Left "flake info takes one FLAKE, not two"
+          ]
+          (map parsed [["flake", "info", "--json", "./x", "--no-pretty"], ["flake", "info", ".", "."]])
+          `andThen` assertEqual "pure" (Right False) (purely ["flake", "info"])
+          `andThen` assertEqual "locking" False (refusesLocking ["info"]),
       runTest "so do the commands that fetch a flake's trees, and only flake archive locks it" $
         assertEqual
           "read"
@@ -1284,6 +1293,7 @@ testFlakeMetadataCLI =
     first <- metadata "mid" []
     again <- metadata "mid" []
     leaf <- metadata "leaf" []
+    leafInfo <- run "leaf" "" ["flake", "info"]
     json <- metadata "mid" ["--json", "--accept-flake-config"]
     clean <- ofTree []
     change "other" "2"
@@ -1299,6 +1309,8 @@ testFlakeMetadataCLI =
             `andThen` assertEqual "again" (ExitSuccess, ["Resolved URL", "Locked URL", "Path", "Last modified", "Fingerprint", "Inputs", "\x2514\x2500\x2500\x2500leaf"], []) (labels again),
         runTestM "nothing of the outputs is evaluated, and the description is one line" . pure $
           assertEqual "leaf" (ExitSuccess, ["Description:   one\\u000atwo"], []) ((\(code, out, err) -> (code, filter ("Description" `T.isPrefixOf`) out, err)) leaf),
+        runTestM "flake info prints the same, after a warning that the name is deprecated" . pure $
+          assertEqual "info" ((\(code, out, err) -> (code, out, "warning: 'nix flake info' is a deprecated alias for 'nix flake metadata'" : err)) leaf) leafInfo,
         runTestM "the JSON has the lines' values and the lock file, and nothing the flake asks for is used" . pure $
           assertEqual "said" [] ((\(_, _, err) -> err) json)
             `andThen` assertEqual "members" ["fingerprint", "lastModified", "locked", "locks", "original", "originalUrl", "path", "resolved", "resolvedUrl", "url"] (Map.keys (printedObject json))

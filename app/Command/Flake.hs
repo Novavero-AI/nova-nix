@@ -37,7 +37,11 @@ flakeCommand config opts assigned chosenStore openings dataDir command = do
     FlakeUpdate given inputs -> inputsToUpdate inputs >>= \updates -> lockedAs (updating updates options) given
     FlakeCheck given flags -> reading given $ \named store -> checkFlakeOutputs config opts assigned store openings dataDir options flags named
     FlakeShow given flags -> reading given $ \named store -> showFlakeOutputs config opts assigned store openings dataDir options flags named
-    FlakeMetadata given flags -> reading given $ \named store -> showFlakeMetadata config opts store openings dataDir options flags named
+    FlakeMetadata given flags -> metadata options given flags
+    FlakeInfo given flags -> do
+      logger <- cliLogger
+      logWarning logger "'nix flake info' is a deprecated alias for 'nix flake metadata'"
+      metadata options given flags
     FlakePrefetch given flags -> reading given $ \named store -> prefetchFlake config opts store openings dataDir flags named
     FlakeArchive given flags -> reading given $ \named store -> archiveFlake config opts store openings dataDir options flags named
     FlakeClone given to -> reading given $ \named store -> cloneFlake config opts store openings dataDir to named
@@ -46,6 +50,7 @@ flakeCommand config opts assigned chosenStore openings dataDir command = do
     FlakeNew (Just to) template -> makeFromTemplate config opts chosenStore openings dataDir (NewDirectory to) template
   where
     lockedAs options given = reading given (\named store -> lockGivenFlake config opts store openings dataDir options named)
+    metadata options given flags = reading given $ \named store -> showFlakeMetadata config opts store openings dataDir options flags named
     reading given action = do
       named <- readWholeFlake config SearchUp (fromMaybe flakeByDefault given)
       chosenStore >>= action named
