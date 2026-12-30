@@ -2459,17 +2459,30 @@ commandsCases() {
     inCopyOf "$fixture/registered" writing registryFile prints "registry pin" registry pin --registry "$work/registry.json" leaf "path:$flakes/leaf"
     withConfig "flake-registry = $fixture/registry.json" prints "registry resolve" registry resolve leaf
     withConfig "flake-registry = $fixture/registry.json" fails "registry resolve of an ID there is none of" registry resolve absent
-    # The file there is read from the root of the file system, where there
-    # is none, and written from the working directory.
-    inCopyOf "$fixture/registered" writing registryFile prints "registry add to a file named with ./" registry add --registry ./registry.json mine "path:$tree"
+    # A registry file that has one entry, as a pattern: the entry's ID, its
+    # path and the lines of what else it says of the flake.
+    registryOf() {
+      printf '{\n  "flakes": \\[\n    {\n      "from": {\n        "id": "%s",\n        "type": "indirect"\n      },\n      "to": {\n%s        "path": "%s",\n        "type": "path"\n      }\n    }\n  \\],\n  "version": 2\n}' "$1" "${3:-}" "$2"
+    }
+    # Upstream reads the file from the root of the file system, where there is
+    # none, and writes it from the working directory, where nova-nix does both.
+    apart "0:$newline$(registryOf mine "$tree")" "0:$newline{*\"id\": \"leaf\",*\"id\": \"other\",*\"id\": \"mine\",*\"path\": \"$tree\",*" \
+      inCopyOf "$fixture/registered" writing registryFile running bothAsMeant "registry add to a file named with ./" registry add --registry ./registry.json mine "path:$tree"
     flake holding '{ outputs = { self }: { }; }'
     mkdir "$flakes/holding/sub"
     cp "$flakes/leaf/flake.nix" "$flakes/holding/sub"
     settle "$flakes/holding"
     printf '{"flakes":[{"from":{"id":"held","type":"indirect"},"to":{"dir":"sub","path":"%s","type":"path"}}],"version":2}\n' "$flakes/holding" >"$fixture/held.json"
     withConfig "flake-registry = $fixture/registry.json" inCopyOf "$fixture/empty" writing registryFile prints "registry pin of an ID to what it is mapped to" registry pin --registry "$work/registry.json" leaf
-    withConfig "flake-registry = $fixture/held.json" inCopyOf "$fixture/empty" writing registryFile prints "registry pin of an ID mapped to a directory of a flake" registry pin --registry "$work/registry.json" held
-    inCopyOf "$fixture/empty" writing registryFile prints "registry pin to a directory of a flake" registry pin --registry "$work/registry.json" mine "path:$flakes/holding?dir=sub"
+    # Upstream loses the directory that the flake is in, and nova-nix keeps it.
+    local unlocked="0:warning: flake 'path:$flakes/holding?lastModified=$fixtureTime' is not locked$newline"
+    local final="        \"__final\": true,$newline" sub="        \"dir\": \"sub\",$newline" dated="        \"lastModified\": $fixtureTime,$newline"
+    apart "$unlocked$(registryOf held "$flakes/holding" "$final$dated")" "$unlocked$(registryOf held "$flakes/holding" "$final$sub$dated")" \
+      withConfig "flake-registry = $fixture/held.json" inCopyOf "$fixture/empty" writing registryFile \
+      running bothAsMeant "registry pin of an ID mapped to a directory of a flake" registry pin --registry "$work/registry.json" held
+    apart "$unlocked$(registryOf mine "$flakes/holding" "$final$dated")" "$unlocked$(registryOf mine "$flakes/holding" "$final$sub$dated")" \
+      inCopyOf "$fixture/empty" writing registryFile \
+      running bothAsMeant "registry pin to a directory of a flake" registry pin --registry "$work/registry.json" mine "path:$flakes/holding?dir=sub"
   fi
   echo
 }
