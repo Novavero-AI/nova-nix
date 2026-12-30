@@ -30,6 +30,7 @@ module Nix.Flake.Settings
     settingRule,
 
     -- * Asking
+    Asker (..),
     allowQuestion,
     rememberQuestion,
     saysYes,
@@ -171,11 +172,24 @@ settingRule accept setting
 -- Asking
 -- ---------------------------------------------------------------------------
 
+-- | The flake whose settings the user is told of.
+data Asker
+  = -- | The one flake of the command, which upstream does not name.
+    OnlyFlake
+  | -- | One of several, by its reference.
+    OneOfSeveral !Text
+  deriving (Eq, Show)
+
+-- | A setting by its name, and by its flake where there are several.
+settingOf :: Asker -> AskedSetting -> Text
+settingOf asker setting =
+  "'" <> fst (shownSetting setting) <> "'" <> case asker of
+    OnlyFlake -> ""
+    OneOfSeveral flake -> " of flake '" <> shownText flake <> "'"
+
 -- | The question whether a setting is used.
-allowQuestion :: AskedSetting -> Text
-allowQuestion setting = "do you want to allow configuration setting '" <> name <> "' to be set to '" <> value <> "' (y/N)?"
-  where
-    (name, value) = shownSetting setting
+allowQuestion :: Asker -> AskedSetting -> Text
+allowQuestion asker setting = "do you want to allow configuration setting " <> settingOf asker setting <> " to be set to '" <> snd (shownSetting setting) <> "' (y/N)?"
 
 -- | The question whether the answer to the first is kept.
 rememberQuestion :: Bool -> Text
@@ -186,12 +200,12 @@ saysYes :: Text -> Bool
 saysYes line = T.toLower (T.strip line) == "y"
 
 -- | The warning for a setting that is not used.
-ignoredWarning :: AskedSetting -> Text
-ignoredWarning setting = "ignoring untrusted flake configuration setting '" <> fst (shownSetting setting) <> "'.\nPass '--accept-flake-config' to trust it"
+ignoredWarning :: Asker -> AskedSetting -> Text
+ignoredWarning asker setting = "ignoring untrusted flake configuration setting " <> settingOf asker setting <> ".\nPass '--accept-flake-config' to trust it"
 
 -- | The warning for a setting that no flake sets.
-neverUsedWarning :: AskedSetting -> Text
-neverUsedWarning setting = "ignoring flake configuration setting '" <> fst (shownSetting setting) <> "', which no flake sets"
+neverUsedWarning :: Asker -> AskedSetting -> Text
+neverUsedWarning asker setting = "ignoring flake configuration setting " <> settingOf asker setting <> ", which no flake sets"
 
 -- | What is said of a setting whose answer was kept, in the file shown.
 savedNotice :: Text -> AskedSetting -> Text

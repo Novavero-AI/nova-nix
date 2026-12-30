@@ -11,7 +11,9 @@
 module Command.NamedFlake
   ( NamedFlake (..),
     readNamedFlake,
+    namedFlake,
     settleFlake,
+    settleOneOfSeveral,
     openNamedFlake,
     fetchedFor,
     registriesFor,
@@ -41,7 +43,7 @@ import Nix.Flake.Look (lookAtPath)
 import Nix.Flake.Open (FlakeLocation (..), OpenFlake (..), TreeOrigin (..), fetchFlake, flakeSettings, throughRegistries)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString)
 import Nix.Flake.Registry (RegistryUse (..))
-import Nix.Flake.Settings (AcceptSettings (..), AskedSetting (..), askedSettings)
+import Nix.Flake.Settings (AcceptSettings (..), AskedSetting (..), Asker (..), askedSettings)
 import Nix.HostPath (hostPathBytes)
 import Nix.Logger (Level (..), logTextAt, logWarning)
 import Nix.Substituter (OpeningScope)
@@ -77,11 +79,30 @@ readNamedFlake config search given = do
     RemarkWarning message -> logWarning logger message
     RemarkNotice message -> logTextAt logger LevelNotice message
   (ref, fragment) <- either failError pure result
-  shown <- either failError (pure . TE.decodeUtf8Lenient) (fst (runChecked (flakeRefToString ctx ref)))
-  either failError pure (requireFeature flakesFeature (ncExperimentalFeatures config))
-  pure (NamedFlake ref shown ref Nothing noFetches (assignedSettings []), fragment)
+  flake <- namedFlake config ref
+  pure (flake, fragment)
   where
     ctx = commandInputContext config
+
+-- | The flake of a reference that has been read, for which the experimental
+-- feature is asked for.
+namedFlake :: NixConfig -> FlakeRef -> IO NamedFlake
+namedFlake config ref = do
+  shown <- either failError (pure . TE.decodeUtf8Lenient) (fst (runChecked (flakeRefToString (commandInputContext config) ref)))
+  either failError pure (requireFeature flakesFeature (ncExperimentalFeatures config))
+  pure (NamedFlake ref shown ref Nothing noFetches (assignedSettings []))
+
+-- | Settle the one flake a command reads ('settleFor').
+settleFlake :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> NamedFlake -> IO (NixConfig, CommandStore, NamedFlake)
+settleFlake = settleFor OnlyFlake
+
+-- | Settle one of the flakes a command reads, which what is said of its
+-- settings then names.  Each is given the user's own configuration, and not
+-- what another flake made of that, so that what the user allows one flake is
+-- allowed to no other, unless the user has the answer kept, which is for that
+-- value whichever flake asks.
+settleOneOfSeveral :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> NamedFlake -> IO (NixConfig, CommandStore, NamedFlake)
+settleOneOfSeveral config opts store openings dataDir named = settleFor (OneOfSeveral (nfShown named)) config opts store openings dataDir named
 
 -- | Fetch and read a flake, and give the configuration and the store that a
 -- command goes on with.  The settings the flake asks for that the user takes
@@ -89,8 +110,8 @@ readNamedFlake config search given = do
 -- A path among them is copied to the store, which nothing does for a setting
 -- that is not taken.  The store stays the one that was chosen, which no flake
 -- moves.
-settleFlake :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> NamedFlake -> IO (NixConfig, CommandStore, NamedFlake)
-settleFlake config opts store openings dataDir named = do
+settleFor :: Asker -> NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> NamedFlake -> IO (NixConfig, CommandStore, NamedFlake)
+settleFor asker config opts store openings dataDir named = do
   (fetched, asked) <- withReadOnlySession config opts store openings $ \session ->
     withFetchingSession opts config (commandStoreDir store) session dataDir $ \st -> do
       (resolved, directory, flake) <- evalOrExit st $ do
@@ -101,7 +122,7 @@ settleFlake config opts store openings dataDir named = do
       pure (named {nfResolved = resolved, nfDirectory = directory, nfFetches = fetches}, ffConfig (ofFile flake))
   logger <- cliLogger
   question <- terminalQuestion
-  taken <- takenSettings logger question userHome (if ncAcceptFlakeConfig config then AcceptEvery else AcceptTrusted) (askedSettings asked) >>= either failError pure
+  taken <- takenSettings logger question userHome asker (if ncAcceptFlakeConfig config then AcceptEvery else AcceptTrusted) (askedSettings asked) >>= either failError pure
   (warnings, applied) <- settledConfig config <$> ready fetched (Map.restrictKeys asked (Set.fromList (map asName taken)))
   traverse_ (logWarning logger) warnings
   (settled, added) <- either (failWith . ("error: " <>)) pure applied

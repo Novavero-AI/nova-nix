@@ -31,7 +31,7 @@ import Nix.Environment (readOnce)
 import Nix.ErrorText (escapedControls, ioFailureMessage)
 import Nix.FileWrite (replaceFile)
 import Nix.Flake.File (ConfigSetting)
-import Nix.Flake.Settings (AcceptSettings, AskedSetting, SettingRule (..), TrustedSettings, allowQuestion, ignoredWarning, neverUsedWarning, noTrustedSettings, readTrustedSettings, rememberAnswer, rememberQuestion, rememberedAnswer, renderTrustedSettings, savedNotice, saysYes, settingAssignments, settingRule)
+import Nix.Flake.Settings (AcceptSettings, AskedSetting, Asker, SettingRule (..), TrustedSettings, allowQuestion, ignoredWarning, neverUsedWarning, noTrustedSettings, readTrustedSettings, rememberAnswer, rememberQuestion, rememberedAnswer, renderTrustedSettings, savedNotice, saysYes, settingAssignments, settingRule)
 import Nix.HostPath (asciiPath)
 import Nix.Logger (Logger, logMessage, logWarning)
 import System.Directory (canonicalizePath, createDirectoryIfMissing)
@@ -66,20 +66,20 @@ terminalQuestion = do
 -- no one to ask, a setting the user has not answered for is not used.  The
 -- user's home, below which the answers may be, is the action that finds it,
 -- and like the answers it is asked for only where one is needed.
-takenSettings :: Logger -> Maybe Question -> IO (Either Text OsPath) -> AcceptSettings -> [AskedSetting] -> IO (Either Text [AskedSetting])
-takenSettings logger question home accept asked = do
+takenSettings :: Logger -> Maybe Question -> IO (Either Text OsPath) -> Asker -> AcceptSettings -> [AskedSetting] -> IO (Either Text [AskedSetting])
+takenSettings logger question home asker accept asked = do
   answers <- readOnce (runExceptT (findAnswers home))
   runExceptT (filterM (used (ExceptT answers)) asked)
   where
     used answers setting = case settingRule accept setting of
       UsedUnasked -> pure True
-      NeverUsed -> False <$ lift (logWarning logger (neverUsedWarning setting))
+      NeverUsed -> False <$ lift (logWarning logger (neverUsedWarning asker setting))
       UserSays -> do
         kept <- answers
         taken <- case rememberedAnswer (anKept kept) setting of
           Just answer -> answer <$ lift (logMessage logger (savedNotice (anShown kept) setting))
-          Nothing -> maybe (pure False) (askedOf kept setting) question
-        taken <$ unless taken (lift (logWarning logger (ignoredWarning setting)))
+          Nothing -> maybe (pure False) (askedOf asker kept setting) question
+        taken <$ unless taken (lift (logWarning logger (ignoredWarning asker setting)))
 
 -- | The configuration a command goes on with, given the settings of a flake
 -- that the user takes, as they are used: they are set over what the command
@@ -93,9 +93,9 @@ settledConfig config settings = bimap (map escapedControls) (bimap escapedContro
     assignments = settingAssignments settings
 
 -- | Ask the user whether a setting is used, and whether to keep the answer.
-askedOf :: Answers -> AskedSetting -> Question -> ExceptT Text IO Bool
-askedOf answers setting ask = do
-  allowed <- lift (ask (allowQuestion setting))
+askedOf :: Asker -> Answers -> AskedSetting -> Question -> ExceptT Text IO Bool
+askedOf asker answers setting ask = do
+  allowed <- lift (ask (allowQuestion asker setting))
   when (isJust (rememberAnswer setting allowed noTrustedSettings)) $ do
     keep <- lift (ask (rememberQuestion allowed))
     when keep (keepAnswer answers setting allowed)

@@ -22,7 +22,7 @@ import Nix.Cli.FlakeSettings (settledConfig, takenSettings)
 import Nix.Config (ConfigAssignment (..), assignedSettings, defaultNixConfig, resolveConfig, storeSettingOverrides)
 import Nix.DataHome (DataHome (..), dataDirectory, readDataHome)
 import Nix.Flake.File (ConfigSetting (..), FlakeSetting (..))
-import Nix.Flake.Settings (AcceptSettings (..), AskedSetting (..), SettingRule (..), allowQuestion, askedSettings, ignoredWarning, neverUsedWarning, noTrustedSettings, readTrustedSettings, rememberAnswer, rememberQuestion, rememberedAnswer, renderTrustedSettings, savedNotice, saysYes, settingAssignments, settingRule)
+import Nix.Flake.Settings (AcceptSettings (..), AskedSetting (..), Asker (..), SettingRule (..), allowQuestion, askedSettings, ignoredWarning, neverUsedWarning, noTrustedSettings, readTrustedSettings, rememberAnswer, rememberQuestion, rememberedAnswer, renderTrustedSettings, savedNotice, saysYes, settingAssignments, settingRule)
 import Nix.HostPath (asciiPath)
 import Nix.Logger (plainLogger)
 import Numeric (showHex)
@@ -97,18 +97,26 @@ testFlakeSettings = do
             "ignoring flake configuration setting 'store', which no flake sets",
             "Using saved setting for 'sandbox = false' from ~/.local/share/nix/trusted-settings.json."
           ]
-          [ allowQuestion (AskedSetting "sandbox" "false"),
+          [ allowQuestion OnlyFlake (AskedSetting "sandbox" "false"),
             rememberQuestion True,
             rememberQuestion False,
-            ignoredWarning (AskedSetting "sandbox" "false"),
-            neverUsedWarning (AskedSetting "store" "local"),
+            ignoredWarning OnlyFlake (AskedSetting "sandbox" "false"),
+            neverUsedWarning OnlyFlake (AskedSetting "store" "local"),
             savedNotice "~/.local/share/nix/trusted-settings.json" (AskedSetting "sandbox" "false")
           ],
+      runTest "where a command reads several flakes, what is asked and warned of names the one that asks" $
+        assertEqual
+          "said"
+          [ "do you want to allow configuration setting 'sandbox' of flake 'github:o/r' to be set to 'false' (y/N)?",
+            "ignoring untrusted flake configuration setting 'sandbox' of flake 'github:o/r'.\nPass '--accept-flake-config' to trust it",
+            "ignoring flake configuration setting 'sandbox' of flake 'github:o/r', which no flake sets"
+          ]
+          (map (\said -> said (OneOfSeveral "github:o/r") (AskedSetting "sandbox" "false")) [allowQuestion, ignoredWarning, neverUsedWarning]),
       runTest "what a terminal acts on is written out in what is asked" $
         assertEqual
           "question"
           "do you want to allow configuration setting 'post\\x{1b}[2K' to be set to '/bin/evil\\r\\x{1b}[8mhidden\\x{202e}\\n' (y/N)?"
-          (allowQuestion (AskedSetting "post\ESC[2K" (TE.encodeUtf8 "/bin/evil\r\ESC[8mhidden\x202E\n"))),
+          (allowQuestion OnlyFlake (AskedSetting "post\ESC[2K" (TE.encodeUtf8 "/bin/evil\r\ESC[8mhidden\x202E\n"))),
       runTest "no question shows a character that does not show, or a space that is another" showsNothingHidden,
       runTest "only a y alone is yes" $
         assertEqual "answers" [True, True, True, False, False, False, False] (map saysYes ["y", "Y", " y \r", "", "n", "yes", "yy"]),
@@ -141,7 +149,7 @@ testFlakeSettings = do
     questionShowsAll pieces =
       let given = T.pack (map pieceCharacter pieces)
           shown = T.concat (map shownPiece pieces)
-       in allowQuestion (AskedSetting given (TE.encodeUtf8 given)) QC.=== "do you want to allow configuration setting '" <> shown <> "' to be set to '" <> shown <> "' (y/N)?"
+       in allowQuestion OnlyFlake (AskedSetting given (TE.encodeUtf8 given)) QC.=== "do you want to allow configuration setting '" <> shown <> "' to be set to '" <> shown <> "' (y/N)?"
     pieceCharacter = \case
       Seen c -> c
       Unseen c -> c
@@ -195,7 +203,7 @@ testFlakeQuestions = do
               readIORef left >>= \case
                 answer : rest -> answer <$ writeIORef left rest
                 [] -> pure False
-        taken <- withEnvVar "NIX_DATA_HOME" home . withEnvVar "XDG_DATA_HOME" "" $ takenSettings logger (if null answers then Nothing else Just ask) (pure (Right (asciiPath "h"))) accept asked
+        taken <- withEnvVar "NIX_DATA_HOME" home . withEnvVar "XDG_DATA_HOME" "" $ takenSettings logger (if null answers then Nothing else Just ask) (pure (Right (asciiPath "h"))) OnlyFlake accept asked
         (,,) taken <$> readIORef questions <*> readIORef said
       dataDir = root </> "home" </> "data"
       fresh action = forceRemoveIfExists root >> createDirectoryIfMissing True root >> action
@@ -206,21 +214,21 @@ testFlakeQuestions = do
           file <- BS.readFile kept
           again <- taking dataDir [] AcceptTrusted [prompt, sandbox, substituters]
           pure $
-            assertEqual "asked" (Right [prompt, sandbox], [allowQuestion sandbox, keepAs True, allowQuestion substituters, keepAs False], ["warning: " <> ignoredWarning substituters]) asked
+            assertEqual "asked" (Right [prompt, sandbox], [allowQuestion OnlyFlake sandbox, keepAs True, allowQuestion OnlyFlake substituters, keepAs False], ["warning: " <> ignoredWarning OnlyFlake substituters]) asked
               `andThen` assertEqual "file" "{\"sandbox\":{\"false\":true},\"substituters\":{\"https://a.invalid\":false}}" file
-              `andThen` assertEqual "again" (Right [prompt, sandbox], [], [savedNotice (T.pack kept) sandbox, savedNotice (T.pack kept) substituters, "warning: " <> ignoredWarning substituters]) again,
+              `andThen` assertEqual "again" (Right [prompt, sandbox], [], [savedNotice (T.pack kept) sandbox, savedNotice (T.pack kept) substituters, "warning: " <> ignoredWarning OnlyFlake substituters]) again,
         runTestM "an answer that is not to be kept holds for one command" . fresh $ do
           asked <- taking dataDir [True, False] AcceptTrusted [sandbox]
           file <- doesFileExist kept
-          pure (assertEqual "asked" (Right [sandbox], [allowQuestion sandbox, keepAs True], []) asked `andThen` assertEqual "file" False file),
+          pure (assertEqual "asked" (Right [sandbox], [allowQuestion OnlyFlake sandbox, keepAs True], []) asked `andThen` assertEqual "file" False file),
         runTestM "whether to keep one is not asked of a value the file cannot hold" . fresh $ do
           let bytes = AskedSetting "sandbox" "\xff"
-          assertEqual "asked" (Right [bytes], [allowQuestion bytes], []) <$> taking dataDir [True, True] AcceptTrusted [bytes],
+          assertEqual "asked" (Right [bytes], [allowQuestion OnlyFlake bytes], []) <$> taking dataDir [True, True] AcceptTrusted [bytes],
         runTestM "with no one to ask a setting is not used" . fresh $
-          assertEqual "unasked" (Right [], [], ["warning: " <> ignoredWarning sandbox]) <$> taking dataDir [] AcceptTrusted [sandbox],
+          assertEqual "unasked" (Right [], [], ["warning: " <> ignoredWarning OnlyFlake sandbox]) <$> taking dataDir [] AcceptTrusted [sandbox],
         runTestM "a setting no flake sets is not asked about, whatever the user accepts" . fresh $ do
           let store = AskedSetting "store" "local"
-              said = ["warning: " <> neverUsedWarning store]
+              said = ["warning: " <> neverUsedWarning OnlyFlake store]
           asked <- taking dataDir [True, True] AcceptTrusted [store]
           accepted <- taking dataDir [True, True] AcceptEvery [sandbox, store]
           pure (assertEqual "asked" (Right [], [], said) asked `andThen` assertEqual "accepted" (Right [sandbox], [], said) accepted),
