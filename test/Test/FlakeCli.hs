@@ -27,7 +27,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (fromRight, isLeft)
 import Data.Foldable (for_)
-import Data.List (isPrefixOf, isSuffixOf, sort)
+import Data.List (isPrefixOf, isSuffixOf, partition, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, isJust, mapMaybe)
 import qualified Data.Set as Set
@@ -175,18 +175,19 @@ testFlakeArguments = do
           (map parsed [["flake", "info", "--json", "./x", "--no-pretty"], ["flake", "info", ".", "."]])
           `andThen` assertEqual "pure" (Right False) (purely ["flake", "info"])
           `andThen` assertEqual "locking" False (refusesLocking ["info"]),
-      runTest "so do the commands that fetch a flake's trees, and only flake archive locks it" $
+      runTest "so do the commands that fetch a flake's trees, and those that fetch its inputs lock it" $
         assertEqual
           "read"
           [ Right (Cli.CmdFlake (FlakePrefetch Nothing (PrefetchFlags (JsonFlags ShownAsLines Cli.IndentedOnTerminal) (Just "r")))),
+            Right (Cli.CmdFlake (FlakePrefetchInputs (Just "./x"))),
             Right (Cli.CmdFlake (FlakeArchive (Just "./x") (ArchiveFlags (JsonFlags ShownAsJson Cli.IndentedOnTerminal) Gen.DryRun))),
             Right (Cli.CmdFlake (FlakeClone (Just "./x") (Just "d"))),
             Left "unknown flake prefetch flag: --dry-run",
             Left "-f requires a value"
           ]
-          (map parsed [["flake", "prefetch", "-o", "r"], ["flake", "archive", "--dry-run", "./x", "--json"], ["flake", "clone", "./x", "--dest", "d"], ["flake", "prefetch", "--dry-run"], ["flake", "clone", "-f"]])
+          (map parsed [["flake", "prefetch", "-o", "r"], ["flake", "prefetch-inputs", "./x"], ["flake", "archive", "--dry-run", "./x", "--json"], ["flake", "clone", "./x", "--dest", "d"], ["flake", "prefetch", "--dry-run"], ["flake", "clone", "-f"]])
           `andThen` assertEqual "pure" (Right False) (purely ["flake", "prefetch"])
-          `andThen` assertEqual "locking" [False, True, True] (map refusesLocking [["archive"], ["prefetch"], ["clone"]]),
+          `andThen` assertEqual "locking" [False, False, True, True] (map refusesLocking [["archive"], ["prefetch-inputs"], ["prefetch"], ["clone"]]),
       runTest "flake init and flake new take a template, which is evaluated purely, and lock no flake" $
         assertEqual
           "read"
@@ -1365,6 +1366,7 @@ testFlakeFetchedCLI =
     commands =
       [ ("metadata", [1, 1], \_ flake -> ["metadata", "--no-write-lock-file", flake]),
         ("prefetch", [1, 0], \_ flake -> ["prefetch", flake]),
+        ("prefetch-inputs", [1, 1], \_ flake -> ["prefetch-inputs", "--no-write-lock-file", flake]),
         ("archive", [1, 1], \_ flake -> ["archive", "--no-write-lock-file", flake]),
         ("clone", [1, 0], \time flake -> ["clone", flake, "--dest", "clone" <> show time]),
         ("init", [1, 1], \_ flake -> ["init", "--template", flake]),
@@ -1395,15 +1397,17 @@ testFlakeFetchedCLI =
 -- | @flake prefetch@, @flake archive@ and @flake clone@.
 testFlakeTreesCLI :: IO [Bool]
 testFlakeTreesCLI =
-  withFlakes "flake-trees" [("leaf", [("flake.nix", "{ outputs = { self }: { }; }")]), ("tree", [("file", "text")]), ("work", [("there", "")])] $ \root run -> do
+  withFlakes "flake-trees" [("leaf", [("flake.nix", "{ outputs = { self }: { }; }")]), ("changed", [("flake.nix", "{ outputs = { self }: { is = \"changed\"; }; }")]), ("present", [("flake.nix", "{ outputs = { self }: { is = \"present\"; }; }")]), ("tree", [("file", "text")]), ("work", [("there", "")])] $ \root run -> do
     links <- symlinksAvailable
-    createDirectoryIfMissing True (root </> "mid")
+    for_ ["mid", "partly"] $ createDirectoryIfMissing True . (root </>)
+    BS.writeFile (root </> "partly" </> "flake.nix") (TE.encodeUtf8 ("{ inputs.a.url = \"path:" <> urlPathOf (root </> "changed") <> "\"; inputs.b.url = \"path:" <> urlPathOf (root </> "present") <> "\"; outputs = inputs: { }; }"))
     BS.writeFile (root </> "mid" </> "flake.nix") (TE.encodeUtf8 ("{ inputs.leaf.url = \"path:" <> urlPathOf (root </> "leaf") <> "\"; inputs.same.follows = \"leaf\"; outputs = inputs: { }; }"))
     commits <- makeGitFixture (root </> "repository") [("flake.nix", "{ outputs = { self }: { }; }")]
     let flake name args = run name "" ("flake" : args)
         inStore path = Dir.doesPathExist (root </> "store" </> takeFileName (T.unpack path))
         gitUrl = "git+file://" <> T.unpack (urlPathOf (root </> "repository"))
         withoutUrl = T.replace (urlPathOf root) "ROOT"
+        upToQuery = T.takeWhile (/= '?') . withoutUrl
         paths value = case value of
           JsonObject members -> [path | Just (JsonString path) <- [Map.lookup "path" members]] ++ concat [paths inner | Just (JsonObject inputs) <- [Map.lookup "inputs" members], inner <- Map.elems inputs]
           _ -> []
@@ -1428,6 +1432,26 @@ testFlakeTreesCLI =
             assertEqual "same" (printed worked) (printed fetched)
               `andThen` assertEqual "there" [True, True] held
               `andThen` assertEqual "quiet" (ExitSuccess, [], []) quiet,
+        runTestM "flake prefetch-inputs fetches each input once, and says which" $ do
+          ran <- flake "mid" ["prefetch-inputs"]
+          pure (assertEqual "ran" (ExitSuccess, [], ["fetching 'path:ROOT/leaf"]) ((\(code, out, err) -> (code, out, map upToQuery err)) ran)),
+        runTestM "an input that cannot be fetched is told of, and keeps no other from being fetched" $ do
+          _ <- flake "partly" ["lock"]
+          -- The hash of its first input is made another, so that no store has it.
+          locked <- TE.decodeUtf8 <$> BS.readFile (root </> "partly" </> "flake.lock")
+          let from mark = snd . T.breakOn mark
+              hash = T.take 51 (from "sha256-" (from "\"a\": {" locked))
+          BS.writeFile (root </> "partly" </> "flake.lock") (TE.encodeUtf8 (T.replace hash ("sha256-" <> T.replicate 43 "A" <> "=") locked))
+          worked <- flake "partly" ["archive", "--json", "--dry-run"]
+          (code, out, err) <- flake "partly" ["prefetch-inputs"]
+          held <- traverse inStore (drop 1 (paths (printed worked)))
+          let (fetching, others) = partition ("fetching '" `T.isPrefixOf`) err
+          pure $
+            assertEqual "ended" (ExitFailure 1, []) (code, out)
+              `andThen` assertEqual "fetching" ["fetching 'path:ROOT/changed", "fetching 'path:ROOT/present"] (map upToQuery fetching)
+              `andThen` assertEqual "why" True (any (\line -> "NAR hash mismatch in input 'path:ROOT/changed" `T.isInfixOf` withoutUrl line) others)
+              `andThen` assertEqual "no more is said" (take 1 (reverse fetching)) (take 1 (reverse err))
+              `andThen` assertEqual "in the store" [False, True] held,
         runTestM "flake clone clones a repository" $ do
           (code, _, _) <- flake "work" ["clone", gitUrl, "--dest", "cloned"]
           at <- fixtureGit (root </> "work" </> "cloned") ["rev-parse", "HEAD"]

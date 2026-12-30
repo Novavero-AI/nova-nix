@@ -690,6 +690,7 @@ executable nova-nix
     Command.FlakeClone
     Command.FlakeMetadata
     Command.FlakePrefetch
+    Command.FlakePrefetchInputs
     Command.FlakeShow
     Command.FlakeTemplate
     Command.Locking

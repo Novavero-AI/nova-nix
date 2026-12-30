@@ -32,6 +32,8 @@ data FlakeCommand
     FlakeInfo !(Maybe String) !JsonFlags
   | -- | @flake prefetch@: its tree is put into the store.
     FlakePrefetch !(Maybe String) !PrefetchFlags
+  | -- | @flake prefetch-inputs@: the trees of its inputs are.
+    FlakePrefetchInputs !(Maybe String)
   | -- | @flake archive@: its tree is, and those of its inputs.
     FlakeArchive !(Maybe String) !ArchiveFlags
   | -- | @flake clone@: its repository is cloned into a directory.
@@ -53,6 +55,7 @@ flakeCommands =
     ("metadata", FlakeMetadata Nothing defaultJsonFlags),
     ("info", FlakeInfo Nothing defaultJsonFlags),
     ("prefetch", FlakePrefetch Nothing defaultPrefetchFlags),
+    ("prefetch-inputs", FlakePrefetchInputs Nothing),
     ("archive", FlakeArchive Nothing defaultArchiveFlags),
     ("clone", FlakeClone Nothing Nothing),
     ("init", FlakeInit Nothing),
@@ -70,6 +73,7 @@ flakeLocker command = case command of
   FlakeShow _ _ -> Just UsesFlake
   FlakeMetadata _ _ -> Just UsesFlake
   FlakeInfo _ _ -> Just UsesFlake
+  FlakePrefetchInputs _ -> Just UsesFlake
   FlakeArchive _ _ -> Just UsesFlake
   FlakePrefetch _ _ -> Nothing
   FlakeClone _ _ -> Nothing
@@ -89,6 +93,7 @@ evaluatesOutputs command = case command of
   FlakeMetadata _ _ -> False
   FlakeInfo _ _ -> False
   FlakePrefetch _ _ -> False
+  FlakePrefetchInputs _ -> False
   FlakeArchive _ _ -> False
   FlakeClone _ _ -> False
 
@@ -113,6 +118,7 @@ flakeArgument command argument rest = case command of
   FlakeMetadata given flags -> told "metadata" FlakeMetadata given flags
   FlakeInfo given flags -> told "info" FlakeInfo given flags
   FlakePrefetch given flags -> own prefetchFlag (FlakePrefetch given) flags (operand "prefetch" (`FlakePrefetch` flags) given)
+  FlakePrefetchInputs given -> operand "prefetch-inputs" FlakePrefetchInputs given
   FlakeArchive given flags -> own archiveFlag (FlakeArchive given) flags (operand "archive" (`FlakeArchive` flags) given)
   FlakeClone given to -> case destinationFlag (argument : rest) of
     Just named -> (\(path, after) -> (FlakeClone given (Just path), after)) <$> named

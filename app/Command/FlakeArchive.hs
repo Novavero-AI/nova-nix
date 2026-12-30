@@ -2,6 +2,7 @@
 -- store.
 module Command.FlakeArchive
   ( archiveFlake,
+    inputTree,
   )
 where
 
@@ -51,15 +52,26 @@ archiveFlake config opts store openings dataDir options flags named = do
       MakeChanges -> withReadWriteSession
       DryRun -> withReadOnlySession
 
--- | The store path of each input's tree.  What locking fetched already is not
--- looked for again.
+-- | The store path of each input's tree.
 treePaths :: Changes -> CallableFlake -> EvalIO (Map NodeKey Text)
 treePaths changes callable =
-  inputStep (\ctx -> pure (inputsWithTrees ctx (cfLock callable))) >>= Map.traverseWithKey treePath
+  inputStep (\ctx -> pure (inputsWithTrees ctx (cfLock callable))) >>= Map.traverseWithKey (treePath found callable)
   where
-    treePath key node = case flOrigin <$> Map.lookup key (cfPlaces callable) of
-      Just (FetchedFor _ fetched) -> pure (fetchedPath fetched)
-      _ -> found (nodeLocked node)
-    found ref = case changes of
-      MakeChanges -> fetchedPath <$> fetchInput (finalInput (flakeInput ref))
-      DryRun -> storePathToText defaultStoreDir <$> inputStep (`lockedStorePath` ref)
+    found = case changes of
+      MakeChanges -> fetchedPathOf
+      DryRun -> \ref -> storePathToText defaultStoreDir <$> inputStep (`lockedStorePath` ref)
+
+-- | Fetch the tree of an input of a flake that is locked, and give its store
+-- path.
+inputTree :: CallableFlake -> NodeKey -> LockedNode NodeKey -> EvalIO Text
+inputTree = treePath fetchedPathOf
+
+-- | The store path of an input's tree, by what is to find it from the input's
+-- locked reference.  What locking fetched already is not looked for again.
+treePath :: (FlakeRef -> EvalIO Text) -> CallableFlake -> NodeKey -> LockedNode NodeKey -> EvalIO Text
+treePath found callable key node = case flOrigin <$> Map.lookup key (cfPlaces callable) of
+  Just (FetchedFor _ fetched) -> pure (fetchedPath fetched)
+  _ -> found (nodeLocked node)
+
+fetchedPathOf :: FlakeRef -> EvalIO Text
+fetchedPathOf ref = fetchedPath <$> fetchInput (finalInput (flakeInput ref))

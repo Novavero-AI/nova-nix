@@ -107,6 +107,7 @@ data CommandName
   | FlakeMetadataCommand
   | FlakeInfoCommand
   | FlakePrefetchCommand
+  | FlakePrefetchInputsCommand
   | FlakeArchiveCommand
   | FlakeCloneCommand
   | FlakeInitCommand
@@ -219,6 +220,7 @@ commandWords name = case name of
   FlakeMetadataCommand -> ["flake", "metadata"]
   FlakeInfoCommand -> ["flake", "info"]
   FlakePrefetchCommand -> ["flake", "prefetch"]
+  FlakePrefetchInputsCommand -> ["flake", "prefetch-inputs"]
   FlakeArchiveCommand -> ["flake", "archive"]
   FlakeCloneCommand -> ["flake", "clone"]
   FlakeInitCommand -> ["flake", "init"]
@@ -711,6 +713,17 @@ command name = case name of
         commandExamples =
           Example "Fetch a repository, and keep it in the store with a link." ("flake" :| ["prefetch", "github:NixOS/patchelf", "--out-link", "patchelf-source"]) []
             :| [Example "Print the NAR hash of an archive." ("flake" :| ["prefetch", "--json", "https://example.org/source.tar.gz"]) []]
+      }
+  FlakePrefetchInputsCommand ->
+    CommandEntry
+      { commandForms =
+          Form "FLAKE" "Put the inputs of a flake into the store"
+            :| [Form "" "Put those of the working directory's flake there"],
+        commandDescription =
+          "Fetches every input that the lock file of the flake `FLAKE` refers to names, at any depth, into the store, as `nix flake prefetch-inputs` does, and says on stderr which one it is fetching. Where one cannot be fetched it says why and goes on with the others, and ends with status 1."
+            :| [noNixConfig, flakeInputsUse],
+        commandExamples =
+          Example "Fetch the inputs of the working directory's flake." ("flake" :| ["prefetch-inputs"]) [] :| []
       }
   FlakeArchiveCommand ->
     CommandEntry
@@ -1526,7 +1539,7 @@ flag name = case name of
   OutputLockFileFlag ->
     long "output-lock-file" (Just "FILE") "Write the lock file to `FILE` in place of the flake's `flake.lock`, whether it changed or not" locking
   NoUpdateLockFileFlag ->
-    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakeArchiveCommand, ProfileAddCommand]))
+    long "no-update-lock-file" Nothing "Fail when the lock file has to change; with an input that is not locked, `flake lock` refuses the flake anyway, and any other command warns and goes on" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand]))
   NoWriteLockFileFlag ->
     long "no-write-lock-file" Nothing "Lock what the lock file does not lock for this command alone, and leave the file as it is, with a warning of what would change in it" usingFlakes
   NoBuildFlag ->
@@ -1682,7 +1695,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe or its service, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1708,11 +1721,11 @@ flag name = case name of
     -- The commands that evaluate a target, or an attribute of it.
     evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- Those that can be given a flake.
-    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
+    takingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, FlakeCloneCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
     -- Those that lock a flake.
-    locking = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakeArchiveCommand, ProfileAddCommand])
+    locking = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeLockCommand, FlakeUpdateCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand])
     -- Those that lock a flake to use it.
-    usingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakeArchiveCommand, ProfileAddCommand])
+    usingFlakes = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeMetadataCommand, FlakeInfoCommand, FlakePrefetchInputsCommand, FlakeArchiveCommand, ProfileAddCommand])
     -- Those that evaluate a target or a flake's outputs.
     evaluatingAny = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, FlakeCheckCommand, FlakeShowCommand, FlakeInitCommand, FlakeNewCommand, ProfileAddCommand])
     flakeOutputs = CommandFlag (FlakeCheckCommand :| [FlakeShowCommand])

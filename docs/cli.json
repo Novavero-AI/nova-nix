@@ -1096,6 +1096,31 @@
       ]
     },
     {
+      "description": "Fetches every input that the lock file of the flake `FLAKE` refers to names, at any depth, into the store, as `nix flake prefetch-inputs` does, and says on stderr which one it is fetching. Where one cannot be fetched it says why and goes on with the others, and ends with status 1.\n\nWhat the flake asks for in its `nixConfig` is not used. `--accept-flake-config` and `--no-accept-flake-config` are taken and have no effect.\n\nThe experimental feature `flakes` has to be on. An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. With an input that is not locked, such as a Git work tree with changes, the file is not written, with a warning, unless `--allow-dirty-locks` is given. A flake that has no place for the file, such as one on GitHub or in the store, is refused where the file would have to change, unless a flag such as `--no-write-lock-file` or `--output-lock-file` keeps it from being written there.",
+      "examples": [
+        {
+          "arguments": [
+            "flake",
+            "prefetch-inputs"
+          ],
+          "command": "nova-nix flake prefetch-inputs",
+          "description": "Fetch the inputs of the working directory's flake.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix flake prefetch-inputs",
+      "synopsis": [
+        {
+          "summary": "Put the inputs of a flake into the store",
+          "usage": "nova-nix flake prefetch-inputs FLAKE"
+        },
+        {
+          "summary": "Put those of the working directory's flake there",
+          "usage": "nova-nix flake prefetch-inputs"
+        }
+      ]
+    },
+    {
       "description": "Fetches the flake `FLAKE` refers to and every input its lock file names, at any depth, into the store, as `nix flake archive` does, so that it can be evaluated with no network. With `--json` it prints their store paths, each input's under its name. Without it nothing is printed.\n\nWith `--dry-run` the flake itself is still fetched, and its lock file written, but no input is fetched beyond what locking takes: their paths are worked out from the NAR hashes in the lock file. `--to`, which upstream copies the trees to another store with, is not implemented.\n\nWhat the flake asks for in its `nixConfig` is not used. `--accept-flake-config` and `--no-accept-flake-config` are taken and have no effect.\n\nThe experimental feature `flakes` has to be on. An input that the flake's lock file does not lock is locked, and the file written, as `flake lock` writes it, unless `--no-write-lock-file`, `--no-update-lock-file` or `--override-input` is given. With an input that is not locked, such as a Git work tree with changes, the file is not written, with a warning, unless `--allow-dirty-locks` is given. A flake that has no place for the file, such as one on GitHub or in the store, is refused where the file would have to change, unless a flag such as `--no-write-lock-file` or `--output-lock-file` keeps it from being written there.",
       "examples": [
         {
@@ -2926,6 +2951,7 @@
         "nova-nix flake metadata",
         "nova-nix flake info",
         "nova-nix flake prefetch",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix flake clone",
         "nova-nix flake init",
@@ -2956,6 +2982,7 @@
         "nova-nix flake metadata",
         "nova-nix flake info",
         "nova-nix flake prefetch",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix flake clone",
         "nova-nix flake init",
@@ -2986,6 +3013,7 @@
         "nova-nix flake metadata",
         "nova-nix flake info",
         "nova-nix flake prefetch",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix flake clone",
         "nova-nix flake init",
@@ -3016,6 +3044,7 @@
         "nova-nix flake metadata",
         "nova-nix flake info",
         "nova-nix flake prefetch",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix flake clone",
         "nova-nix flake init",
@@ -3056,6 +3085,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3082,6 +3112,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3108,6 +3139,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3133,6 +3165,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3157,6 +3190,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3288,6 +3322,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3314,6 +3349,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3340,6 +3376,7 @@
         "nova-nix flake show",
         "nova-nix flake metadata",
         "nova-nix flake info",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix profile add"
       ],
@@ -3413,6 +3450,7 @@
         "nova-nix flake metadata",
         "nova-nix flake info",
         "nova-nix flake prefetch",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix flake clone",
         "nova-nix flake init",
@@ -4310,6 +4348,7 @@
         "nova-nix flake metadata",
         "nova-nix flake info",
         "nova-nix flake prefetch",
+        "nova-nix flake prefetch-inputs",
         "nova-nix flake archive",
         "nova-nix flake clone",
         "nova-nix flake init",
