@@ -109,6 +109,7 @@ take the place of upstream's:
 | `develop`, `print-dev-env` | `nix develop`, `nix print-dev-env` |
 | `derivation show` | `nix derivation show` |
 | `profile` | `nix profile` |
+| `registry list`, `add`, `remove`, `resolve` | `nix registry list`, `add`, `remove`, `resolve` |
 | `store add` | `nix store add` |
 | `store add-fixed` | `nix-store --add-fixed` |
 | `store gc` | `nix-store --gc` |
@@ -766,9 +767,32 @@ A `welcomeText` is printed as it is written, and not rendered as Markdown.
 These commands and `flake clone` and `flake prefetch` do not take the flags that
 say how a flake is locked, as they lock none for you.
 
+### Flake registries
+
+`registry add` and `registry remove` change the file they read:
+
+- A relative `--registry` is a path from the working directory. Upstream
+  refuses a file name on its own. It reads a path such as `./registry.json` from
+  the root of the file system and writes it in the working directory, so the
+  entries the file had are lost.
+- A file that does not hold a registry, or that has an entry nova-nix cannot
+  read, is refused and left as it is. Upstream warns of it and writes over it
+  with the entries it could read.
+- The file is replaced whole, by a new file renamed over it, and a link to it
+  stays a link. Upstream writes in the file that is there, so it can change one
+  that nova-nix refuses: a file you may write to in a folder you may not, a file
+  that is a mount point, or another user's file. Who may read and write the file
+  stays as it was. Its extended attributes are lost, and another hard link to it
+  keeps the old entries.
+
+A command that consults the global registry downloads it each time, and fails
+without the network. Upstream keeps the download for `tarball-ttl` seconds, and
+uses what it kept, with a warning, when a later download fails.
+
 ### What nova-nix does not implement
 
-- `nix flake archive --to`, `nix-shell` and `nix-env`, and `nix profile upgrade`.
+- `nix flake archive --to`, `nix-shell` and `nix-env`,
+  `nix profile upgrade`, and `nix registry pin`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).
