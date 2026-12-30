@@ -7435,8 +7435,13 @@ testConfigBytesCLI = do
 -- daemon listens at; a daemon that does not listen is a failure, with
 -- what it said.
 withDaemonProcess :: FilePath -> [(String, String)] -> FilePath -> String -> (String -> IO a) -> IO (Either Text a)
-withDaemonProcess exe environment dir trustFlag test =
-  withListeningDaemon exe environment dir trustFlag $ \address daemon -> do
+withDaemonProcess = withDaemonFlagged []
+
+-- | 'withDaemonProcess' for a daemon that is run with flags before its
+-- command's name.
+withDaemonFlagged :: [String] -> FilePath -> [(String, String)] -> FilePath -> String -> (String -> IO a) -> IO (Either Text a)
+withDaemonFlagged flags exe environment dir trustFlag test =
+  withListeningDaemonFlagged flags exe environment dir trustFlag $ \address daemon -> do
     result <- test address
     Proc.terminateProcess daemon
     _ <- Proc.waitForProcess daemon
@@ -7453,7 +7458,12 @@ daemonLog dir = dir </> "daemon.log"
 -- returns.  A daemon that does not listen is a failure, with what it
 -- said ('daemonLog').
 withListeningDaemon :: FilePath -> [(String, String)] -> FilePath -> String -> (String -> Proc.ProcessHandle -> IO a) -> IO (Either Text a)
-withListeningDaemon exe environment dir trustFlag action = do
+withListeningDaemon = withListeningDaemonFlagged []
+
+-- | 'withListeningDaemon' for a daemon that is run with flags before its
+-- command's name.
+withListeningDaemonFlagged :: [String] -> FilePath -> [(String, String)] -> FilePath -> String -> (String -> Proc.ProcessHandle -> IO a) -> IO (Either Text a)
+withListeningDaemonFlagged flags exe environment dir trustFlag action = do
   createDirectoryIfMissing True dir
   address <- daemonAddress dir
   case address of
@@ -7471,7 +7481,7 @@ withListeningDaemon exe environment dir trustFlag action = do
   where
     logFile = daemonLog dir
     daemonProcess address logHandle =
-      (Proc.proc exe ["daemon", "--store", dir </> "store", "--socket-path", address, trustFlag])
+      (Proc.proc exe (flags ++ ["daemon", "--store", dir </> "store", "--socket-path", address, trustFlag]))
         { Proc.env = Just environment,
           Proc.std_out = Proc.UseHandle logHandle,
           Proc.std_err = Proc.UseHandle logHandle
@@ -7507,14 +7517,17 @@ testBuildTimeoutsCLI = withTestShell $ \shell -> do
         (code, _, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just (environment config)}) ""
         pure (code, listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') err)))))
       -- A derivation of its own name whose builder writes nothing for ten
-      -- seconds.
-      silent name =
+      -- seconds, or for the seconds given.
+      silent = sleeping 10
+      sleeping seconds name =
         T.unpack
           ( "derivation { name = \""
               <> name
               <> "\"; system = builtins.currentSystem; builder = "
               <> nixQuotedPath (T.unpack shell)
-              <> "; args = [ \"-c\" \"sleep 10; echo built > $out\" ]; "
+              <> "; args = [ \"-c\" \"sleep "
+              <> T.pack (show (seconds :: Int))
+              <> "; echo built > $out\" ]; "
               <> hostToolsAttrs
               <> "}"
           )
@@ -7541,7 +7554,12 @@ testBuildTimeoutsCLI = withTestShell $ \shell -> do
               Left problem -> Fail problem
               Right (flagged, silenced) ->
                 assertEqual "--timeout" (ExitFailure 1, timedOut) flagged
-                  `andThen` assertEqual "--max-silent-time" (ExitFailure 1, timedOut) silenced
+                  `andThen` assertEqual "--max-silent-time" (ExitFailure 1, timedOut) silenced,
+          -- The client tells the daemon of no limit.
+          runTestM "a daemon does not hold its builds to the --timeout of its own command line" $ do
+            outcome <- withDaemonFlagged ["--timeout", "1"] exe (environment "") (root </> "f") "--force-trusted" $ \address ->
+              run "" ["build", "--no-out-link", "--store", "unix://" <> address, "--expr", sleeping 3 "daemon-flagged"]
+            pure (either Fail (assertEqual "status" ExitSuccess . fst) outcome)
         ]
     )
 

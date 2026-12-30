@@ -522,16 +522,15 @@ reportStop stop = case stop of
   LinkRefused err -> failWith ("build: " <> err)
 
 -- | The configuration a command's builds run under: what its settings
--- give ('cliSettings'), on this machine, with the launchers its options
--- name.  The command is one scope for opening the caches its runs ask, so
--- it opens each once, as upstream's process does: the scope is the one
--- 'commandOpenings' made for the command, which every configuration the
--- command builds is given.
+-- give, on this machine, with the launchers its options name.  The command
+-- is one scope for opening the caches its runs ask, so it opens each once,
+-- as upstream's process does: the scope is the one 'commandOpenings' made
+-- for the command, which every configuration the command builds is given.
 buildConfigFor :: NixConfig -> CliOpts -> OpeningScope -> StoreDir -> IO BuildConfig
 buildConfigFor config opts openings storeDir = do
   wrappers <- either failWith pure (execWrapperConfig (optExecWrappers opts)) >>= checkExecWrappers
   defaults <- machineDefaults readKernelFile >>= either (failWith . ("error: " <>)) pure
-  pure (settingsBuildConfig defaults openings (cliSettings opts config) storeDir) {bcExecWrappers = wrappers}
+  pure (settingsBuildConfig defaults openings config storeDir) {bcExecWrappers = wrappers}
 
 -- | A kernel file's bytes, or 'Nothing' when it cannot be read, which
 -- upstream takes as no limit.  The open takes the path's own bytes, and only
@@ -640,17 +639,17 @@ withCommandStore store config opts buildConfigAt action = case store of
   DaemonCommandStore address dir assigned storeSetting -> do
     unless (null (optExecWrappers opts)) (failWith "error: --exec-wrapper needs a store nova-nix builds in itself; give --store local, or a store directory")
     logger <- cliLogger
-    withDaemonStore (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) action
+    withDaemonStore (daemonStoreConfig address dir assigned storeSetting config logger) (dialDaemon address) action
 
 -- | How a command's session with a daemon is set up: where the daemon is
 -- and the store's files are, and the settings the daemon is told, which
 -- are the command's ('clientSettings') with the @store@ setting's override
 -- over what the settings give.
-daemonStoreConfig :: DaemonAddress -> StoreDir -> Config.AssignedSettings -> Map.Map BS.ByteString BS.ByteString -> NixConfig -> CliOpts -> Logger -> DaemonStoreConfig
-daemonStoreConfig address dir assigned storeSetting config opts =
+daemonStoreConfig :: DaemonAddress -> StoreDir -> Config.AssignedSettings -> Map.Map BS.ByteString BS.ByteString -> NixConfig -> Logger -> DaemonStoreConfig
+daemonStoreConfig address dir assigned storeSetting config =
   DaemonStoreConfig address dir settings {csOverrides = storeSetting <> csOverrides settings}
   where
-    settings = clientSettings assigned (cliSettings opts config)
+    settings = clientSettings assigned config
 
 -- | Refuse, as a command that would write the store does, a store
 -- directory upstream Nix's database also manages ('upstreamManagedRefusal').
@@ -660,14 +659,15 @@ refuseUpstreamManaged commandName = \case
   LocalCommandStore dir -> upstreamManagedRefusal ReplacesUpstreamPaths dir >>= mapM_ (failWith . ((commandName <> ": ") <>))
   DaemonCommandStore {} -> pure ()
 
--- | The settings a command's builds run under: nix.conf's, with the
--- flags that set one applied over them, as upstream's flags set
--- settings.  @--substituter@ and @--trusted-key@ append to theirs, so a
--- flag adds to the configured set rather than being overridden by it;
--- @--fallback@ and @--keep-failed@ only turn theirs on; @--substitute@
--- and @--no-substitute@ set @substitute@ either way; a sandbox flag
--- replaces @sandbox@; and @--timeout@ and @--max-silent-time@ replace
--- theirs.
+-- | A configuration with the flags that set a setting of the store or of a
+-- build applied over it, as upstream's flags set settings.
+-- @--substituter@ and @--trusted-key@ append to theirs, so a flag adds to
+-- the configured set rather than being overridden by it; @--fallback@ and
+-- @--keep-failed@ only turn theirs on; @--substitute@ and
+-- @--no-substitute@ set @substitute@ either way; a sandbox flag replaces
+-- @sandbox@; and @--timeout@ and @--max-silent-time@ replace theirs.  What
+-- the evaluator's flags say is read beside the configuration
+-- ('evalPolicyFor', 'lookupPathSources').
 cliSettings :: CliOpts -> NixConfig -> NixConfig
 cliSettings opts config =
   config
