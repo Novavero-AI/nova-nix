@@ -142,6 +142,7 @@ module Nix.Eval.Types
     warnMessage,
     warnMessageBytes,
     PathExistence (..),
+    FoundFile (..),
     ProgramRun (..),
     InputStream (..),
     ErrorStream (..),
@@ -195,7 +196,7 @@ import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLe
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.Compile (BcCaptureInfo (..), BcCapturedSlots (..), compileExpr, compileParsed, decodeBcFormals, foldBcCapturedSlots, formalDefaultFromWords, formalDefaultWords)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..))
-import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
+import Nix.Eval.Policy (EvalPolicy (..), LinkRead (..), unrestrictedPolicy)
 import Nix.Eval.RealiseContext (ContextRefusal, PendingOrigin)
 import Nix.Eval.SourcePos (PosIdx, noPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
@@ -1466,6 +1467,16 @@ runProgram run = do
 warnMessageBytes :: (MonadEval m) => ByteString -> m ()
 warnMessageBytes = logMessageAt LevelWarn . ("warning: " <>)
 
+-- | A file to import that has been found, its paths as path values.
+data FoundFile = FoundFile
+  { -- | What the import calls it: its positions have this name, and its
+    -- relative paths start at this one's directory.
+    foundNamed :: !Text,
+    -- | The path it is read at.
+    foundAt :: !Text
+  }
+  deriving (Eq, Show)
+
 -- | What is asked of a path that may not be there.  @builtins.pathExists@
 -- asks one of the first two, by its argument's spelling.
 data PathExistence
@@ -1710,6 +1721,15 @@ class (MonadCData m) => MonadEval m where
   readDirEntries :: Text -> m [(Text, Maybe Text)]
 
   importFile :: Text -> m NixValue
+
+  -- | 'importFile' for a file that has been found, as one of a source tree is
+  -- ('Nix.Eval.TreeFile.treeImport'), so that no link is followed to it.
+  importFound :: FoundFile -> m NixValue
+
+  -- | The link at a path of a source tree, as a path value, where no
+  -- directory on the way is a link ('Nix.Eval.TreePath.readTreeTarget').
+  -- Where nothing is, there is no link.
+  treeLinkAt :: Text -> m LinkRead
 
   -- | Look up an environment variable by the bytes of its name, answering
   -- the bytes of its value, or @""@ if unset.
@@ -2251,6 +2271,8 @@ instance MonadEval PureEval where
   listDirectory _ = throwEvalError "builtins.path: a filtered copy is not available in pure evaluation"
   readDirEntries _ = throwEvalError "builtins.readDir: not available in pure evaluation"
   importFile _ = throwEvalError "import: not available in pure evaluation"
+  importFound _ = throwEvalError "import: not available in pure evaluation"
+  treeLinkAt _ = pure NoLink
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
   currentDirectory = throwEvalError "currentDirectory: not available in pure evaluation"

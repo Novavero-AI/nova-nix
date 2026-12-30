@@ -537,6 +537,7 @@ import Test.Substituter
 import Test.SyscallFilter (testSyscallFilter)
 import Test.SystemTrust (testSystemTrust)
 import Test.Timeout (testTransferTimeouts, testTransferTimeoutsIO)
+import Test.TreePath (testTreeFilesIO, testTreePaths)
 import Test.TreeRemoval (testTreeRemovalIO, treeRaceChild, treeRaceChildFlag)
 import Test.TreeWalk (testTreeWalkPure)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO, testTrustTarIO)
@@ -947,6 +948,8 @@ runSuite = do
           testFlakeDirectories,
           testFlakeAttributes,
           testSuggestions,
+          testTreePaths,
+          testTreeFilesIO,
           testLockFileReading,
           testLockFileWriting,
           testLockFileInputs,

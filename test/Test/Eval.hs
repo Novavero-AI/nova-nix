@@ -18155,6 +18155,8 @@ instance MonadEval StubStoreEval where
   listDirectory _ = throwEvalError "builtins.path: a filtered copy is not available in the stub evaluator"
   readDirEntries dir = stubAnswer (Map.lookup dir . seDirEntries) >>= maybe (throwEvalError ("readDir: no listing of " <> dir <> " in the stub evaluator")) pure
   importFile _ = throwEvalError "import: not available in the stub evaluator"
+  importFound _ = throwEvalError "import: not available in the stub evaluator"
+  treeLinkAt _ = pure NoLink
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
   currentDirectory = throwEvalError "currentDirectory: not available in the stub evaluator"

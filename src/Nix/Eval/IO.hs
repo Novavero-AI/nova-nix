@@ -214,6 +214,7 @@ import Nix.Eval.Policy
     WalkStop (..),
     allowPathIn,
     bytesComponents,
+    directoryExpression,
     fileUrlPath,
     followExprLinks,
     forbiddenPathMessage,
@@ -258,11 +259,13 @@ import Nix.Eval.SourceError
     unsearchedMessage,
   )
 import Nix.Eval.SourceFile (readRegularFile)
+import Nix.Eval.TreePath (readTreeTarget)
 import Nix.Eval.Types
   ( AttrSet (..),
     Env (..),
     ErrorStream (..),
     FailureOrigin (..),
+    FoundFile (..),
     InputStream (..),
     MonadEval (..),
     NixValue (..),
@@ -555,7 +558,7 @@ data ImportedFile
 -- 'esBaseDir' is immutable per frame - @import@ uses 'local' to set it
 -- for nested evaluations, so it is exception-safe with no save\/restore.
 data EvalState = EvalState
-  { esImportCache :: !(IORef (Map BS.ByteString ImportedFile)),
+  { esImportCache :: !(IORef (Map ImportKey ImportedFile)),
     -- | The base environment every file the session evaluates is
     -- evaluated in, @builtins.nixPath@ the search path in it.
     esBaseEnv :: !Env,
@@ -1679,7 +1682,16 @@ instance MonadEval EvalIO where
 
   readDirEntries = listingOf listedEntries
 
-  importFile rawPath = importedDerivation rawPath >>= maybe (importSource rawPath) pure
+  importFile rawPath = importedDerivation rawPath >>= maybe source pure
+    where
+      source = EvalIO (asks esBaseDir) >>= (`resolveImportTarget` rawPath) >>= importSource
+
+  importFound file = foundImportTarget file >>= importSource
+
+  treeLinkAt path = do
+    accessPathDirect path
+    located <- EvalIO (asks (TE.encodeUtf8 . (`locatedPath` path)))
+    fromMaybe NoLink <$> statWalked (hostLinkAs (readTreeTarget hostPathRules)) located
 
   -- Upstream's getEnv answers empty under either setting
   -- (@prim_getEnv@: @restrictEval || pureEval ? "" : getEnv(name)@).
@@ -2943,11 +2955,15 @@ hostLstat = entryIsLink
 -- follows lets Windows resolve it, as it does a volume mount point
 -- ('readTarget') and as a POSIX read crosses a mount.
 hostLink :: OP.OsPath -> IO (Maybe LinkRead)
-hostLink path =
+hostLink = hostLinkAs (readTarget hostPathRules)
+
+-- | 'hostLink', given what to make of a link's target.
+hostLinkAs :: (Maybe BS.ByteString -> LinkRead) -> OP.OsPath -> IO (Maybe LinkRead)
+hostLinkAs target path =
   hostLstat path >>= \case
     Nothing -> pure Nothing
     Just False -> pure (Just NoLink)
-    Just True -> Just <$> (readTarget hostPathRules . hostPathBytes <$> OsDir.getSymbolicLinkTarget path) `catch` otherKind
+    Just True -> Just <$> (target . hostPathBytes <$> OsDir.getSymbolicLinkTarget path) `catch` otherKind
   where
     otherKind err
       | otherReparsePoint err = pure NoLink
@@ -3202,10 +3218,12 @@ parsedOrRefused = either refused pure
 
 -- | The file an import reads ('resolveImportTarget').
 data ImportTarget = ImportTarget
-  { -- | The file's path as its bytes: what the read walks, and what the
-    -- import's value is kept under.
+  { -- | The file's path as its bytes, which names it from then on.
     importTargetBytes :: !BS.ByteString,
-    -- | The same path as the value domain names it, text in the host's
+    -- | The path the read walks: the same one, unless the file was found
+    -- already ('foundImportTarget').
+    importTargetAt :: !BS.ByteString,
+    -- | The path that names it as the value domain names it, text in the host's
     -- own spelling ('importTargetPath'): the name the file's positions
     -- carry, and its directory is where the file's relative paths
     -- start.  A path no text spells is named by its lossy reading,
@@ -3252,8 +3270,8 @@ resolveImportTarget baseDir givenPath = do
   ExprPath named found <- either (throwOutside . tooManyLinks) pure followed
   isDirectory <- walkedHolds Dir.doesDirectoryExist found
   -- Joined as components are, so the root's file is /default.nix.
-  let target = if isDirectory then joinUnder hostPathRules (bytesComponents named ++ ["default.nix"]) else named
-  ImportTarget target (importTargetPath (bytesToTextLossy target)) <$ accessWalked target
+  let target = if isDirectory then joinUnder hostPathRules (bytesComponents named ++ [TE.encodeUtf8 directoryExpression]) else named
+  ImportTarget target target (importTargetPath (bytesToTextLossy target)) <$ accessWalked target
   where
     dropLast components = maybe components fst (unsnoc components)
     -- Upstream lstats the path where its directory was found, which
@@ -3264,6 +3282,15 @@ resolveImportTarget baseDir givenPath = do
     linkOf found =
       statWalked hostLink found >>= maybe (throwOutside ("path '" <> bytesToTextLossy found <> "' does not exist")) (followedLink found)
     tooManyLinks path = "too many symbolic links encountered while traversing the path '" <> bytesToTextLossy path <> "'"
+
+-- | The target of an import of a file that has been found.  Its path is held
+-- to what may be read, and has no link left for the read to follow.
+foundImportTarget :: FoundFile -> EvalIO ImportTarget
+foundImportTarget file = do
+  st <- EvalIO ask
+  let bytes = TE.encodeUtf8 . locatedPath st
+      at = bytes (foundAt file)
+  ImportTarget (bytes (foundNamed file)) at (importTargetPath (locatedPath st (foundNamed file))) <$ accessWalked at
 
 -- | An import target's path-value text as the host spells a path.
 -- Store text names a place in the store the evaluation was given and
@@ -3285,7 +3312,7 @@ importTargetPath target
 -- path value spells it, with @/@ on every host.
 readImportTarget :: ImportTarget -> EvalIO BS.ByteString
 readImportTarget target =
-  walkLinks ResolveFull neverRefused (importTargetBytes target) >>= readWalkedFile . either absurd id
+  walkLinks ResolveFull neverRefused (importTargetAt target) >>= readWalkedFile . either absurd id
 
 -- | The bytes of the file a reader's walk came to ('walkedPath',
 -- 'walkLinks'), the file opened and typed as upstream's accessor opens
@@ -3587,18 +3614,17 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
 -- | @import@ of a source file: resolved, then read, parsed and evaluated
 -- once, what it comes to cached by file ('ImportedFile'): its parse from
 -- the first import, then the cell of its evaluation.
-importSource :: Text -> EvalIO NixValue
-importSource rawPath = do
-  baseDir <- EvalIO (asks esBaseDir)
+--
+-- The file was resolved, and so checked, before the cache is consulted here,
+-- as upstream resolves the file before its fileEvalCache lookup: a cached
+-- import is no more readable than a fresh one.
+importSource :: ImportTarget -> EvalIO NixValue
+importSource target = do
   policy <- EvalIO (asks esPolicy)
-  -- Resolved, and so checked, before the cache is consulted, as
-  -- upstream resolves the file before its fileEvalCache lookup: a
-  -- cached import is no more readable than a fresh one.
-  target <- resolveImportTarget baseDir rawPath
   -- Check import cache (readIORef cannot throw, no wrapIO needed)
   cacheRef <- EvalIO (asks esImportCache)
   cache <- EvalIO (liftIO (readIORef cacheRef))
-  case Map.lookup (importTargetBytes target) cache of
+  case Map.lookup (importKey target) cache of
     Just (ImportCell cell) -> forcedImport target cell
     -- A file parses, and warns of its parse, once: a refusal is raised
     -- again, and a parse an earlier import made no cell of is made one.
@@ -3607,8 +3633,16 @@ importSource rawPath = do
       source <- readImportTarget target
       interned <- sessionNames
       let parse = parseNixWithScope currentHost interned (rootScopeNames policy) (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
-      wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) (ImportParsed (parseResult parse))))
+      wrapIO (modifyIORef' cacheRef (Map.insert (importKey target) (ImportParsed (parseResult parse))))
       importParsed parse >>= evaluatedImport target
+
+-- | What an import's value is kept under: what names the file, and the path
+-- it is read at.  Two imports that call files of two places by one name have
+-- each their own.
+type ImportKey = (BS.ByteString, BS.ByteString)
+
+importKey :: ImportTarget -> ImportKey
+importKey target = (importTargetBytes target, importTargetAt target)
 
 -- | The directory of an import's file, the base of the imports its
 -- evaluation makes.
@@ -3627,7 +3661,7 @@ evaluatedImport target parsed = do
   cacheRef <- EvalIO (asks esImportCache)
   cell <- compileSource parsed >>= mkThunkBc baseEnv
   crootsAddThunk (unThunk cell)
-  wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) (ImportCell cell)))
+  wrapIO (modifyIORef' cacheRef (Map.insert (importKey target) (ImportCell cell)))
   forcedImport target cell
 
 -- | An import of a file that has its cell: the cell forced, with the
