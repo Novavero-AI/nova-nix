@@ -1,11 +1,14 @@
 -- | The builtins the evaluator knows: one constructor for each primop of
--- upstream's base environment that nova-nix binds, and one for each of the
--- two primops upstream keeps out of it, which read the line and the column
--- of a position ('LineOfPos', 'ColumnOfPos') and which no name reaches.  A
--- builtin value names one ('Nix.Eval.Types.VBuiltin'), and "Nix.Eval" gives
--- each its arguments and implementation in one total definition, so a
--- builtin with no definition does not compile.  The C data layer holds a
--- builtin as its index ('builtinIndex'), its constructor's position.
+-- upstream's base environment that nova-nix binds, and one for each of five
+-- that no name reaches: the two upstream keeps out of it, which read the line
+-- and the column of a position ('LineOfPos', 'ColumnOfPos'), and the three a
+-- flake is called with, which fetch an input a lock file names ('FetchLocked')
+-- and hold a path and an import to a source tree ('PathInTree',
+-- 'ImportInTree').  A builtin value names one ('Nix.Eval.Types.VBuiltin'),
+-- and "Nix.Eval" gives each its arguments and implementation in one total
+-- definition, so a builtin with no definition does not compile.  The C data
+-- layer holds a builtin as its index ('builtinIndex'), its constructor's
+-- position.
 --
 -- Meant to be imported qualified, its constructors named as
 -- @Builtin.Map@, beside the type imported unqualified.
@@ -54,6 +57,7 @@ data Builtin
   | Elem
   | ElemAt
   | FetchGit
+  | FetchLocked
   | FetchMercurial
   | FetchTarball
   | FetchTree
@@ -80,6 +84,7 @@ data Builtin
   | HashString
   | Head
   | Import
+  | ImportInTree
   | IntersectAttrs
   | IsAttrs
   | IsBool
@@ -103,6 +108,7 @@ data Builtin
   | Partition
   | Path
   | PathExists
+  | PathInTree
   | Placeholder
   | ReadDir
   | ReadFile
@@ -137,7 +143,8 @@ data Builtin
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | The name a builtin is bound under in @builtins@.  The two position
--- accessors are bound under none: their names only tell them apart.
+-- accessors and the three a flake is called with are bound under none: their
+-- names only tell them apart.
 builtinName :: Builtin -> Text
 builtinName builtin = case builtin of
   Abort -> "abort"
@@ -169,6 +176,7 @@ builtinName builtin = case builtin of
   Elem -> "elem"
   ElemAt -> "elemAt"
   FetchGit -> "fetchGit"
+  FetchLocked -> "fetchLocked"
   FetchMercurial -> "fetchMercurial"
   FetchTarball -> "fetchTarball"
   FetchTree -> "fetchTree"
@@ -195,6 +203,7 @@ builtinName builtin = case builtin of
   HashString -> "hashString"
   Head -> "head"
   Import -> "import"
+  ImportInTree -> "importInTree"
   IntersectAttrs -> "intersectAttrs"
   IsAttrs -> "isAttrs"
   IsBool -> "isBool"
@@ -218,6 +227,7 @@ builtinName builtin = case builtin of
   Partition -> "partition"
   Path -> "path"
   PathExists -> "pathExists"
+  PathInTree -> "pathInTree"
   Placeholder -> "placeholder"
   ReadDir -> "readDir"
   ReadFile -> "readFile"

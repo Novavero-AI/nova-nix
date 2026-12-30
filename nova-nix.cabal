@@ -221,6 +221,7 @@ library
     Nix.FileRead
     Nix.FileWrite
     Nix.Flake.Attribute
+    Nix.Flake.Call
     Nix.Flake.Check
     Nix.Flake.Directory
     Nix.Flake.File

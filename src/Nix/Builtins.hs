@@ -19,6 +19,7 @@
 -- it raises 'Nix.Eval.CStatus.ArenaNotInitialized'.
 module Nix.Builtins
   ( -- * Builtin registration
+    builtinFunction,
     builtinEnv,
     builtinEnvWithScope,
     rootScopeNames,
