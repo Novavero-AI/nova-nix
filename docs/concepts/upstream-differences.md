@@ -398,9 +398,6 @@ With `allow-dirty = false` nova-nix therefore refuses a tree of the first two
 rows, which upstream fetches, and fetches one of the third, which upstream
 refuses.
 
-Two fetches of one input in an evaluation read the tree and warn twice, where
-upstream answers the second from what it fetched first.
-
 #### Git's own settings
 
 `core.eol` can hold a value upstream's git library cannot read: any but `lf`,
@@ -463,8 +460,8 @@ A commit of a remote or a bare repository is fetched by git, as upstream
 fetches one, with git's report of the fetch on standard error. Upstream keeps
 the commits it fetched in a cache, and while that cache is fresh
 (`tarball-ttl`) it fetches a ref again without running git, so shows no report.
-nova-nix keeps no such cache for a ref, so every fetch of a ref runs git and
-shows its report.
+nova-nix keeps no such cache for a ref, so each evaluation that fetches one runs
+git for it and shows its report.
 
 A pinned revision nova-nix fetched before is answered from its own cache, with
 no git run, as upstream answers one.
@@ -490,12 +487,15 @@ With `submodules = true`, nova-nix fetches some submodules upstream refuses:
 An `include` in a commit's `.gitmodules`, which could name a file on this
 machine, is not read, where upstream reads it.
 
-### Fetching from GitHub, GitLab and SourceHut
+### Fetching a flake of the search path
 
-A `flake:` search path entry that names a repository of a forge is held to its
-`narHash` where it has one, and is not fetched where the store holds that tree
-already. Newer upstream releases read the hash there and check nothing against
-it. The same goes for a Git repository the registry gives a `narHash`.
+A `flake:` search path entry that has a `narHash` is held to it, unless it names
+a path, and is not fetched where the store holds that tree already. Newer
+upstream releases hold only a tarball and a file to it there, and fetch each. A
+`narHash` in the URL of a Git repository is a part of that URL and is not read,
+as in upstream; one that a registry gives the repository is.
+
+### Fetching from GitHub, GitLab and SourceHut
 
 The owner of a GitLab repository can be a group and the groups below it, with a
 slash or `%2F` between them, so `gitlab:group%2Fbelow/repo` is fetched. Newer
@@ -514,9 +514,10 @@ sends GitLab's `Private-Token` header on to wherever a redirect leads.
 What nova-nix says of a token that `access-tokens` sets names its host alone.
 Upstream's warning about a GitLab token of a kind that is not `PAT` or `OAuth2`
 shows what is before the colon, or the whole token where there is none. That
-last is not sent, since it says nothing to GitLab. A syntax error in a
-configuration file with `access-tokens` in its text or its name gives the number
-of the line, where upstream shows the line.
+last is not sent, since it says nothing to GitLab. nova-nix gives the warning
+even where its cache holds the archive and nothing is asked of the forge. A
+syntax error in a configuration file with `access-tokens` in its text or its
+name gives the number of the line, where upstream shows the line.
 
 A line that sets `access-tokens` after another setting, as when the lines of
 `NIX_CONFIG` are folded into one, is a syntax error. Upstream takes the rest of
@@ -535,8 +536,8 @@ GitLab owner can be `%2F` in `access-tokens` too.
 - The checks of a build's outputs ([Builds](#builds)).
 - Content-addressed and impure derivations (`__contentAddressed` and
   `__impure`), which are refused.
-- `lfs = true`, `dirtyRev` and `dirtyShortRev` in `builtins.fetchGit`, and its
-  check of a commit's signature, which are refused.
+- `lfs = true` in `builtins.fetchGit`, and its check of a commit's signature,
+  which are refused.
 - Builds on other machines (`builders`), and more than one build at a time in
   one command (`max-jobs`).
 - A sandbox on Windows for a process that cannot start a build as another

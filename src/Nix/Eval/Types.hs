@@ -198,7 +198,7 @@ import Nix.Eval.SourcePos (PosIdx, noPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
-import Nix.Fetch.Input (TarballUrl)
+import Nix.Fetch.Input (FetchedInput, Input, TarballUrl)
 import Nix.Fetch.WorkTree (WorkTreeFiles, WorkTreeNode)
 import Nix.Host (Host (..))
 import Nix.Logger (Level (..))
@@ -1884,6 +1884,16 @@ class (MonadCData m) => MonadEval m where
   -- wrote them.
   addFixedOutputFile :: PendingOrigin -> Text -> ByteString -> m Text
 
+  -- | Fetch an input into the store, as the fetcher upstream has for its
+  -- scheme does, under the line naming the input: its tree, and what the
+  -- fetch found out about it.  An input asked for again in an evaluation is
+  -- not fetched again.  A final input is held to every attribute it gives.  A
+  -- path's, a tarball's, a file's or a forge's tree is held to the NAR hash
+  -- the input gives before any of it is stored.  A Git repository's is stored
+  -- first, and held to it by 'Nix.Eval.fetchInput', which is what fetches an
+  -- input for an evaluation.
+  inputTree :: Input -> m FetchedInput
+
   -- | A URL's body, whole: a @file:@ URL's file as curl reads it under
   -- upstream's fetchers ('Nix.Fetch.FileUrl.fileUrlRead'), any other URL through the transfer
   -- layer every download goes through ("Nix.Http"), a transient failure
@@ -2226,6 +2236,7 @@ instance MonadEval PureEval where
   readSymlinkTarget _ = throwEvalError "builtins.path: not available in pure evaluation"
   addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
+  inputTree _ = throwEvalError "fetching an input: not available in pure evaluation"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in pure evaluation"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"

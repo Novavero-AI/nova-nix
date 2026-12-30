@@ -320,6 +320,7 @@ testAccessTokensCLI = do
           pure ((code, lines out, err), requests)
         contents = (ExitSuccess, ["\"private\\n\""], "")
         own = reading "github:owner/repo"
+        withTheToken = [("api.github.com", page, Just header), ("api.github.com", archive, Just header), ("codeload.github.com", temporary, Nothing)]
         -- A run refused for the page it asked for, which is said in full, and
         -- which holds no token.
         refused before asked wanted ((code, out, err), requests) =
@@ -333,10 +334,17 @@ testAccessTokensCLI = do
     another <- own "another" ""
     wrong <- own "wrong" "github.com=wr0ng"
     ofNoKind <- reading "gitlab:owner/repo?host=github.com" "kind" ("github.com=" <> BS8.unpack secret)
+    otherTree <- reading ("github:owner/repo?narHash=sha256-" <> replicate 43 'A' <> "%3D") "other" ("github.com/owner=" <> BS8.unpack secret)
+    storedOther <- filesHolding "private\n" (root </> "other")
     holding <- filesHolding secret root
     sequence
       [ runTest "a private repository of GitHub's is fetched with the token, through the API, and the host its archive is at is not shown it" $
-          assertEqual "run" (contents, [("api.github.com", page, Just header), ("api.github.com", archive, Just header), ("codeload.github.com", temporary, Nothing)]) withToken,
+          assertEqual "run" (contents, withTheToken) withToken,
+        runTest "a private repository's tree that is not the one the flake names is refused before any of it is stored" $
+          let ((code, out, err), requests) = otherTree
+           in assertEqual "run" (ExitFailure 102, [], withTheToken) (code, out, requests)
+                `andThen` (if "NAR hash mismatch in input 'github:owner/repo?narHash=" `isInfixOf` err then Pass else Fail ("refused as " <> T.pack err))
+                `andThen` assertEqual "stored" [] storedOther,
         runTest "what the token fetched is there for a later run of the same user's without it, with no request" $
           assertEqual "run" (contents, []) withoutToken,
         runTest "a user with no token is told the repository is not there" $ refused [] ("api.github.com" <> page) Nothing another,

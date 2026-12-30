@@ -34,6 +34,18 @@ module Nix.Fetch.Input
     inputRev,
     isNullRev,
     inputNarHash,
+    narHashText,
+    inputName,
+
+    -- * Final inputs
+    isFinalInput,
+    finalInput,
+    notFinalInput,
+    heldToFinal,
+
+    -- * Fetched inputs
+    FetchedInput (..),
+    lockedInput,
 
     -- * Git names
     isLegalRefName,
@@ -97,7 +109,7 @@ data Input = Input
   { inputScheme :: !(Maybe Scheme),
     inputAttrs :: !Attrs
   }
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 -- | What reading an input depends on: the features that are on, and the
 -- host's path rules, which a @path:@ input's path and a Git URL's
@@ -407,7 +419,7 @@ inputFromAttrs ctx attrs = do
     scheme : _ -> do
       requireSchemeFeature ctx scheme
       forM_ (Map.keys attrs) $ \name ->
-        unless (name `elem` ["type", "__final"] || name `elem` allowedAttrs scheme) $
+        unless (name `elem` ["type", finalAttr] || name `elem` allowedAttrs scheme) $
           refuse ("input attribute '" <> name <> "' not supported by scheme '" <> schemeName scheme <> "'")
       Input (Just scheme) <$> schemeFromAttrs ctx scheme attrs
     [] -> pure (Input Nothing attrs)
@@ -520,18 +532,18 @@ inputToUrl ctx (Input scheme attrs) = case scheme of
     pure (ParsedUrl "flake" Nothing ([flakeId] ++ maybe [] pure ref ++ [gitRev digest | Just (_, digest) <- [rev]]) Map.empty BS.empty)
   Just SchemePath -> do
     path <- strAttr "path" attrs
-    let query = foldr Map.delete (attrsToQuery attrs) ["path", "type", "__final"]
+    let query = foldr Map.delete (attrsToQuery attrs) ["path", "type", TE.encodeUtf8 finalAttr]
     pure (ParsedUrl "path" Nothing (pathToUrlPath (icPathRules ctx) path) query BS.empty)
   where
     curlToUrl = do
       url <- strAttr "url" attrs >>= parseUrl Strict
-      withNarHash url <$> inputNarHash (icFeatures ctx) attrs
+      withNarHash url . fmap narHashText <$> inputNarHash (icFeatures ctx) attrs
     forgeToUrl forge = do
       owner <- strAttr "owner" attrs
       repo <- strAttr "repo" attrs
       ref <- maybeStrAttr "ref" attrs
       rev <- inputRev (icFeatures ctx) attrs
-      narHash <- inputNarHash (icFeatures ctx) attrs
+      narHash <- fmap narHashText <$> inputNarHash (icFeatures ctx) attrs
       host <- maybeStrAttr "host" attrs
       let query = Map.fromList ([("narHash", h) | Just h <- [narHash]] ++ [("host", h) | Just h <- [host]])
       pure (ParsedUrl (TE.encodeUtf8 (schemeName forge)) Nothing ([owner, repo] ++ maybe [] pure ref ++ [gitRev digest | Just (_, digest) <- [rev]]) query BS.empty)
@@ -561,14 +573,20 @@ inputRev features attrs =
 isNullRev :: (Text, ByteString) -> Bool
 isNullRev (algo, digest) = algo == sha1Algo && BS.all (== 0) digest
 
--- | The input's NAR hash in SRI, as upstream reads it and writes it back:
--- an SRI SHA-256, or the empty string for a digest of zeros.
+-- | The digest of the input's NAR hash, as upstream reads it: an SRI
+-- SHA-256, or the empty string for a digest of zeros.
 inputNarHash :: FeatureSet -> Attrs -> Checked (Maybe ByteString)
 inputNarHash features attrs =
   maybeStrAttr "narHash" attrs
-    >>= traverse (either (refuse . refusalText features) (pure . sri) . parseNarHash . bytesToTextLossy)
-  where
-    sri digest = "sha256-" <> TE.encodeUtf8 (B64.encode digest)
+    >>= traverse (either (refuse . refusalText features) pure . parseNarHash . bytesToTextLossy)
+
+-- | The digest of a NAR hash as upstream writes it as an input's: in SRI.
+narHashText :: ByteString -> ByteString
+narHashText digest = "sha256-" <> TE.encodeUtf8 (B64.encode digest)
+
+-- | The name an input's tree is stored under.
+inputName :: Attrs -> Checked ByteString
+inputName attrs = fromMaybe "source" <$> maybeStrAttr "name" attrs
 
 -- | A digest in lower-case hex, as a Git revision is written.
 gitRev :: ByteString -> ByteString
@@ -636,6 +654,65 @@ publicKeys attrs = do
       JsonString _ -> "string"
       JsonArray _ -> "array"
       JsonObject _ -> "object"
+
+-- ---------------------------------------------------------------------------
+-- Final inputs
+-- ---------------------------------------------------------------------------
+
+-- | The attribute that says an input is final.
+finalAttr :: Text
+finalAttr = "__final"
+
+-- | Whether an input says it is final: that its attributes are all there is
+-- to know of it, as those a lock file gives are.
+isFinalInput :: Attrs -> Checked Bool
+isFinalInput attrs = (== Just True) <$> maybeBoolAttr finalAttr attrs
+
+-- | The input, said to be final.
+finalInput :: Input -> Input
+finalInput input = input {inputAttrs = Map.insert finalAttr (AttrBool True) (inputAttrs input)}
+
+-- | The input, not said to be final.
+notFinalInput :: Input -> Input
+notFinalInput input = input {inputAttrs = Map.delete finalAttr (inputAttrs input)}
+
+-- | What a fetch found an input to be, held to the final input it was asked
+-- for: that input, whatever else the fetch found, refused where the fetch
+-- found another value of an attribute the input has.
+heldToFinal :: Input -> Input -> Checked Input
+heldToFinal asked found = asked <$ forM_ (Map.keys differing) mismatch
+  where
+    differing = Map.filter id (Map.intersectionWith (/=) (inputAttrs asked) (inputAttrs found))
+    mismatch name = refuse ("mismatch in field '" <> name <> "' of input '" <> shown asked <> "', got '" <> shown found <> "'")
+    shown = attrsJsonText . inputAttrs . finalInput
+
+-- ---------------------------------------------------------------------------
+-- Fetched inputs
+-- ---------------------------------------------------------------------------
+
+-- | An input once it is fetched.
+data FetchedInput = FetchedInput
+  { -- | The store path of its tree.
+    fetchedPath :: !Text,
+    -- | The SHA-256 digest of the tree's NAR.
+    fetchedNarHash :: !ByteString,
+    -- | The input with what fetching it found out among its attributes: the
+    -- revision, the revision count and the time of the last modification,
+    -- each where its scheme knows it, and whatever else names the very tree
+    -- that was fetched.
+    fetchedInput :: !Input,
+    -- | Why the revisions could not be counted, where the scheme counts them
+    -- and could not.  Upstream counts them only once the count is asked for,
+    -- so the fetch succeeds and asking for the count fails.
+    fetchedUncounted :: !(Maybe Text)
+  }
+  deriving (Eq, Show)
+
+-- | A fetched input as a lock file names it: with the NAR hash of its tree.
+lockedInput :: FetchedInput -> Input
+lockedInput fetched = input {inputAttrs = Map.insert "narHash" (AttrString (narHashText (fetchedNarHash fetched))) (inputAttrs input)}
+  where
+    input = fetchedInput fetched
 
 -- ---------------------------------------------------------------------------
 -- Tarball URLs

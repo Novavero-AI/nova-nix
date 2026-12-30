@@ -11,6 +11,7 @@ module Nix.Fetch.Forge
     forgeCredential,
     Commit,
     commitFromDigest,
+    commitRevision,
     archiveUrl,
     refCommit,
   )
@@ -125,6 +126,10 @@ commitFromDigest digest
   | otherwise = Nothing
   where
     sha1Bytes = 20
+
+-- | A commit as a revision is written: its SHA-1 in lower-case hex.
+commitRevision :: Commit -> ByteString
+commitRevision (Commit hex) = hex
 
 -- | The commit a forge's answer spells in hex.
 commitFromHex :: Text -> Maybe Commit

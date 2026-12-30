@@ -94,6 +94,7 @@ module Nix.Realise
     realiseFailureStatus,
     faultStatus,
     ordinaryFailureStatus,
+    hashMismatchStatus,
     statusExitCode,
     realise,
 
