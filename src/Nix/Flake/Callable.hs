@@ -3,11 +3,14 @@
 -- | A flake that can be called: one that was opened, with the lock file its
 -- inputs come to.
 --
--- Whoever asks for the flake says what may be locked and which registries
--- its inputs are looked up in, and what is to become of a lock file that is
--- not the one the flake has.  Nothing here writes one.
+-- Whoever asks for the flake says, in its t'LockTerms', which lock file its
+-- inputs are locked over, what may be locked, which registries they are looked
+-- up in, and what is to become of the lock file they come to.  Nothing here
+-- writes one.
 module Nix.Flake.Callable
-  ( CallableFlake (..),
+  ( LockTerms (..),
+    FlakeStanding (..),
+    CallableFlake (..),
     lockedFlake,
     callableValue,
   )
@@ -29,29 +32,49 @@ import Nix.Flake.Open (FlakeLocation, OpenFlake (..), fetchFlake, fetchSource, f
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString)
 import Nix.Flake.Registry (RegistryUse (..))
 
+-- | What whoever asks for a flake says of the locking of its inputs.
+data LockTerms m = LockTerms
+  { -- | The registries that what the flakes say is looked up in.
+    ltRegistries :: !RegistryUse,
+    ltRequest :: !LockRequest,
+    -- | The lock file the inputs are locked over, for the flake at a
+    -- location: 'flakeLock' for the one it has.
+    ltHeld :: !(FlakeLocation -> m LockFile),
+    -- | What is done with the lock file the inputs come to, given the one
+    -- they were locked over and then it.
+    ltSettle :: !(LockFile -> LockFile -> m FlakeStanding)
+  }
+
+-- | What a flake is once its lock file is settled.
+data FlakeStanding
+  = -- | What its tree holds.
+    AsFetched
+  | -- | Its tree with another lock file, which no revision holds.
+    WithOtherLock
+  deriving (Eq, Show)
+
 -- | An open flake and what calling it takes.
 data CallableFlake = CallableFlake
   { cfFlake :: !OpenFlake,
-    -- | The lock file the flake has, or that of a flake with no inputs where
-    -- it has none.
-    cfHeld :: !LockFile,
+    cfStanding :: !FlakeStanding,
     -- | The lock file its inputs come to.
     cfLock :: !LockFile,
     -- | Where the nodes are that were fetched or read to lock them.
     cfPlaces :: !(Map NodeKey FlakeLocation)
   }
 
--- | Lock an open flake over the lock file it has, looking its inputs up in
--- the registries given.  The text is what the flake was asked for as, which
--- a failure names a flake by that was given by its path.
-lockedFlake :: (MonadEval m) => RegistryUse -> LockRequest -> Text -> OpenFlake -> m CallableFlake
-lockedFlake registries request asked flake = do
+-- | Lock an open flake's inputs, and settle its lock file.  The text is what
+-- the flake was asked for as, which a failure names a flake by that was given
+-- by its path.
+lockedFlake :: (MonadEval m) => LockTerms m -> Text -> OpenFlake -> m CallableFlake
+lockedFlake terms asked flake = do
   ctx <- inputStep pure
   named <- maybe (pure asked) (fmap bytesToTextLossy . inputStep . flip flakeRefToString) (lockedReference location)
   addErrorTrace ("while updating the lock file of flake '" <> named <> "'") $ do
-    held <- flakeLock location
-    locking <- lockFlake (evaluationSources ctx registries) request location (ffInputs (ofFile flake)) held
-    pure (CallableFlake flake held (lkLock locking) (lkPlaces locking))
+    held <- ltHeld terms location
+    locking <- lockFlake (evaluationSources ctx (ltRegistries terms)) (ltRequest terms) location (ffInputs (ofFile flake)) held
+    standing <- ltSettle terms held (lkLock locking)
+    pure (CallableFlake flake standing (lkLock locking) (lkPlaces locking))
   where
     location = ofLocation flake
 
@@ -82,10 +105,11 @@ evaluationSources ctx registries =
     inputFlake flake = InputFlake (ofLocation flake) (ffInputs (ofFile flake))
 
 -- | The value of a flake, called with the lock file its inputs come to.
--- Where that is not the one the flake has, the flake is of no revision, as
--- its tree is not what a revision holds.
 callableValue :: (MonadEval m) => CallableFlake -> m NixValue
 callableValue callable =
-  callFlake (if cfLock callable == cfHeld callable then root else withoutRevision root) (Map.map flakePlace (cfPlaces callable)) (cfLock callable)
+  callFlake self (Map.map flakePlace (cfPlaces callable)) (cfLock callable)
   where
+    self = case cfStanding callable of
+      AsFetched -> root
+      WithOtherLock -> withoutRevision root
     root = flakePlace (ofLocation (cfFlake callable))

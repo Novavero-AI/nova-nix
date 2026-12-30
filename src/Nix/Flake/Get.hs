@@ -12,7 +12,6 @@ module Nix.Flake.Get
 where
 
 import Control.Monad (when)
-import Data.Foldable (traverse_)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -24,10 +23,10 @@ import Nix.Eval.Types (bytesToTextLossy, warnMessage)
 import Nix.ExperimentalFeature (flakesFeature, requireFeature)
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (Input (..), Scheme (..), TreeRequirement (..), inputLocked)
-import Nix.Flake.Callable (CallableFlake (..), callableValue, lockedFlake)
+import Nix.Flake.Callable (FlakeStanding (..), LockTerms (..), callableValue, lockedFlake)
 import Nix.Flake.Lock.Plan (usedInMemory)
-import Nix.Flake.Lock.Walk (LockRequest (..), UnlockedInputs (..))
-import Nix.Flake.Open (OpenFlake, fetchFlake, flakeInStore, throughRegistries)
+import Nix.Flake.Lock.Walk (LockRequest (..), UnlockedInputs (..), UpdatedInputs (..))
+import Nix.Flake.Open (OpenFlake, fetchFlake, flakeInStore, flakeLock, throughRegistries)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString, parseFlakeRef)
 import Nix.Flake.Registry (RegistryUse (..))
 
@@ -81,9 +80,13 @@ openFlakeValue asked flake = do
   policy <- evalPolicy
   either throwEvalError pure (requireFeature flakesFeature (epExperimentalFeatures policy))
   let unlocked = if epPureEval policy then RefuseUnlocked else LockUnlocked
-  callable <- lockedFlake (registriesFor FlagsAndGlobal policy) (LockRequest Map.empty Set.empty unlocked) asked flake
-  inputStep (\ctx -> usedInMemory ctx asked (cfHeld callable) (cfLock callable)) >>= traverse_ warnMessage
-  callableValue callable
+      terms = LockTerms (registriesFor FlagsAndGlobal policy) (LockRequest Map.empty (TheseInputs Set.empty) unlocked) flakeLock usedOnly
+  lockedFlake terms asked flake >>= callableValue
+  where
+    -- An evaluation writes no lock file.
+    usedOnly held lock =
+      inputStep (\ctx -> usedInMemory ctx asked held lock)
+        >>= maybe (pure AsFetched) (\warning -> WithOtherLock <$ warnMessage warning)
 
 -- | The registries an evaluation looks a reference up in, of those that hold
 -- for who gives it: none in pure evaluation, as a registry may change, nor
