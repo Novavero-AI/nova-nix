@@ -45,7 +45,7 @@ import Nix.Fetch.Url (bytesToTextLossy, runChecked)
 import Nix.Flake.File (FlakeInput (..), InputSource (..))
 import Nix.Flake.Lock (DirtyLocks (..), InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), emptyLockFile, inputPathText, inputsByPath, lockInputs, lockNodes, nodeKeyText, renderLockFile, unfoldLockFile)
 import Nix.Flake.Lock.Plan (LockChanges (..), LockCommit (..), LockPlace (..), LockPlan (..), LockPresence (..), LockTree (..), LockUse (..), LockWriting (..), LockedFlake (..), UnlockedLock (..), planLock, usedInMemory)
-import Nix.Flake.Lock.Walk (InputFlake (..), LockRequest (..), Locking (..), SaidBy (..), Sources (..), UnlockedInputs (..), lockFlake)
+import Nix.Flake.Lock.Walk (InputFlake (..), LockRequest (..), Locking (..), SaidBy (..), Sources (..), UnlockedInputs (..), UpdatedInputs (..), lockFlake)
 import Nix.Flake.Lock.Write (LockWriter (..), carryOut, hostLockWriter, inStoreDirectory, lockPlace)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefToString, parseInputFlakeRef)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
@@ -215,7 +215,7 @@ lockOrEmpty world place = fromRight emptyLockFile (fst (locking world place noRe
 
 -- | Nothing asked of any input.
 noRequest :: LockRequest
-noRequest = LockRequest Map.empty Set.empty LockUnlocked
+noRequest = LockRequest Map.empty (TheseInputs Set.empty) LockUnlocked
 
 -- | Lock the flake at a place, given the lock file it has: the one it comes
 -- to, or its refusal under the lines of what was being done, and what was
@@ -272,10 +272,12 @@ testLockWalk = do
   current <- quickCheckPasses (QC.forAll genWorld ownLocksChangeNothing)
   updates <- quickCheckPasses (QC.forAll genLocked (uncurry updatesAlone))
   lasts <- quickCheckPasses (QC.forAll genLocked (uncurry overrideLasts))
+  anew <- quickCheckPasses . QC.forAll genHeldWorld $ \(world, held) ->
+    locking world "/w" noRequest {lrUpdates = EveryInput} held QC.=== locking world "/w" noRequest emptyLockFile
   let mid = throughMid [("mid", midInput)]
       midLock = lockOrEmpty mid "/w"
       followed = [("leaf", leafInput), ("mid", midInput `saying` [("leaf", following "leaf")])]
-      updating paths = noRequest {lrUpdates = Set.fromList paths}
+      updating paths = noRequest {lrUpdates = TheseInputs (Set.fromList paths)}
       overriding path url = noRequest {lrOverrides = Map.singleton path (reference url)}
       came (outcome, events) = (outline <$> outcome, events)
       at world request held = came (locking world "/w" request held)
@@ -565,7 +567,7 @@ testLockWalk = do
                     Warned "'mid/nope' does not match any input of this flake"
                   ]
                 )
-                (locking mid "/w" (overriding ("nope" :| []) "github:o/x") {lrUpdates = Set.singleton ("mid" :| ["nope"])} midLock)
+                (locking mid "/w" (overriding ("nope" :| []) "github:o/x") {lrUpdates = TheseInputs (Set.singleton ("mid" :| ["nope"]))} midLock)
               `andThen` assertEqual
                 "of one that follows another"
                 [Reread "mid@3", Warned "'mid/leaf' does not match any input of this flake"]
@@ -607,7 +609,8 @@ testLockWalk = do
       runTest "a lock file that nothing here wrote is refused, or comes to one that stays" settles,
       runTest "the lock file of an input changes nothing where it is up to date" current,
       runTest "an update brings an input to what its reference names now, and leaves every other as it was" updates,
-      runTest "what the command line gave an input in place of its flake's reference stays without it" lasts
+      runTest "what the command line gave an input in place of its flake's reference stays without it" lasts,
+      runTest "every input is updated as if there were no lock file" anew
     ]
   where
     lockAfter world request held = fromRight emptyLockFile (fst (locking world "/w" request held))
@@ -805,7 +808,7 @@ updatesAlone :: World -> Maybe (NonEmpty InputName) -> QC.Property
 updatesAlone world updated = case (updated, fst (locking world "/w" noRequest emptyLockFile)) of
   (Just path, Right lock)
     | saysNoFurther world,
-      (Right after, _) <- locking (movedOn world) "/w" noRequest {lrUpdates = Set.singleton path} lock ->
+      (Right after, _) <- locking (movedOn world) "/w" noRequest {lrUpdates = TheseInputs (Set.singleton path)} lock ->
         let outside = Map.filterWithKey (\(InputPath names) _ -> not (toList path `isPrefixOf` names)) . entriesOf
             isNew place = "@2" `T.isSuffixOf` place || "./" `T.isPrefixOf` place
          in QC.counterexample (show (outline lock, outline after)) $

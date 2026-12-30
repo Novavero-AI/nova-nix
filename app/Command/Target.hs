@@ -49,7 +49,7 @@ where
 import Command.NamedFlake (NamedFlake (..), openNamedFlake, readNamedFlake, registriesFor, settleFlake)
 import Command.Session (CommandStore, argumentText, commandLineBytes, evalOrExit, failError, failWith, pureEvalFor, sessionObjects, withCliSession, withSource)
 import Control.Exception (IOException, try)
-import Control.Monad (unless, when, (>=>))
+import Control.Monad (when, (>=>))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Int (Int32)
 import Data.List (find)
@@ -73,12 +73,12 @@ import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath
 import Nix.Eval.IO (EvalIO, EvalState, SessionStore (..), evalBaseEnv)
 import Nix.Eval.Types (clistThunks)
 import Nix.Flake.Attribute (Wanted, attributeCandidates, findAttribute, splitOutputs)
-import Nix.Flake.Callable (CallableFlake (..), callableValue, lockedFlake)
+import Nix.Flake.Callable (CallableFlake (..), FlakeStanding (..), LockTerms (..), callableValue, lockedFlake)
 import Nix.Flake.Directory (FlakeSearch (..))
 import Nix.Flake.Installable (Installable (..), Package (..), flakeInstallable, lookUpOutput, spelledAttributePath, wantedOutputs)
-import Nix.Flake.Lock (lockFileDiff)
-import Nix.Flake.Lock.Walk (LockRequest (..), UnlockedInputs (..))
-import Nix.Flake.Open (OpenFlake (..), lockedReference)
+import Nix.Flake.Lock (LockFile, lockFileDiff)
+import Nix.Flake.Lock.Walk (LockRequest (..), UnlockedInputs (..), UpdatedInputs (..))
+import Nix.Flake.Open (OpenFlake (..), flakeLock, lockedReference)
 import Nix.Flake.Ref (flakeRefToString)
 import Nix.Flake.Registry (RegistryUse (..))
 import Nix.HostPath (absolutePath, hostPathFromBytes)
@@ -279,8 +279,7 @@ withFlakeOutput config opts storeDir store dataDir regions target action = do
 flakeOutput :: FlakeTarget -> EvalIO FlakeOutput
 flakeOutput target = do
   registries <- registriesFor FlagsAndGlobal <$> evalPolicy
-  callable <- openNamedFlake (ftFlake target) >>= lockedFlake registries (LockRequest Map.empty Set.empty LockUnlocked) shown
-  refuseChangedLock shown callable
+  callable <- openNamedFlake (ftFlake target) >>= lockedFlake (LockTerms registries (LockRequest Map.empty (TheseInputs Set.empty) LockUnlocked) flakeLock (refuseChangedLock shown)) shown
   outputs <- callableValue callable >>= outputsOf
   (path, value) <- findAttribute (lookUpOutput outputs) shown (ftCandidates target) >>= either throwEvalError pure
   pure (FlakeOutput callable path value)
@@ -294,11 +293,12 @@ flakeOutput target = do
 -- | Refuse a flake, given as messages call it, whose lock file does not lock
 -- what its @flake.nix@ says of its inputs, naming what would change, since no
 -- command writes one.
-refuseChangedLock :: T.Text -> CallableFlake -> EvalIO ()
-refuseChangedLock shown callable =
-  unless (cfLock callable == cfHeld callable) $ do
-    changes <- inputStep (\ctx -> lockFileDiff ctx (cfHeld callable) (cfLock callable))
-    throwEvalError ("the lock file of flake '" <> shown <> "' has to change, and nova-nix does not write one:\n" <> T.stripEnd changes)
+refuseChangedLock :: T.Text -> LockFile -> LockFile -> EvalIO FlakeStanding
+refuseChangedLock shown held lock
+  | lock == held = pure AsFetched
+  | otherwise = do
+      changes <- inputStep (\ctx -> lockFileDiff ctx held lock)
+      throwEvalError ("the lock file of flake '" <> shown <> "' has to change, and nova-nix does not write one:\n" <> T.stripEnd changes)
 
 -- | A derivation that a target holds.  What it tells is read when it is
 -- asked for, so that one that does not evaluate fails only then.

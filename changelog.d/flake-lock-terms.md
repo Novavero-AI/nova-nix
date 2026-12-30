@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Flake.Callable`'s `lockedFlake` takes `LockTerms`, in which its caller says which lock file a flake's inputs are locked over and what becomes of the one they come to, and `Nix.Flake.Lock.Walk` can lock every input anew (`EveryInput`).

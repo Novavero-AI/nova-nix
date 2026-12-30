@@ -18,6 +18,7 @@
 module Nix.Flake.Lock.Walk
   ( -- * What is asked
     LockRequest (..),
+    UpdatedInputs (..),
     UnlockedInputs (..),
 
     -- * What it takes
@@ -51,7 +52,7 @@ import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (InputContext (..), Scheme (..), inputLocked, inputRelativePath, schemeName)
 import Nix.Fetch.Url (Checked, bytesToTextLossy, runChecked)
 import Nix.Flake.File (FlakeInput (..), InputSource (..))
-import Nix.Flake.Lock (InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), NodeKey, checkFollows, inputPathText, inputsByPath, lockInputs, lockNodes, unfoldLockFile)
+import Nix.Flake.Lock (InputName, InputPath (..), LockFile, LockedNode (..), NodeInput (..), NodeKey, checkFollows, emptyLockFile, inputPathText, inputsByPath, lockInputs, lockNodes, unfoldLockFile)
 import Nix.Flake.Ref (FlakeRef (..), canonicalFlakeRef, flakeRefFromAttrs, flakeRefToString)
 
 -- ---------------------------------------------------------------------------
@@ -63,10 +64,17 @@ data LockRequest = LockRequest
   { -- | The references inputs are given in place of what any flake says, by
     -- the path of each input.
     lrOverrides :: !(Map (NonEmpty InputName) FlakeRef),
-    -- | The inputs that do not keep their entries.
-    lrUpdates :: !(Set (NonEmpty InputName)),
+    lrUpdates :: !UpdatedInputs,
     lrUnlocked :: !UnlockedInputs
   }
+  deriving (Eq, Show)
+
+-- | The inputs of a flake that do not keep their entries.
+data UpdatedInputs
+  = -- | Those at the paths given.
+    TheseInputs !(Set (NonEmpty InputName))
+  | -- | Every one, as if the flake had no lock file.
+    EveryInput
   deriving (Eq, Show)
 
 -- | What becomes of an input that has to be locked anew and whose reference
@@ -305,13 +313,16 @@ data Locking place = Locking
 -- every input is to be locked anew.
 lockFlake :: (Monad m) => Sources m place -> LockRequest -> place -> Map InputName FlakeInput -> LockFile -> m (Locking place)
 lockFlake sources request place inputs held = do
-  rootInputs <- enter sources (readLevel [] place inputs (commandLineOverrides place (lrOverrides request)) (heldBy [] held) [])
+  rootInputs <- enter sources (readLevel [] place inputs (commandLineOverrides place (lrOverrides request)) (heldBy [] kept) [])
   (lock, places) <- runStateT (unfoldLockFile pnWay locked rootInputs) Map.empty
   let nodes = [(path, key) | (path, LeadsTo (key, _)) <- inputsByPath lock]
   checked sources (unmatched (srcContext sources) request (Set.fromList (map fst nodes))) >>= traverse_ (srcWarn sources)
   either (srcRefuse sources) pure (checkFollows lock)
   pure (Locking lock (Map.fromList [(key, at) | (path, key) <- nodes, Just at <- [Map.lookup path places]]))
   where
+    kept = case lrUpdates request of
+      EveryInput -> emptyLockFile
+      TheseInputs _ -> held
     -- The places of the inputs locked so far are all there is to remember.
     locked pending = StateT $ \places -> do
       (node, at) <- whileLocking sources (pnWay pending) (lockInput sources request pending)
@@ -361,7 +372,7 @@ statedReference ctx pending = case stSource (pnStatement pending) of
 keptEntry :: InputContext -> LockRequest -> Pending place -> FlakeRef -> Maybe (NodeKey, LockedNode NodeKey)
 keptEntry ctx request pending ref = do
   entry <- pnEntry pending
-  guard (stBy (pnStatement pending) /= SaidByCommandLine && Set.notMember (pnPath pending) (lrUpdates request))
+  guard (stBy (pnStatement pending) /= SaidByCommandLine && Set.notMember (pnPath pending) (updatedPaths request))
   guard (canonicalFlakeRef (nodeOriginal (snd entry)) == canonicalFlakeRef ref)
   guard (maybe (isNothing (nodeParent (snd entry))) (startsAt (lvHeld (pnLevel pending)) (snd entry)) (parentOf ctx pending ref))
   pure entry
@@ -415,7 +426,7 @@ keepEntry sources request pending ref (key, node)
     -- the flake can tell.  Below a flake that was not read this has been
     -- asked, and nothing of it was so.
     mustRead =
-      updatedBelow (pnPath pending) (lrUpdates request)
+      updatedBelow (pnPath pending) (updatedPaths request)
         || (hdStanding held == Unsettled && (any unexplained (Map.toList (nodeInputs node)) || startsElsewhere (srcContext sources) held way (pnOverrides pending) (key, node)))
     unexplained (name, input) = case input of
       Follows _ -> isNothing (Map.lookup name (pnOverrides pending) >>= ovStatement)
@@ -451,6 +462,12 @@ startsElsewhere ctx held = go (hdAbove held)
     isPath source = case source of
       Just (FromReference ref) -> isRelative ctx ref
       _ -> False
+
+-- | The inputs asked for by their paths that are to be updated.
+updatedPaths :: LockRequest -> Set (NonEmpty InputName)
+updatedPaths request = case lrUpdates request of
+  EveryInput -> Set.empty
+  TheseInputs paths -> paths
 
 -- | Whether an input below the one at a path is to be updated.  In the order
 -- of paths, those below one come right after it.
@@ -495,7 +512,7 @@ unmatched :: InputContext -> LockRequest -> Set InputPath -> Checked [Text]
 unmatched ctx request nodes = (++ updates) <$> overrides
   where
     overrides = traverse override [(path, ref) | (names, ref) <- Map.toList (lrOverrides request), Just path <- [missing names]]
-    updates = ["'" <> inputPathText path <> "' does not match any input of this flake" | Just path <- map missing (Set.toList (lrUpdates request))]
+    updates = ["'" <> inputPathText path <> "' does not match any input of this flake" | Just path <- map missing (Set.toList (updatedPaths request))]
     override (path, ref) = do
       shown <- flakeRefToString ctx ref
       pure ("the flag '--override-input " <> inputPathText path <> " " <> bytesToTextLossy shown <> "' does not match any input")
