@@ -1230,11 +1230,11 @@ parseArgsMatching matching = refuseFlakeArguments <=< go (CliOpts [] [] Map.empt
     goDerivation _ (sub : _) = Left ("unknown derivation subcommand: " ++ sub ++ " (expected: show)")
     -- Sub-parser for the commands under flake: the flags they share with
     -- others, and what each reads itself ('flakeArgument').
-    goFlake _ [] = Left "flake: expected a subcommand (lock, update or check)"
+    goFlake _ [] = Left "flake: expected a subcommand (lock, update, check or show)"
     goFlake opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goFlake opts (sub : rest) = case lookup sub flakeCommands of
       Just command -> goFlakeCommand command opts rest
-      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: lock, update or check)")
+      Nothing -> Left ("unknown flake subcommand: " ++ sub ++ " (expected: lock, update, check or show)")
     goFlakeCommand command opts [] = Right opts {optCommand = CmdFlake command}
     goFlakeCommand _ opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goFlakeCommand command opts ("--store" : dir : rest) =

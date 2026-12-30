@@ -703,20 +703,25 @@ so these are stricter than upstream's:
 - the folder of `trusted-settings.json`, which keeps the answers, has to be
   absolute: a relative `NIX_DATA_HOME` or `XDG_DATA_HOME` counts as unset
 
-### Checking a flake's outputs
+### Checking and showing a flake's outputs
 
-In what `flake check` says, a control character in an attribute's name or a
-template's path is written as an escape such as `\u001b`, where upstream writes
-most of them to a terminal as they are. A flake could otherwise change the
-terminal, or make a line that looks like one of the command's own.
+In what `flake check` says and in the lines of `flake show`, a control character
+in an attribute's name, a description or a template's path is written as an
+escape such as `\u001b`, where upstream writes most of them to a terminal as they
+are. A flake could otherwise change the terminal, or make a line that looks like
+one of the command's own. JSON is written as upstream writes it.
 
 `flake check` goes on after a failure where `--keep-going` is given. Upstream
 also reads the setting `keep-going` from `nix.conf`.
 
+`flake show --legacy` leaves out a package that fails to evaluate. It ends at a
+`builtins.fetchurl` whose file has another hash than the one given, where
+upstream leaves that package out.
+
 ### What nova-nix does not implement
 
-- The flake commands other than `flake check`, `flake lock` and `flake update`,
-  `nix-shell` and `nix-env`, and `nix profile upgrade`.
+- The flake commands other than `flake check`, `flake lock`, `flake show` and
+  `flake update`, `nix-shell` and `nix-env`, and `nix profile upgrade`.
 - `builtins.fetchMercurial`, and the Mercurial inputs of `builtins.fetchTree`
   and of flakes.
 - The checks of a build's outputs ([Builds](#builds)).

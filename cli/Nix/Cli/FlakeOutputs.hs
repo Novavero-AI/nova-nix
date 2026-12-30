@@ -1,5 +1,5 @@
--- | The flags of @flake check@, beside those that every command on a flake
--- takes.
+-- | The flags of the commands that go over a flake's outputs, @flake check@
+-- and @flake show@, beside those that every command on a flake takes.
 module Nix.Cli.FlakeOutputs
   ( -- * Checking
     CheckFlags (..),
@@ -7,11 +7,19 @@ module Nix.Cli.FlakeOutputs
     PathsPrinted (..),
     defaultCheckFlags,
     checkFlag,
+
+    -- * Showing
+    ShowFlags (..),
+    ShownAs (..),
+    defaultShowFlags,
+    showFlag,
   )
 where
 
+import Nix.Cli.JsonLayout (JsonLayout (..), layoutFlag)
 import Nix.Flake.Check.Build (AfterFailure (..))
 import Nix.Flake.Output (Coverage (..))
+import Nix.Flake.Show (LegacyPackages (..))
 
 -- ---------------------------------------------------------------------------
 -- Checking
@@ -59,3 +67,35 @@ checkFlag arguments = case arguments of
   _ -> Nothing
   where
     given change rest = Just (Right (change, rest))
+
+-- ---------------------------------------------------------------------------
+-- Showing
+-- ---------------------------------------------------------------------------
+
+-- | What @flake show@ is asked to show.
+data ShowFlags = ShowFlags
+  { sfCoverage :: !Coverage,
+    sfLegacy :: !LegacyPackages,
+    sfShownAs :: !ShownAs,
+    -- | How JSON is laid out, whether it is asked for or not.
+    sfLayout :: !JsonLayout
+  }
+  deriving (Eq, Show)
+
+-- | What the outputs are shown as.
+data ShownAs
+  = ShownAsLines
+  | -- | Under @--json@.
+    ShownAsJson
+  deriving (Eq, Show)
+
+defaultShowFlags :: ShowFlags
+defaultShowFlags = ShowFlags LocalSystem OmitLegacyPackages ShownAsLines IndentedOnTerminal
+
+-- | 'checkFlag' for @flake show@, none of whose flags takes a value.
+showFlag :: String -> Maybe (ShowFlags -> ShowFlags)
+showFlag flag = case flag of
+  "--all-systems" -> Just (\flags -> flags {sfCoverage = AllSystems})
+  "--legacy" -> Just (\flags -> flags {sfLegacy = ShowLegacyPackages})
+  "--json" -> Just (\flags -> flags {sfShownAs = ShownAsJson})
+  _ -> (\layout flags -> flags {sfLayout = layout}) <$> layoutFlag flag
