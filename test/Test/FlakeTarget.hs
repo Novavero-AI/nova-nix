@@ -1,12 +1,16 @@
 {-# LANGUAGE TupleSections #-}
 
 -- | Tests of a flake named as a command names one: its reference read
--- against a directory on a file system held in memory.
+-- against a directory on a file system held in memory, what its fragment
+-- and its outputs select, and the names offered for one that is not there.
 module Test.FlakeTarget
   ( testFlakeDirectories,
+    testFlakeAttributes,
+    testSuggestions,
   )
 where
 
+import Control.Monad.Writer.Strict (runWriter, tell)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -14,16 +18,22 @@ import qualified Data.ByteString.Char8 as BC
 import Data.Char (intToDigit)
 import Data.Functor.Identity (Identity (..))
 import Data.List (find)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text.Encoding as TE
+import Nix.Daemon.Protocol (OutputName (..), OutputsSpec (AllOutputs), namedOutputs)
 import Nix.Eval.Policy (PathRules (..))
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Fetch.Input (InputContext (..), TreeRequirement (..))
 import Nix.Fetch.Url (bytesToTextLossy, runChecked)
+import Nix.Flake.Attribute (Lookup (..), Wanted (..), attributeCandidates, findAttribute, splitOutputs)
 import Nix.Flake.Directory (FlakeSearch (..), LookAt, PathKind (..), PathLook (..), PathNode (..), Remark (..), parseFlakeRefIn)
 import Nix.Flake.Ref (FlakeRef, flakeRefToString, parseFlakeRef)
+import Nix.Suggestion (didYouMean, editDistance)
 import Test.Harness (andThen, assertEqual, quickly, runTest)
 import qualified Test.QuickCheck as QC
 
@@ -351,3 +361,131 @@ chainReadsBack levels = case readChain levels of
   Right (flakeRef, _) -> fst (runChecked (flakeRefToString ctx flakeRef >>= parseFlakeRef ctx RequireTree)) == Right flakeRef
   where
     ctx = flakesOn PosixPaths
+
+-- ---------------------------------------------------------------------------
+-- Attributes and outputs
+-- ---------------------------------------------------------------------------
+
+testFlakeAttributes :: IO [Bool]
+testFlakeAttributes = do
+  putStrLn "flake-target/attributes"
+  outputsRoundTrip <- quickly (QC.forAll genSelection (\(target, names) -> splitOutputs (target <> "^" <> BC.intercalate "," names) == Right (target, selected names)))
+  sequence
+    [ runTest "no fragment is a command's defaults, in order" $
+        assertEqual "package" ("packages.S.default" :| ["defaultPackage.S"]) (attributeCandidates WantedPackage "S" "")
+          `andThen` assertEqual "shell" ("devShells.S.default" :| ["devShell.S", "packages.S.default", "defaultPackage.S"]) (attributeCandidates WantedShell "S" ""),
+      runTest "a fragment is looked for in each set, then as it is" $
+        assertEqual "package" ("packages.S.a.\"b.c\"" :| ["legacyPackages.S.a.\"b.c\"", "a.\"b.c\""]) (attributeCandidates WantedPackage "S" "a.\"b.c\"")
+          `andThen` assertEqual "shell" ("devShells.S.ci" :| ["packages.S.ci", "legacyPackages.S.ci", "ci"]) (attributeCandidates WantedShell "S" "ci"),
+      runTest "a fragment that starts with a dot is only what follows it" $
+        assertEqual "candidates" ["lib.x" :| [], "" :| [], ".x" :| []] (map (attributeCandidates WantedPackage "S") [".lib.x", ".", "..x"]),
+      runTest "the first candidate that is there is taken, and every one is looked up" $
+        assertEqual
+          "found"
+          (Right (["legacyPackages", "S", "old"], 4), [["packages", "S", "old"], ["legacyPackages", "S", "old"], ["old"]])
+          (runWriter (findAttribute (\names -> valueAt names outputs <$ tell [names]) "path:/f" (attributeCandidates WantedPackage "S" "old"))),
+      runTest "a set of candidates that is no set holds none, and leaves the others" $
+        assertEqual
+          "found"
+          [ Right (["packages", "S", "hello"], 3),
+            Right (["legacyPackages", "S", "old"], 4),
+            Left "flake 'path:/f' does not provide attribute 'packages.S.absent', 'legacyPackages.S.absent' or 'absent'"
+          ]
+          [ searchIn (replacing "legacyPackages" outputs) (attributeCandidates WantedPackage "S" "hello"),
+            searchIn (replacing "packages" outputs) (attributeCandidates WantedPackage "S" "old"),
+            searchIn (replacing "legacyPackages" outputs) (attributeCandidates WantedPackage "S" "absent")
+          ],
+      runTest "a quoted name keeps its dots, and a dot alone is every output" $
+        assertEqual "found" [Right (["a.b", "c"], 6), Right ([], 0)] (map (search . attributeCandidates WantedPackage "S") ["\"a.b\".c", "."]),
+      runTest "none is refused with each candidate named" $
+        assertEqual
+          "refused"
+          [ Left "flake 'path:/f' does not provide attribute 'packages.S.none', 'legacyPackages.S.none' or 'none'",
+            Left "flake 'path:/f' does not provide attribute 'packages.other.default' or 'defaultPackage.other'",
+            Left "flake 'path:/f' does not provide attribute 'none'"
+          ]
+          (map search [attributeCandidates WantedPackage "S" "none", attributeCandidates WantedPackage "other" "", attributeCandidates WantedShell "S" ".none"]),
+      runTest "a name nearly right is asked about, of any candidate, and once where two have it" $
+        assertEqual
+          "refused"
+          [ Left "flake 'path:/f' does not provide attribute 'packages.S.helo', 'legacyPackages.S.helo' or 'helo'\nDid you mean hello?",
+            Left "flake 'path:/f' does not provide attribute 'packages.S.ld', 'legacyPackages.S.ld' or 'ld'\nDid you mean one of old or lib?",
+            Left "flake 'path:/f' does not provide attribute 'lib.x.y'"
+          ]
+          (map (search . attributeCandidates WantedPackage "S") ["helo", "ld", ".lib.x.y"]),
+      runTest "a quote left open is refused, in the first candidate" $
+        assertEqual "refused" (Left "missing closing quote in selection path 'packages.S.\"a'") (search (attributeCandidates WantedPackage "S" "\"a")),
+      runTest "an argument selects no outputs, all or some" $
+        assertEqual
+          "split"
+          [Right (".#a", Nothing), Right (".#a", Just AllOutputs), Right ("", selected ["out"]), Right (".#a^b", selected ["dev", "out"])]
+          (map splitOutputs [".#a", ".#a^*", "^out", ".#a^b^out,dev,out"]),
+      runTest "what is no output's name after the caret is refused" $
+        assertEqual
+          "refused"
+          [Left ("invalid extended outputs specifier '" <> argument <> "'") | argument <- refused]
+          (map (splitOutputs . TE.encodeUtf8) refused),
+      runTest "the outputs an argument ends with are split from it, whatever is before them" outputsRoundTrip
+    ]
+  where
+    search = searchIn outputs
+    searchIn from = runIdentity . findAttribute (pure . (`valueAt` from)) "path:/f"
+    -- The outputs with a number in place of one of them.
+    replacing name (Output number attributes) = Output number (Map.insert name (Output 0 Nothing) <$> attributes)
+    selected names = namedOutputs (Set.fromList (map (OutputName . TE.decodeUtf8Lenient) names))
+    refused = [".#a^", ".#a^out,", ".#a^*,dev", ".#a^b/c"]
+    genSelection = (,) . BS.pack <$> QC.listOf QC.arbitrary <*> QC.listOf1 (QC.elements ["out", "dev", "lib", "man", "a+b"])
+
+-- | A value of a flake's outputs, by a number to know it by, with its
+-- attributes when it is a set.
+data Output = Output !Int !(Maybe (Map Text Output))
+
+-- | The outputs of a flake.
+outputs :: Output
+outputs =
+  set
+    0
+    [ ("packages", set 1 [("S", set 2 [("default", leaf 3), ("hello", leaf 3), ("two", leaf 3)])]),
+      ("legacyPackages", set 1 [("S", set 2 [("hello", leaf 9), ("old", leaf 4)])]),
+      ("a.b", set 5 [("c", leaf 6)]),
+      ("lib", set 7 [("x", leaf 8)])
+    ]
+  where
+    set number = Output number . Just . Map.fromList
+    leaf number = Output number Nothing
+
+-- | What a path leads to from a value.
+valueAt :: [Text] -> Output -> Lookup Int
+valueAt [] (Output number _) = Provided number
+valueAt (name : rest) (Output _ attributes) = case attributes of
+  Nothing -> Missing name []
+  Just held -> maybe (Missing name (Map.keys held)) (valueAt rest) (Map.lookup name held)
+
+-- ---------------------------------------------------------------------------
+-- Suggestions
+-- ---------------------------------------------------------------------------
+
+testSuggestions :: IO [Bool]
+testSuggestions = do
+  putStrLn "flake-target/suggestions"
+  metric <- quickly (QC.forAll ((,,) <$> genWord <*> genWord <*> genWord) isMetric)
+  oneEdit <- quickly (QC.forAll ((,,) <$> genWord <*> genWord <*> QC.arbitrary) (\(before, after, byte) -> editDistance (before <> after) (BS.concat [before, BS.singleton byte, after]) == 1))
+  sequence
+    [ runTest "the nearest names are offered first, and those as near in order" $
+        assertEqual "question" (Just "Did you mean one of abc, aac, abb or bc?") (didYouMean [("abc", ["bc", "abb", "aac", "abc", "xyz"])]),
+      runTest "no more than five are offered, and none more than two edits away" $
+        assertEqual
+          "questions"
+          [Just "Did you mean one of a1, a2, a3, a4 or a5?", Just "Did you mean abcd?", Nothing, Nothing]
+          (map didYouMean [[("a", ["a6", "a5", "a4", "a3", "a2", "a1"])], [("ab", ["abcd", "abcde"])], [("ab", [])], []]),
+      runTest "the distances of known words" $
+        assertEqual "distances" [3, 3, 0, 4] [editDistance "kitten" "sitting", editDistance "" "abc", editDistance "same" "same", editDistance "abcd" "wxyz"],
+      runTest "the distance is a metric" metric,
+      runTest "a byte put in is one edit" oneEdit
+    ]
+  where
+    genWord = BS.pack <$> QC.resize 8 (QC.listOf (QC.elements [97, 98, 99]))
+    isMetric (one, two, three) =
+      (editDistance one two == 0) == (one == two)
+        && editDistance one two == editDistance two one
+        && editDistance one three <= editDistance one two + editDistance two three
