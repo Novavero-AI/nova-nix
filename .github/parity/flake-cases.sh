@@ -497,10 +497,11 @@ sameProduct() {
 
 # What a side says on standard error, unindented and without the traces of
 # its errors: the lines of context, the places they name and the source there.
+# Nor is upstream's naming of its own --help among it.
 report() {
   notices "$1" | LC_ALL=C awk '
     { sub(/^ +/, "") }
-    /^$/ || /^error:$/ || /^\342\200\246 / || /^at .*:$/ || /^([0-9]+)?\|/ || /^\(stack trace truncated/ || /^\([0-9]+ duplicate frames omitted\)$/ { next }
+    /^$/ || /^error:$/ || /^\342\200\246 / || /^at .*:$/ || /^([0-9]+)?\|/ || /^\(stack trace truncated/ || /^\([0-9]+ duplicate frames omitted\)$/ || /^Try .* for more information\.$/ { next }
     { print }
   '
 }
