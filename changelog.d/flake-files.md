@@ -1,0 +1,1 @@
+- **Library API:** the new `Nix.Flake.File` reads what a `flake.nix` says of its flake: its description, inputs, `self` attributes and `nixConfig`. `Nix.Eval` exports `forceLiteral`, `inputStep` and `valueToJSON`, and `Nix.Fetch.Input` exports `isFlakeId`.

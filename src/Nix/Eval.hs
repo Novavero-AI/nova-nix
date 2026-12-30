@@ -66,6 +66,7 @@ module Nix.Eval
     compileSource,
     evalBytecode,
     force,
+    forceLiteral,
     deepForce,
     importedDerivationValue,
 
@@ -74,6 +75,7 @@ module Nix.Eval
     resultAsJson,
     resultAsXml,
     XmlOutput (..),
+    valueToJSON,
 
     -- * Helpers (for Builtins)
     typeName,
@@ -151,6 +153,7 @@ import Control.Monad (foldM, foldM_, forM_, guard, mfilter, unless, void, when, 
 import qualified Crypto.Hash as CH
 import qualified Data.Array as Array
 import Data.Bits (toIntegralSized, xor, (.&.), (.|.))
+import Data.Bool (bool)
 import qualified Data.ByteArray as BA
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -279,6 +282,7 @@ import Nix.Eval.Types
     newScopeEnv,
     pushLazyWithScope,
     readComputed,
+    readPending,
     readThunkValue,
     readThunkValueOrKind,
     resolveWithScopeAt,
@@ -294,6 +298,7 @@ import Nix.Eval.Types
     warnMessage,
     withScopeAt,
     pattern ThunkComputed,
+    pattern ThunkPending,
   )
 import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, featureEnabled, fetchTreeFeature, flakesFeature, gitHashingFeature, impureDerivationsFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Print (builderText)
@@ -372,6 +377,34 @@ evalParsed makeEnv parsed = do
 -- after the first force) while pure evaluators simply re-evaluate.
 force :: (MonadEval m) => Thunk -> m NixValue
 force = forceThunk runPending
+
+-- | The value a thunk has with no computation: the one it holds, or the
+-- one its code writes out, a list, a function, or a set with no dynamic
+-- name, whose members are left as they are.  Any other thunk is left alone
+-- and named as a type check names it ('readThunkValueOrKind').
+forceLiteral :: (MonadEval m) => Thunk -> m (Either Text NixValue)
+forceLiteral thunk@(Thunk ptr) =
+  cthunkState ptr >>= \case
+    ThunkPending ->
+      readPending ptr >>= \case
+        PendingCode _ code -> isLiteralCode code >>= bool held (Right <$> force thunk)
+        PendingApply _ _ -> held
+        PendingApply2 {} -> held
+    _ -> held
+  where
+    held = readThunkValueOrKind thunk
+
+-- | Whether code only writes a value out: a list, a function, or a set
+-- none of whose names is dynamic.
+isLiteralCode :: (MonadEval m) => Word32 -> m Bool
+isLiteralCode code =
+  cbcOpcode code >>= \case
+    OpList -> pure True
+    OpLambda -> pure True
+    OpAttrs -> do
+      BcBindings (BcBindingCounts _ dynamics) _ _ _ <- countedPayload1 code >>= uncurry decodeBcBindings
+      pure (dynamics == 0)
+    _ -> pure False
 
 -- | Do what a pending thunk holds: run its code, or make its deferred
 -- application.  An application opens its call frame and forces its
