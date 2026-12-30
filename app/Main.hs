@@ -162,8 +162,9 @@ import Nix.Cli.Release
     saysRelease,
   )
 import Nix.Cli.Self.Elevate (Again (..), askForRights, consoleNow, relayWithRights, rightsFor)
-import Nix.Cli.Self.Install (installOn, storePartOn)
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
+import Nix.Cli.Self.Install (installOn, rootInstallOn, storePartOn)
+import qualified Nix.Cli.Self.Install as Install
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), DaemonPart (..), EncryptAsked (..), Escalation (..), Input (..), Prepared (..), Scope (..), SelfPlan (..), StoreFate, agreed, carryOnText, givenBackText, noRightsText, questionPrompt, stoppedWith, storePartFailed, waitsForEnter, windowsAsksText)
 import Nix.Cli.Self.Run (Course (..), Elevation (..), Ended (..), Machine (..), Rights (..), courseOf, elevate, holdUnchanged, runSteps)
 import Nix.Cli.Self.Uninstall (handedToRoot, removingCopy, rootPartOn, selfDeleteFinish, uninstallOn)
 import Nix.Cli.Self.Windows.Plan (otherAccountText)
@@ -782,7 +783,8 @@ runCommand = withUtf8Console $ \console -> do
     CmdSelfUninstall audience fate confirmation changes -> removingCopy (selfUninstallCommand audience fate confirmation changes)
     CmdSelfInstall scope asked confirmation changes -> selfInstallCommand scope asked confirmation changes
     CmdSelfStorePart part owner confirmation changes -> rootPartCommand (storePartOn part owner) confirmation changes
-    CmdSelfDaemonPart fate owner confirmation changes -> removingCopy (rootPartCommand (rootPartOn fate owner) confirmation changes)
+    CmdSelfDaemonPart (UninstallDaemon fate) owner confirmation changes -> removingCopy (rootPartCommand (rootPartOn fate owner) confirmation changes)
+    CmdSelfDaemonPart (InstallDaemon asked) owner confirmation changes -> rootPartCommand (rootInstallOn asked version daemonBuildUsersGroup owner) confirmation changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -1017,7 +1019,11 @@ selfUpgradeCommand config named changes = do
 -- @--store-only@ set up the store alone ("Nix.Cli.Self.Install").
 selfInstallCommand :: Scope -> EncryptAsked -> Confirmation -> Changes -> IO ()
 selfInstallCommand scope asked confirmation changes =
-  installOn scope asked version (toStdout . TIO.putStrLn) reportWarnings >>= preparedCommand confirmation changes
+  Install.handedToRoot scope say >>= \case
+    Just done -> either (failWith . ("error: " <>)) pure done
+    Nothing -> installOn scope asked version say reportWarnings daemonBuildUsersGroup >>= preparedCommand confirmation changes
+  where
+    say = toStdout . TIO.putStrLn
 
 -- | A part of a @self@ command that is done as root, which a run of the
 -- user's starts.  It ends with a status of its own where it was not done.

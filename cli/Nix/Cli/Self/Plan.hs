@@ -14,11 +14,13 @@ module Nix.Cli.Self.Plan
     -- * The part that is root's on macOS
     StorePart (..),
     EncryptAsked (..),
+    DaemonPart (..),
     storePartArguments,
     storePartFailed,
 
     -- * Whether a system is served
     systemRefusal,
+    sudoRefusal,
 
     -- * What a command says of its plan
     SelfPlan (..),
@@ -97,6 +99,10 @@ data EncryptAsked
 data StorePart = SetUpStore !EncryptAsked | TakeDownStore
   deriving (Eq, Show)
 
+-- | What root does of an install for every user on Linux and macOS.
+data DaemonPart = InstallDaemon !EncryptAsked | UninstallDaemon !StoreFate
+  deriving (Eq, Show)
+
 -- | The arguments that have the program do root's part alone, for the user
 -- with this id, without asking.
 storePartArguments :: StorePart -> Word32 -> [String]
@@ -122,8 +128,8 @@ data Asked
 -- @System.Info.os@ gives it.
 systemRefusal :: String -> Asked -> Maybe Text
 systemRefusal system asked = case asked of
-  ToInstall (WholeInstall EveryUser) -> instead "install does not install for every user" (posixScript <> " with --daemon")
   _ | system `elem` ["linux", "darwin"] -> Nothing
+  ToInstall (WholeInstall EveryUser) -> instead "install does not install for every user" (posixScript <> " with --daemon")
   ToUninstall EveryUser -> instead "uninstall does not remove the install for every user" (posixScriptUninstall <> " --daemon")
   ToInstall StoreOnly -> instead installsHere (posixScript <> " with --store-only")
   ToInstall (WholeInstall OneUser) -> instead installsHere posixScript
@@ -131,6 +137,14 @@ systemRefusal system asked = case asked of
   where
     installsHere = "install does not install on this system"
     instead what script = Just ("nova-nix self " <> what <> " yet; run " <> script)
+
+-- | Why root's own run of a command for every user does not go on, given
+-- @SUDO_UID@, which @sudo@ sets to the id of who ran it: the store would be
+-- taken for root's.
+sudoRefusal :: Maybe String -> Maybe Text
+sudoRefusal sudoUser
+  | maybe False (/= "0") sudoUser = Just "under sudo, run this without sudo, which it asks for itself; or name whose store it is with --owner UID"
+  | otherwise = Nothing
 
 -- | What is where an install goes.
 data Place

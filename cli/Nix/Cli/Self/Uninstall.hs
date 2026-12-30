@@ -27,7 +27,7 @@ import qualified Nix.Cli.Self.Windows.Plan as Plan
 #else
 import Data.Bifunctor (bimap)
 import Data.Maybe (isJust)
-import Nix.Cli.Self.Plan (Asked (..), Audience (..), Prepared (..), StoreFate (..), systemRefusal)
+import Nix.Cli.Self.Plan (Asked (..), Audience (..), Prepared (..), StoreFate (..), sudoRefusal, systemRefusal)
 import qualified Nix.Cli.Self.Posix as Posix
 import qualified Nix.Cli.Self.Posix.Daemon as Daemon
 import qualified Nix.Cli.Self.Posix.Plan as Plan
@@ -81,11 +81,11 @@ uninstallOn audience fate say = case systemRefusal os (ToUninstall audience) of
   Just why -> pure (Left why)
   Nothing -> case audience of
     EveryUser -> do
-      sudoUser <- lookupEnv "SUDO_UID"
+      refusal <- sudoRefusal <$> lookupEnv "SUDO_UID"
       -- Root's own run, since 'handedToRoot' takes any other.
-      if maybe False (/= "0") sudoUser
-        then pure (Left "under sudo, run this without sudo, which it asks for itself; or name whose store it is with --owner UID")
-        else
+      case refusal of
+        Just why -> pure (Left why)
+        Nothing ->
           Posix.thisPlaces say >>= \case
             Left why -> pure (Left why)
             Right own -> do

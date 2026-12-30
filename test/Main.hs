@@ -469,6 +469,7 @@ import Test.Realise (testDepGraph, testRealise)
 import Test.Release (testRelease)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.SelfInstall (testSelfInstall, testSelfInstallIO)
+import Test.SelfInstallDaemon (testSelfInstallDaemon, testSelfInstallDaemonIO)
 import Test.SelfInstallPosix (testSelfInstallPosix, testSelfInstallPosixIO)
 import Test.SelfUninstall (selfDeletedSlowly, selfRemovingChild, selfRemovingChildFlag, testSelfUninstall, testSelfUninstallIO)
 import Test.SelfUninstallDaemon (testSelfUninstallDaemon, testSelfUninstallDaemonIO)
@@ -1014,6 +1015,7 @@ runSuite = do
           testDaemonUninstallPosix,
           testDaemonInstallPosix,
           testDaemonDarwin,
+          testSelfInstallDaemon,
           testSelfUninstallDaemon,
           testSelfInstallIO,
           testSelfInstallPosixIO,
@@ -1023,6 +1025,7 @@ runSuite = do
           testDaemonUninstallPosixIO,
           testDaemonInstallPosixIO,
           testDaemonDarwinIO,
+          testSelfInstallDaemonIO,
           testSelfUninstallDaemonIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,

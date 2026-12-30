@@ -30,11 +30,11 @@
 -- runs, so an old release's program stays in the last one until an upgrade
 -- finds that it has ended.
 --
--- An install for every user of a Windows machine has a service that runs the
--- daemon.  The service is stopped for the exchange, and then set up by the new
--- release, started, and asked which release it is.  Where one of these fails,
--- the old release goes back in its place and sets its service up again.  A
--- service that was stopped is set up and not started.
+-- An install for every user has a service that runs the daemon.  The service is
+-- stopped for the exchange, and then set up for the new release, started, and
+-- asked which release it is.  Where one of these fails, the old release goes
+-- back in its place and its service is set up as it was.  On Windows a service
+-- that was stopped is set up and not started.
 --
 -- On Windows @nova-nix self upgrade@ makes no exchange of its own: it unpacks
 -- the release beside the install and has that release's program install
@@ -86,6 +86,7 @@ module Nix.Cli.Exchange
     servedStore,
     setUpArguments,
     serviceSays,
+    askDaemon,
     toStartIt,
     Service (..),
     serviceSteps,
@@ -632,10 +633,16 @@ askService = do
   address <- maybe defaultPipePath TE.encodeUtf8 . mfilter (not . T.null) <$> serviceEnvironmentVariable "NIX_DAEMON_SOCKET_PATH"
   -- The time runs out on another thread, since interrupts may be held off on
   -- this one.
-  (answer, ()) <- overlapped (timeout answerWait (tried (ask address))) (pure ())
+  askDaemon answerWait address
+
+-- | Which release the daemon at an address says it is, or why it does not say
+-- it in the time given, in microseconds.
+askDaemon :: Int -> ByteString -> IO (Either Text Text)
+askDaemon wait address = do
+  (answer, ()) <- overlapped (timeout wait (tried (ask address))) (pure ())
   pure (fromMaybe (Left "it does not answer") answer)
   where
-    ask address = bracket (connectDaemon address) (traverse_ closeDaemonConnection) (either (pure . Left) greet)
+    ask at = bracket (connectDaemon at) (traverse_ closeDaemonConnection) (either (pure . Left) greet)
     greet connection = either (Left . failureText) named <$> runClient defaultStoreDir offeredVersion (connectionTransport connection) (const (pure ())) daemonInfo
     named info = maybe (Left "it does not say its version") (Right . TE.decodeUtf8Lenient) (info >>= hiDaemonVersion)
     failureText = \case
@@ -666,22 +673,28 @@ serviceSays version found = \case
     | found == Silent -> Right ()
     | otherwise -> Left why
 
--- | What an upgrade does with the service.  Each step says why it failed.
+-- | What an exchange does with the service.  Each step says why it failed.
 data Service = Service
-  { -- | Disables it, so that Windows does not start it, and answers what gives
-    -- it back its start type.
+  { -- | What it is called in a message.
+    called :: !Text,
+    -- | What it does while the folder holds parts of two releases.
+    leftDown :: !Text,
+    -- | Disables it, where the system would start it meanwhile, and answers what
+    -- gives it back its start type.
     disableIt :: !(IO (Either Text (IO (Either Text ())))),
     -- | Stops it, which ends the builds it runs, and answers whether it ran.
     stopIt :: !(IO (Either Text ServiceState)),
-    -- | Has the program that is in the install's folder set it up, after which
-    -- Windows starts it automatically.
+    -- | Sets it up for the program that is in the install's folder, after which
+    -- the system starts it by itself.
     setItUp :: !(IO (Either Text ())),
+    -- | Sets it up as it was, once the old release is back in its place.
+    setOldUp :: !(IO (Either Text ())),
     -- | Starts it, and checks that it is the release upgraded from.
     startOld :: !(IO (Either Text ())),
     -- | Starts it, and checks that it is the release upgraded to.
     startNew :: !(IO (Either Text ())),
-    -- | The commands that set it up and start it.
-    byHand :: !Text,
+    -- | How it is set up and started by hand, as a sentence.
+    byHand :: !(IO Text),
     -- | How an install that could not be moved back becomes whole.
     wholeAgain :: !Text
   }
@@ -693,16 +706,20 @@ data Service = Service
 serviceSteps :: (Text -> IO ()) -> Text -> FilePath -> Maybe Version -> Version -> FoundService -> Service
 serviceSteps say whole root from to found =
   Service
-    { disableIt = fmap tried <$> tried (Right . fmap Right <$> disableService),
+    { called = "The service " <> serviceName,
+      leftDown = "is disabled until then",
+      disableIt = fmap tried <$> tried (Right . fmap Right <$> disableService),
       stopIt = step ("Stopping the service " <> serviceName <> ", which ends any build it runs.") stopService,
-      setItUp = step ("Setting up the service " <> serviceName <> ". This can take a while on a large store: do not close this window.") (runInstalled (root </> programEntry) arguments),
+      setItUp = setUp,
+      setOldUp = setUp,
       startOld = startAs from,
       startNew = startAs (Just to),
-      byHand = "nova-nix " <> T.pack (unwords (map quoteArgument arguments)) <> "; Start-Service " <> serviceName,
+      byHand = pure ("To set it up and start it, run: nova-nix " <> T.pack (unwords (map quoteArgument arguments)) <> "; Start-Service " <> serviceName),
       wholeAgain = whole
     }
   where
     arguments = setUpArguments found
+    setUp = step ("Setting up the service " <> serviceName <> ". This can take a while on a large store: do not close this window.") (runInstalled (root </> programEntry) arguments)
     step :: Text -> IO (Either Text a) -> IO (Either Text a)
     step line act = saying say line *> tried act
     startAs release =
@@ -714,15 +731,16 @@ serviceSteps say whole root from to found =
 
 -- | Make an exchange with the service stopped, given the state of the install,
 -- the moves and the moves back, each as 'runMoves' makes them, and the finish.
--- The service is disabled and stopped, the moves are made, the new release sets
--- the service up, and the service is started if it ran.  Where one of these
--- fails, the old release goes back and its service is set up and started in the
--- same way, and the answer says what failed and what the service does.  Where the
--- folder is left with parts of two releases, the service stays disabled.  An
--- interrupt stops it only until the moves are made, and goes on once everything
--- is as it was.
+-- The service is disabled and stopped, the moves are made, the service is set up
+-- for the new release, and it is started if it ran.  Where one of these fails,
+-- the old release goes back and its service is set up and started in the same
+-- way, and the answer says what failed and what the service does.  Where the
+-- folder is left with parts of two releases, the service stays as it is then,
+-- stopped and disabled.  An interrupt stops it only until the moves are made,
+-- and goes on once everything is as it was.  The service of Linux or macOS is
+-- not disabled, and says that it ran, so it is always started.
 --
--- A service that was stopped is never started.  In a whole install a service
+-- On Windows a service that was stopped is never started.  In a whole install it
 -- has its start type back at the end, after any start.  Windows plans to
 -- start one again that failed as it started, so a start that fails could
 -- leave a stopped service running once the upgrade has ended.
@@ -743,7 +761,7 @@ exchangeServed service before there back finish =
   where
     whileDisabled rest = uninterruptibleMask_ (disableIt service) >>= either (\why -> pure (Left (before, why <> ". Nothing was changed."))) rest
     stoppedWith giveBack ran why = resume giveBack ran >>= answer ran why
-    answer ran why outcome = pure (Left (before, why <> serviceNow ran outcome))
+    answer ran why outcome = (\now -> Left (before, why <> now)) <$> serviceNow ran outcome
     startIf ran start = case ran of
       ServiceNotRunning -> pure (Right ())
       ServiceRunning -> start
@@ -755,7 +773,7 @@ exchangeServed service before there back finish =
       Whole -> giveBack
       CutShort -> pure (Right ())
     resume giveBack ran = uninterruptibleMask_ (runExceptT (ExceptT giveBack *> ExceptT (startIf ran (startOld service))))
-    staysDisabled = " The service " <> serviceName <> " is disabled until then."
+    staysDisabled = " " <> called service <> " " <> leftDown service <> "."
     goBack giveBack ran why = do
       let failed = "the service does not work with the new release."
           -- What a release says of the service as its set-up fails is over once
@@ -764,15 +782,15 @@ exchangeServed service before there back finish =
       disabled <- disableIt service
       stopped <- stopIt service
       back >>= \case
-        Left refused -> pure (Left (CutShort, failed <> " The old one could not be put back: " <> stoppedAt refused <> " " <> wholeAgain service <> either (\problem -> " The service " <> serviceName <> " may not run (" <> problem <> ").") (const staysDisabled) (void disabled *> void stopped) <> saidThen))
-        Right () -> runExceptT (ExceptT (setItUp service) *> ExceptT (resume (pure (Right ())) ran) *> ExceptT (asFound giveBack)) >>= \outcome -> pure (Left (before, failed <> " The old one is back in its place." <> serviceNow ran outcome <> saidThen))
+        Left refused -> pure (Left (CutShort, failed <> " The old one could not be put back: " <> stoppedAt refused <> " " <> wholeAgain service <> either (\problem -> " " <> called service <> " may not run (" <> problem <> ").") (const staysDisabled) (void disabled *> void stopped) <> saidThen))
+        Right () -> runExceptT (ExceptT (setOldUp service) *> ExceptT (resume (pure (Right ())) ran) *> ExceptT (asFound giveBack)) >>= fmap (\now -> Left (before, failed <> " The old one is back in its place." <> now <> saidThen)) . serviceNow ran
     serviceNow ran = \case
-      Right () -> case ran of
+      Right () -> pure $ case ran of
         -- Windows may still start it later: one that failed a moment before,
         -- that starts late after a boot or that a client asks for.
-        ServiceNotRunning -> " The service " <> serviceName <> " was stopped, and was not started."
-        ServiceRunning -> " The service " <> serviceName <> " runs again."
-      Left why -> " The service " <> serviceName <> " is not as it was before, and may be disabled (" <> why <> "). To set it up and start it, run: " <> byHand service
+        ServiceNotRunning -> " " <> called service <> " was stopped, and was not started."
+        ServiceRunning -> " " <> called service <> " runs again."
+      Left why -> ((" " <> called service <> " is not as it was before, and may be disabled (" <> why <> "). ") <>) <$> byHand service
 
 -- | How a service that is stopped is started.  Windows refuses to start a
 -- disabled one.

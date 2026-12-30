@@ -8,6 +8,9 @@ module Nix.Cli.Daemon.Command
     posixInstall,
     windowsOnly,
     posixUninstall,
+
+    -- * What @self install --daemon@ does too
+    asTheService,
   )
 where
 
@@ -15,6 +18,7 @@ import Control.Applicative ((<|>))
 import Data.Text (Text)
 import Data.Word (Word32)
 import Nix.Profile.Generation (Changes (..))
+import qualified System.Environment as Environment
 #if !defined(mingw32_HOST_OS)
 import Control.Exception (try)
 import Data.Bifunctor (first)
@@ -23,11 +27,11 @@ import qualified Nix.Cli.Daemon.Posix as Posix
 import Nix.Cli.Daemon.Posix.Host (Host (..), Places (..))
 import Nix.Cli.Daemon.Posix.InstallPlan
 import Nix.Cli.Daemon.Posix.Plan
-import Nix.Cli.Self.Plan (carryOnText, posixScriptUninstall, refusedWith, stoppedWith)
+import Nix.Cli.Self.Plan (EncryptAsked (..), carryOnText, posixScriptUninstall, refusedWith, stoppedWith)
 import Nix.Cli.Self.Run (Ended (..), runSteps)
 import Nix.Store.Tree (removalFailureMessage)
 import qualified System.Directory as Dir
-import System.Environment (getExecutablePath, lookupEnv, unsetEnv)
+import System.Environment (getExecutablePath, lookupEnv)
 import System.Info (os)
 import System.Posix.User (getEffectiveUserID)
 #endif
@@ -56,6 +60,13 @@ windowsOnly store accounts fixedOutput
 -- | @daemon uninstall@, as 'posixInstall' is.
 posixUninstall :: Maybe (Maybe Word32 -> Changes -> Output -> IO (Either Text ()))
 
+-- | Read the configuration as the daemon's service does from here on: with
+-- none of the variables of the caller's that move the files or add to them,
+-- and no @HOME@, so that the home is that of the account that runs, root.
+asTheService :: IO ()
+asTheService =
+  mapM_ Environment.unsetEnv ["HOME", "NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
+
 #if defined(mingw32_HOST_OS)
 
 posixInstall = Nothing
@@ -81,7 +92,7 @@ install named changes readSettings output
       start <- hostStartText host machine
       -- How the folder of the store comes to be is planned first, and both
       -- are refused before either changes anything.
-      hostMakeNix host owner >>= \case
+      hostMakeNix host WhereFileVault owner >>= \case
         Left why -> pure (Left why)
         Right making ->
           planned >>= \case
@@ -100,13 +111,6 @@ install named changes readSettings output
     host = placeHost machine
     say = mapM_ (outputSay output)
     installed start steps = carryOut machine output steps ["nova-nix's daemon is installed.", start]
-
--- | Read the configuration as the daemon's service does from here on: with
--- none of the variables of the caller's that move the files or add to them,
--- and no @HOME@, so that the home is that of the account that runs, root.
-asTheService :: IO ()
-asTheService =
-  mapM_ unsetEnv ["HOME", "NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
 
 uninstall :: Maybe Word32 -> Changes -> Output -> IO (Either Text ())
 uninstall named changes output

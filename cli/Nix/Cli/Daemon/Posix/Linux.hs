@@ -58,7 +58,7 @@ linuxHost =
       hostNeedsHelper = True,
       hostSystemNames = [],
       hostStoreVolume = False,
-      hostMakeNix = \_ -> pure (Right []),
+      hostMakeNix = \_ _ -> pure (Right []),
       hostServiceFiles = \places program ->
         ServiceFile (placeUnit places) unitMode (unitText (placeNix places) program) :| [],
       hostServicePaths = \places -> [placeUnit places],
@@ -72,6 +72,13 @@ linuxHost =
         succeeding places "systemctl" ["daemon-reload"]
         succeeding places "systemctl" ["enable", takeFileName (placeUnit places)],
       hostRemoveService = removeService,
+      hostStopService = \places -> succeeding places "systemctl" ["stop", takeFileName (placeUnit places)],
+      hostStartService = \places -> do
+        -- A unit that has failed too often is not started until that is
+        -- cleared, which answers a failure where there is nothing to clear.
+        _ <- ask places ["reset-failed"]
+        succeeding places "systemctl" ["restart", takeFileName (placeUnit places)],
+      hostLogText = \places -> "journalctl -u " <> T.pack (takeFileName (placeUnit places)),
       -- A restart starts a daemon that is stopped, and has one that runs take
       -- up the program that is there now.
       hostStartText = \_ -> pure "Start the daemon with: systemctl restart nova-nix-daemon",

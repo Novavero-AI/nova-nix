@@ -14,6 +14,10 @@ module Test.DaemonInstallPosix
     cleanPlatform,
     fresh,
     oneUser,
+
+    -- * What the tests of @self install --daemon@ use too
+    made,
+    applied,
   )
 where
 

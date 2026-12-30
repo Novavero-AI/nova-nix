@@ -57,7 +57,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
+import Nix.Cli.Self.Plan (Audience (..), Confirmation (..), DaemonPart (..), EncryptAsked (..), Scope (..), StoreFate (..), StorePart (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.Protocol (ContentAddressMethod (..))
@@ -287,9 +287,10 @@ data Command
     -- uninstall --remove-store --owner UID@: root's part on macOS, for the
     -- user with this id.
     CmdSelfStorePart !StorePart !Word32 !Confirmation !Changes
-  | -- | @self uninstall --daemon [--remove-store] --owner UID@: root's part on
-    -- Linux and macOS, for the store of the user with this id.
-    CmdSelfDaemonPart !StoreFate !Word32 !Confirmation !Changes
+  | -- | @self install --daemon [--encrypt] --owner UID@ and @self uninstall
+    -- --daemon [--remove-store] --owner UID@: root's part on Linux and macOS,
+    -- for the store of the user with this id.
+    CmdSelfDaemonPart !DaemonPart !Word32 !Confirmation !Changes
   | -- | @self uninstall [--daemon] [--remove-store] [--yes] [--dry-run]@:
     -- remove the install for one user, or with @--daemon@ for every user,
     -- asking first unless @--yes@ is given.
@@ -1193,7 +1194,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       Nothing -> Right opts {optCommand = CmdSelfInstall scope asked confirmation changes}
       Just user
         | scope == StoreOnly -> Right opts {optCommand = CmdSelfStorePart (SetUpStore asked) user confirmation changes}
-        | otherwise -> Left "self install: --owner goes with --store-only"
+        | scope == WholeInstall EveryUser -> Right opts {optCommand = CmdSelfDaemonPart (InstallDaemon asked) user confirmation changes}
+        | otherwise -> Left "self install: --owner goes with --store-only or --daemon"
     goSelfInstall opts _ _ _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goSelfInstall opts scope asked owner confirmation changes ("--store-only" : rest)
       | scope == WholeInstall EveryUser = Left storeOfOneUser
@@ -1220,7 +1222,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       Nothing -> Right opts {optCommand = CmdSelfUninstall audience store confirmation changes}
       Just user
         -- Root logged in as root owns the store of an install for every user.
-        | audience == EveryUser -> Right opts {optCommand = CmdSelfDaemonPart store user confirmation changes}
+        | audience == EveryUser -> Right opts {optCommand = CmdSelfDaemonPart (UninstallDaemon store) user confirmation changes}
         | user == 0 -> Left ownerIsRoot
         | store == RemoveStore -> Right opts {optCommand = CmdSelfStorePart TakeDownStore user confirmation changes}
         | otherwise -> Left "self uninstall: --owner goes with --remove-store or --daemon"

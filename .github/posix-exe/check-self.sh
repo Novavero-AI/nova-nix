@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Check nova-nix self install and self uninstall for one user on Linux and
 # macOS, from a release made of a release tree, over nothing and over an install
-# of the installer's script, and self uninstall --daemon over an install for
-# every user of that script.  With sudo it makes and removes /nix, which on
+# of the installer's script, and self install and self uninstall --daemon, over
+# nothing, over an install for every user of that script and over a store of one
+# user's.  With sudo it makes and removes /nix, which on
 # macOS is an APFS volume, the build users and the daemon's service, and on
 # Linux it installs zsh, fish and the sandbox's programs with apt, so it runs on
 # a machine that is thrown away, that has systemd or launchd and that has no
@@ -381,6 +382,66 @@ check_daemon() {
   fi
 }
 
+# The installed program's build of a package, by the command given before it.
+daemon_build() {
+  # shellcheck disable=SC2016 # $out is the builder's to expand.
+  "$@" "$daemon_program" build --no-out-link --expr \
+    'derivation { name = "by-'"$daemon_built"'"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo built > $out" ]; }' | tail -n 1
+}
+
+# An install for every user by the program, over what is there, after which the
+# daemon answers, a second run changes nothing, the user and another account
+# build through it, and a login shell finds the program given.
+daemon_install() {
+  local said out shell
+  "$release_program" self install --daemon --yes
+  [ -e "$every_user" ] && [ -x "$daemon_program" ] || fail "nothing was installed for every user"
+  said=$("$daemon_program" self install --daemon --yes)
+  [[ $said == *"nothing was changed"* ]] || fail "a second install for every user said: $said"
+  daemon_built=user
+  out=$(daemon_build)
+  [ "$(cat "$out")" = built ] || fail "the user did not build through the daemon"
+  daemon_built=nobody
+  # The other account may not enter the folder this runs in.
+  out=$(cd / && daemon_build sudo -u nobody env -i NIX_CONFIG='substituters =')
+  [ "$(cat "$out")" = built ] || fail "another account did not build through the daemon"
+  for shell in sh bash; do
+    said=$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$shell" -lc 'command -v nova-nix' || true)
+    [ "$said" = "$1" ] || fail "a login shell of $shell found: $said"
+  done
+}
+
+check_daemon_install() {
+  local files
+  files=$(all_startup)
+
+  # Over nothing.
+  "$release_program" self install --daemon --dry-run
+  [ ! -e "$every_user" ] && [ ! -e "$daemon_program" ] || fail "a dry run installed something"
+  daemon_install "$daemon_program"
+  "$daemon_program" self uninstall --daemon --remove-store --yes
+  daemon_gone
+  store_gone
+  startup_unchanged "$files"
+
+  # Over an install of the script's, whose daemon the exchange stops.
+  sh "$work/install.sh" --daemon --from "$work/from"
+  daemon_install "$daemon_program"
+  "$daemon_program" self uninstall --daemon --yes
+  daemon_gone
+  startup_unchanged "$files"
+
+  # Over the store that leaves, which is one user's again, with an install of
+  # theirs, which comes first on their PATH.
+  "$release_program" self install --yes
+  daemon_install "$nova_nix"
+  "$daemon_program" self uninstall --daemon --remove-store --yes
+  daemon_gone
+  store_gone
+  "$release_program" self uninstall --remove-store --yes
+  startup_as_before
+}
+
 # Over nothing, from the unpacked release.
 "$release_program" self install --yes
 nix_is_ours
@@ -489,3 +550,4 @@ if [ "$os" = Darwin ]; then
 fi
 
 check_daemon
+check_daemon_install
