@@ -1,15 +1,19 @@
 -- | What is made of a flake's outputs, each set of them written as a Nix
 -- expression: what an output is by its name ("Nix.Flake.Output") and what a
--- check says of them ("Nix.Flake.Check").
+-- check says of them ("Nix.Flake.Check"), and how they are shown
+-- ("Nix.Flake.Show").
 module Test.FlakeOutputs
   ( testFlakeCheck,
+    testFlakeShow,
   )
 where
 
 import Control.Monad ((>=>))
+import Data.Bifunctor (bimap, first)
+import Data.ByteString (ByteString)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
-import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -17,20 +21,26 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Void (absurd)
 import Data.Word (Word32)
-import Nix.Eval (EvalPolicy, MonadEval (..), NixValue, evalParsed, unrestrictedPolicy)
+import Nix.Eval (EvalPolicy (..), MonadEval (..), NixValue (..), evalParsed, unrestrictedPolicy)
 import Nix.Eval.CallDepth (defaultMaxCallDepth, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (esCallDepth), SessionStore (..), allowEvalPath, evalBaseEnv, failureRaised, newEvalStateWith, refusingImports, renderEvalFailure, runEvalIOTraced, untracedFailure)
+import Nix.Eval.Policy (ImportFromDerivation (..))
 import Nix.Flake.Check (CheckEffects (..), Checked (..), Verdict (..), checkOutputs, omittedSystemsWarning)
-import Nix.Flake.Output (Coverage (..), OutputKind (..), Shape (..), Systems (..), outputKind)
-import Nix.Host (Host (..))
-import Nix.Logger (Level (..), plainLogger)
+import Nix.Flake.Output (Coverage (..), DerivationUse (..), OutputKind (..), Shape (..), Systems (..), outputKind)
+import Nix.Flake.Show (Leaf (..), LegacyPackages (..), NamedThing (..), Omission (..), Rail (..), ShowOptions (..), ShownLine (..), outputsJson, renderHeading, renderLine, showOutputs)
+import Nix.Host (Host (..), currentHost)
+import Nix.Json (jsonText)
+import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine, plainLogger)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNix)
-import Nix.Store.Ops (localQueries)
+import Nix.Store.Ops (EvalWrites (..), MadeOps (..), StoreOps (..), localQueries)
 import Nix.Store.Path (StoreDir, StorePath, defaultStoreDir, parseStorePath)
+import Nix.Store.Refusal (StoreRefusal (..))
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, getTemporaryDirectory)
 import System.FilePath ((</>))
-import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIOStoreDir, forceRemoveIfExists, purePolicy, runTest, runTestM, symlinksAvailable, testSessionStore, unexpectedOps)
+import System.Process (callProcess)
+import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, nixQuotedPath, purePolicy, quickly, runTest, runTestM, symlinksAvailable, testSessionStore, unexpectedOps)
+import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
 -- Outputs as an expression
@@ -148,7 +158,7 @@ buildsOfX :: [Text] -> [(Maybe StorePath, [Text])]
 buildsOfX paths = [(parseStorePath defaultStoreDir derivationOfX, paths)]
 
 builds :: Checked -> [(Maybe StorePath, [Text])]
-builds checked = [(Just drvPath, first : rest) | (drvPath, first :| rest) <- Map.toList (checkedBuilds checked)]
+builds checked = [(Just drvPath, NE.toList paths) | (drvPath, paths) <- Map.toList (checkedBuilds checked)]
 
 -- ---------------------------------------------------------------------------
 -- Tests
@@ -380,3 +390,375 @@ replaced name = case kindReplacement old of
     (shape, way) = case kindShape old of
       Itself -> (ByName, ".default")
       _ -> (BySystemAndName, ".<system>.default")
+
+-- ---------------------------------------------------------------------------
+-- Showing
+-- ---------------------------------------------------------------------------
+
+-- | Outputs of every kind, for the local system and another.
+everyKind :: Text
+everyKind =
+  "let each = output: { x86_64-linux = output; aarch64-linux = output; }; in {\
+  \ packages = each { default = x; described = x // { meta.description = \"described\"; }; };\
+  \ devShells = each { default = x; };\
+  \ checks = each { check = x; };\
+  \ formatter = each x;\
+  \ apps = each { default = { type = \"app\"; program = \"/bin/x\"; }; described = { type = \"app\"; program = \"/bin/x\"; meta.description = \"described\"; }; };\
+  \ legacyPackages = each { old = x; nested.deep = x; };\
+  \ hydraJobs = { job = x; set.job = x; };\
+  \ overlays.default = final: prev: { };\
+  \ nixosModules.default = { };\
+  \ nixosConfigurations.machine = { };\
+  \ templates.default = { path = ./.; description = \"a template\"; };\
+  \ defaultPackage = each x;\
+  \ lib.answer = 42;\
+  \ parity = 1;\
+  \ empty = { };\
+  \ }"
+
+-- | The lines upstream shows of 'everyKind', but the first, which names the
+-- flake.
+everyKindLines :: [Text]
+everyKindLines =
+  [ "|---apps",
+    "|   |---aarch64-linux",
+    "|   |   |---default: app: no description",
+    "|   |   `---described: app: described",
+    "|   `---x86_64-linux",
+    "|       |---default: app: no description",
+    "|       `---described: app: described",
+    "|---checks",
+    "|   |---aarch64-linux",
+    "|   |   `---check omitted (use '--all-systems' to show)",
+    "|   `---x86_64-linux",
+    "|       `---check: derivation 'x'",
+    "|---defaultPackage",
+    "|   |---aarch64-linux omitted (use '--all-systems' to show)",
+    "|   `---x86_64-linux: package 'x'",
+    "|---devShells",
+    "|   |---aarch64-linux",
+    "|   |   `---default omitted (use '--all-systems' to show)",
+    "|   `---x86_64-linux",
+    "|       `---default: development environment 'x'",
+    "|---empty: unknown",
+    "|---formatter",
+    "|   |---aarch64-linux omitted (use '--all-systems' to show)",
+    "|   `---x86_64-linux: package 'x'",
+    "|---hydraJobs",
+    "|   |---job: derivation 'x'",
+    "|   `---set",
+    "|       `---job: derivation 'x'",
+    "|---legacyPackages",
+    "|   |---aarch64-linux omitted (use '--legacy' to show)",
+    "|   `---x86_64-linux omitted (use '--legacy' to show)",
+    "|---lib: unknown",
+    "|---nixosConfigurations",
+    "|   `---machine: NixOS configuration",
+    "|---nixosModules",
+    "|   `---default: NixOS module",
+    "|---overlays",
+    "|   `---default: Nixpkgs overlay",
+    "|---packages",
+    "|   |---aarch64-linux",
+    "|   |   |---default omitted (use '--all-systems' to show)",
+    "|   |   `---described omitted (use '--all-systems' to show)",
+    "|   `---x86_64-linux",
+    "|       |---default: package 'x'",
+    "|       `---described: package 'x'",
+    "|---parity: unknown",
+    "`---templates",
+    "    `---default: template: a template"
+  ]
+
+-- | Its lines with all systems and legacy packages.
+everyKindAllLines :: [Text]
+everyKindAllLines =
+  [ "|---apps",
+    "|   |---aarch64-linux",
+    "|   |   |---default: app: no description",
+    "|   |   `---described: app: described",
+    "|   `---x86_64-linux",
+    "|       |---default: app: no description",
+    "|       `---described: app: described",
+    "|---checks",
+    "|   |---aarch64-linux",
+    "|   |   `---check: derivation 'x'",
+    "|   `---x86_64-linux",
+    "|       `---check: derivation 'x'",
+    "|---defaultPackage",
+    "|   |---aarch64-linux: package 'x'",
+    "|   `---x86_64-linux: package 'x'",
+    "|---devShells",
+    "|   |---aarch64-linux",
+    "|   |   `---default: development environment 'x'",
+    "|   `---x86_64-linux",
+    "|       `---default: development environment 'x'",
+    "|---empty: unknown",
+    "|---formatter",
+    "|   |---aarch64-linux: package 'x'",
+    "|   `---x86_64-linux: package 'x'",
+    "|---hydraJobs",
+    "|   |---job: derivation 'x'",
+    "|   `---set",
+    "|       `---job: derivation 'x'",
+    "|---legacyPackages",
+    "|   |---aarch64-linux",
+    "|   |   `---old: package 'x'",
+    "|   `---x86_64-linux",
+    "|       `---old: package 'x'",
+    "|---lib: unknown",
+    "|---nixosConfigurations",
+    "|   `---machine: NixOS configuration",
+    "|---nixosModules",
+    "|   `---default: NixOS module",
+    "|---overlays",
+    "|   `---default: Nixpkgs overlay",
+    "|---packages",
+    "|   |---aarch64-linux",
+    "|   |   |---default: package 'x'",
+    "|   |   `---described: package 'x'",
+    "|   `---x86_64-linux",
+    "|       |---default: package 'x'",
+    "|       `---described: package 'x'",
+    "|---parity: unknown",
+    "`---templates",
+    "    `---default: template: a template"
+  ]
+
+-- | Its JSON.
+everyKindJson :: Text
+everyKindJson = "{\"apps\":{\"aarch64-linux\":{\"default\":{\"type\":\"app\"},\"described\":{\"description\":\"described\",\"type\":\"app\"}},\"x86_64-linux\":{\"default\":{\"type\":\"app\"},\"described\":{\"description\":\"described\",\"type\":\"app\"}}},\"checks\":{\"aarch64-linux\":{\"check\":{}},\"x86_64-linux\":{\"check\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"defaultPackage\":{\"aarch64-linux\":{},\"x86_64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"devShells\":{\"aarch64-linux\":{\"default\":{}},\"x86_64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"empty\":{\"type\":\"unknown\"},\"formatter\":{\"aarch64-linux\":{},\"x86_64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"hydraJobs\":{\"job\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"set\":{\"job\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"legacyPackages\":{\"aarch64-linux\":{},\"x86_64-linux\":{}},\"lib\":{\"type\":\"unknown\"},\"nixosConfigurations\":{\"machine\":{\"type\":\"nixos-configuration\"}},\"nixosModules\":{\"default\":{\"type\":\"nixos-module\"}},\"overlays\":{\"default\":{\"type\":\"nixpkgs-overlay\"}},\"packages\":{\"aarch64-linux\":{\"default\":{},\"described\":{}},\"x86_64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"described\":{\"description\":\"described\",\"name\":\"x\",\"type\":\"derivation\"}}},\"parity\":{\"type\":\"unknown\"},\"templates\":{\"default\":{\"description\":\"a template\",\"type\":\"template\"}}}"
+
+-- | Its JSON with all systems.
+everyKindAllJson :: Text
+everyKindAllJson = "{\"apps\":{\"aarch64-linux\":{\"default\":{\"type\":\"app\"},\"described\":{\"description\":\"described\",\"type\":\"app\"}},\"x86_64-linux\":{\"default\":{\"type\":\"app\"},\"described\":{\"description\":\"described\",\"type\":\"app\"}}},\"checks\":{\"aarch64-linux\":{\"check\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"x86_64-linux\":{\"check\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"defaultPackage\":{\"aarch64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"x86_64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"devShells\":{\"aarch64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"x86_64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"empty\":{\"type\":\"unknown\"},\"formatter\":{\"aarch64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"x86_64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"hydraJobs\":{\"job\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"set\":{\"job\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"legacyPackages\":{\"aarch64-linux\":{},\"x86_64-linux\":{}},\"lib\":{\"type\":\"unknown\"},\"nixosConfigurations\":{\"machine\":{\"type\":\"nixos-configuration\"}},\"nixosModules\":{\"default\":{\"type\":\"nixos-module\"}},\"overlays\":{\"default\":{\"type\":\"nixpkgs-overlay\"}},\"packages\":{\"aarch64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"described\":{\"description\":\"described\",\"name\":\"x\",\"type\":\"derivation\"}},\"x86_64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"described\":{\"description\":\"described\",\"name\":\"x\",\"type\":\"derivation\"}}},\"parity\":{\"type\":\"unknown\"},\"templates\":{\"default\":{\"description\":\"a template\",\"type\":\"template\"}}}"
+
+-- | Its JSON with legacy packages.
+everyKindLegacyJson :: Text
+everyKindLegacyJson = "{\"apps\":{\"aarch64-linux\":{\"default\":{\"type\":\"app\"},\"described\":{\"description\":\"described\",\"type\":\"app\"}},\"x86_64-linux\":{\"default\":{\"type\":\"app\"},\"described\":{\"description\":\"described\",\"type\":\"app\"}}},\"checks\":{\"aarch64-linux\":{\"check\":{}},\"x86_64-linux\":{\"check\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"defaultPackage\":{\"aarch64-linux\":{},\"x86_64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"devShells\":{\"aarch64-linux\":{\"default\":{}},\"x86_64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"empty\":{\"type\":\"unknown\"},\"formatter\":{\"aarch64-linux\":{},\"x86_64-linux\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}},\"hydraJobs\":{\"job\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"set\":{\"job\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"legacyPackages\":{\"aarch64-linux\":{},\"x86_64-linux\":{\"nested\":{},\"old\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}}},\"lib\":{\"type\":\"unknown\"},\"nixosConfigurations\":{\"machine\":{\"type\":\"nixos-configuration\"}},\"nixosModules\":{\"default\":{\"type\":\"nixos-module\"}},\"overlays\":{\"default\":{\"type\":\"nixpkgs-overlay\"}},\"packages\":{\"aarch64-linux\":{\"default\":{},\"described\":{}},\"x86_64-linux\":{\"default\":{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"},\"described\":{\"description\":\"described\",\"name\":\"x\",\"type\":\"derivation\"}}},\"parity\":{\"type\":\"unknown\"},\"templates\":{\"default\":{\"description\":\"a template\",\"type\":\"template\"}}}"
+
+-- | A tree as upstream draws it, from one drawn in ASCII.
+drawn :: [Text] -> [Text]
+drawn = map (T.replace "|   " "\x2502   " . T.replace "`---" "\x2514\x2500\x2500\x2500" . T.replace "|---" "\x251C\x2500\x2500\x2500")
+
+-- | How a test shows outputs: the policy they are evaluated under and what
+-- is shown of them.
+data Showing = Showing !EvalPolicy !ShowOptions
+
+-- | The local system's outputs without legacy packages, every system's with
+-- them, and the local system's with them and import from derivation refused.
+plainly, wholly, refusing :: Showing
+plainly = Showing unrestrictedPolicy (ShowOptions (Systems system LocalSystem) OmitLegacyPackages)
+wholly = Showing unrestrictedPolicy (ShowOptions (Systems system AllSystems) ShowLegacyPackages)
+refusing = Showing unrestrictedPolicy {epImportFromDerivation = RefuseImportFromDerivation} (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)
+
+-- | The lines given out for the outputs an expression gives, with no
+-- styling, and the failure that ended them if one did.
+linesOf :: Showing -> Text -> IO ([Text], Either Text ())
+linesOf (Showing policy options) source = do
+  run <- runUnder policy [] defaultMaxCallDepth testSessionStore "/" (showOutputs options (logMessageAt LevelNotice . filterLogLine DropEscapes . renderLine)) source
+  pure ([message | (LevelNotice, message) <- logged run], first failureMessage (ended run))
+
+-- | The JSON of the outputs an expression gives, and what it warns of.
+jsonOf :: Showing -> Text -> IO (Either Text Text, [Text])
+jsonOf (Showing policy options) source = do
+  run <- runUnder policy [] defaultMaxCallDepth testSessionStore "/" (outputsJson options) source
+  pure (bimap failureMessage jsonText (ended run), [T.drop (T.length "warning: ") message | (LevelWarn, message) <- logged run])
+
+-- | The JSON of @x@.
+jsonOfX :: Text
+jsonOfX = "{\"description\":\"\",\"name\":\"x\",\"type\":\"derivation\"}"
+
+testFlakeShow :: IO [Bool]
+testFlakeShow = do
+  putStrLn "flake-show"
+  let -- Lines given out, to the end or to a failure, and JSON with what it
+      -- warns of.
+      lists showing label source expected = runTestM label (assertEqual label (drawn expected, Right ()) <$> linesOf showing source)
+      stops label source expected message = runTestM label (assertEqual label (drawn expected, Left message) <$> linesOf plainly source)
+      tells showing label source expected warned = runTestM label (assertEqual label (Right expected, warned) <$> jsonOf showing source)
+      failsJson label source message = runTestM label (assertEqual label (Left message, []) <$> jsonOf plainly source)
+      everyLegacy = map legacyPackage ["legacyPackages.aarch64-linux", "legacyPackages.x86_64-linux"]
+      otherChecks = map otherSystem ["checks.aarch64-linux.check", "defaultPackage.aarch64-linux", "devShells.aarch64-linux.default", "formatter.aarch64-linux"]
+      otherPackages = map otherSystem ["packages.aarch64-linux.default", "packages.aarch64-linux.described"]
+  sequence
+    [ lists plainly "a line shows each output, and says what of it is left out" everyKind everyKindLines,
+      lists wholly "with all systems and legacy packages nothing is left out" everyKind everyKindAllLines,
+      tells plainly "the JSON has an object for each output, and what it leaves out is warned of" everyKind everyKindJson (otherChecks <> everyLegacy <> otherPackages),
+      tells (Showing unrestrictedPolicy (ShowOptions (Systems system AllSystems) OmitLegacyPackages)) "with all systems the JSON leaves out legacy packages alone" everyKind everyKindAllJson everyLegacy,
+      tells (Showing unrestrictedPolicy (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)) "with legacy packages the JSON has those in the set itself" everyKind everyKindLegacyJson (otherChecks <> [otherSystem "legacyPackages.aarch64-linux"] <> otherPackages),
+      -- What is left out, and what is not.
+      lists
+        plainly
+        "a set with nothing in it for a system, or for any, is left out"
+        "{ packages = { x86_64-linux.a = x; aarch64-linux = { }; }; checks = { x86_64-linux = { }; aarch64-linux = { }; }; legacyPackages.x86_64-linux = { }; devShells = { }; formatter = { }; overlays = { }; nixosModules = { }; nixosConfigurations = { }; apps = { }; }"
+        ["`---packages", "    `---x86_64-linux", "        `---a: package 'x'"],
+      lists
+        plainly
+        "but not a set of templates, of jobs or of an old name"
+        "{ templates = { }; hydraJobs = { }; defaultPackage = { }; packages = { }; }"
+        ["|---defaultPackage", "|---hydraJobs", "`---templates"],
+      tells plainly "a package that is no derivation is warned of" "{ packages.x86_64-linux.b = 1; }" "{\"packages\":{\"x86_64-linux\":{\"b\":{}}}}" ["packages.x86_64-linux.b.name is not a derivation"],
+      lists plainly "and has no line, though it holds its place among those that have" "{ packages.x86_64-linux = { a = x; b = 1; }; }" ["`---packages", "    `---x86_64-linux", "        |---a: package 'x'"],
+      lists plainly "a bundler is shown as an output of no known name is" "{ bundlers.x86_64-linux.a = throw \"unread\"; b = throw \"unread\"; }" ["|---b: unknown", "`---bundlers: unknown"],
+      lists plainly "old names are shown as what they hold" "{ defaultApp.a-b.type = \"app\"; defaultTemplate.description = \"d\"; devShell.x86_64-linux = x; nixosModule = 1; overlay = 1; }" ["|---defaultApp", "|   `---a-b: app: no description", "|---defaultTemplate: template: d", "|---devShell", "|   `---x86_64-linux: development environment 'x'", "|---nixosModule: NixOS module", "`---overlay: Nixpkgs overlay"],
+      runTestM "a name and a description may hold an escape sequence and a line feed" $ do
+        let source = "let esc = builtins.fromJSON ''\"\\u001b\"''; in { templates.\"a${esc}[31m\\nb\" = { path = ./.; description = \"c${esc}[31md\\ne\"; }; }"
+        listed <- linesOf plainly source
+        told <- jsonOf plainly source
+        pure $
+          assertEqual "lines" (drawn ["`---templates", "    `---\"a\\nb\": template: cd\ne"], Right ()) listed
+            `andThen` assertEqual "json" (Right "{\"templates\":{\"a\\u001b[31m\\nb\":{\"description\":\"c\\u001b[31md\\ne\",\"type\":\"template\"}}}", []) told,
+      -- What fails.
+      failsJson "an app that is none is refused" "{ apps.x86_64-linux.default = { program = \"/bin/x\"; }; }" "not an app definition",
+      stops
+        "the lines before a failure have been given out"
+        "{ checks.x86_64-linux = { a = x; b = throw \"b\"; }; packages.x86_64-linux.c = x; }"
+        ["|---checks", "|   `---x86_64-linux", "|       |---a: derivation 'x'"]
+        "b",
+      stops "an output that is no set is named before it is refused" "{ packages = 1; }" ["`---packages"] "'packages' is not an attribute set",
+      stops "and so is a job" "{ hydraJobs.a = 1; }" ["`---hydraJobs", "    `---a"] "'hydraJobs.a' is not an attribute set",
+      stops "outputs that are no set are refused" "1" [] "'' is not an attribute set",
+      stops "a type that is no string is refused" "{ formatter.x86_64-linux.type = 1; }" ["`---formatter"] "'formatter.x86_64-linux.type' is not a string but an integer",
+      stops "a derivation has a name" "{ formatter.x86_64-linux.type = \"derivation\"; }" ["`---formatter"] "attribute 'formatter.x86_64-linux.name' does not exist",
+      stops "a template has a description" "{ defaultTemplate = { }; }" [] "attribute 'defaultTemplate.description' does not exist",
+      lists plainly "a line evaluates no package's description" "{ formatter.x86_64-linux = x // { meta = throw \"meta\"; }; }" ["`---formatter", "    `---x86_64-linux: package 'x'"],
+      failsJson "which the JSON tells" "{ formatter.x86_64-linux = x // { meta = throw \"meta\"; }; }" "meta",
+      lists wholly "what fails in legacy packages has no line" failingLegacy ["`---legacyPackages", "    `---x86_64-linux", "        |---b: package 'x'", "        `---c: package 'x'"],
+      tells wholly "and is an empty object" failingLegacy ("{\"legacyPackages\":{\"a-b\":{},\"x86_64-linux\":{\"a\":{},\"b\":{},\"c\":" <> jsonOfX <> "}}}") [],
+      lists wholly "legacy packages that fail as a whole are named" "{ legacyPackages = throw \"whole\"; }" ["`---legacyPackages"],
+      lists wholly "and so are those that abort or are wrong" "{ legacyPackages.x86_64-linux = { a = abort \"a\"; b = 1 + \"b\"; c = x; d = { }.missing; }; }" ["`---legacyPackages", "    `---x86_64-linux", "        |---c: package 'x'"],
+      endsLegacy "a derivation with no name in legacy packages ends the command" "{ type = \"derivation\"; }" (== "attribute 'legacyPackages.x86_64-linux.a.name' does not exist"),
+      endsLegacy "and so does a file that is not there" "import ./nova-nix-absent.nix" ("nova-nix-absent.nix' does not exist" `T.isSuffixOf`),
+      endsLegacy "and source that does not parse" "import (builtins.toFile \"unparsed.nix\" \"{\")" ("expected attribute key, got end of input" `T.isPrefixOf`),
+      endsLegacy "and a derivation that cannot be built" "builtins.readFile (derivation { name = \"unbuilt\"; system = \"none-none\"; builder = \"/none\"; })" ("no way to run a none-none builder on this machine" `T.isPrefixOf`),
+      endsLegacy "and JSON that does not parse" "builtins.fromJSON \"{\"" ("[json.exception.parse_error.101]" `T.isPrefixOf`),
+      endsLegacy "and an integer in it out of range" "builtins.fromJSON \"18446744073709551615\"" (== "unsigned json number 18446744073709551615 outside of Nix integer range"),
+      endsLegacy "and a name no store path can have" "builtins.toFile \"a b\" \"\"" ("a b" `T.isInfixOf`),
+      endsLegacy "and one of an output" "(derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; outputs = [ \"a@b\" ]; }).drvPath" ("derivation \"d\": invalid derivation output name 'a@b'" `T.isPrefixOf`),
+      endsLegacy "and one of a pinned source" "builtins.path { path = ./.; name = \"a b\"; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }" ("a b" `T.isInfixOf`),
+      lists wholly "but a derivation is not made to list it" "{ legacyPackages.x86_64-linux = { a = derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; outputs = [ \"a@b\" ]; }; c = x; }; }" ["`---legacyPackages", "    `---x86_64-linux", "        |---a: package 'd'", "        `---c: package 'x'"],
+      endsLegacy "and structured attributes that are no JSON" "(derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; __json = \"{\"; }).drvPath" ("cannot process __json attribute: " `T.isPrefixOf`),
+      endsLegacy "and one of them of another type than it has to be" "(derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; __structuredAttrs = true; allowSubstitutes = 1; }).drvPath" ("Expected JSON value to be of type 'boolean'" `T.isPrefixOf`),
+      endsLegacy "and a string that JSON cannot hold" "builtins.toJSON (builtins.substring 0 1 \"\233\")" (== "builtins.toJSON: invalid UTF-8 in string"),
+      lists wholly "but a variable that nothing binds in a file is the expression's mistake" "{ legacyPackages.x86_64-linux = { a = import (builtins.toFile \"unbound.nix\" \"unboundInFlakeOutputs\"); c = x; }; }" ["`---legacyPackages", "    `---x86_64-linux", "        `---c: package 'x'"],
+      endsLegacy "and calls too deep" "let f = n: f n + 1; in f 0" (== "stack overflow; max-call-depth exceeded"),
+      runTestM "and a path the policy forbids" $ do
+        shown <- linesOf (Showing purePolicy (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)) (legacyOf "builtins.readFile /nova-nix-forbidden")
+        pure (endedBefore ("access to absolute path '" `T.isPrefixOf`) shown),
+      endsLegacy "and a flat copy of what refers to a store path" "let text = builtins.toFile \"text\" (builtins.toFile \"dep\" \"\"); in builtins.path { path = text; name = \"flat\"; recursive = false; }" ("fixed output derivation 'flat' is not allowed to refer to other store paths" `T.isPrefixOf`),
+      runTestM "and a derivation the store does not hold, which another refers to" $ do
+        let absent = "/nix/store/00000000000000000000000000000000-absent.drv"
+            refersTo context = legacyOf ("(derivation { name = \"d\"; system = \"none-none\"; builder = \"/none\"; input = builtins.appendContext \"\" { \"" <> absent <> "\" = " <> context <> "; }; }).drvPath")
+            ending source = bimap failureMessage jsonText . ended <$> runUnder unrestrictedPolicy [] defaultMaxCallDepth readingOnly "/" (outputsJson (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)) source
+        whole <- ending (refersTo "{ allOutputs = true; }")
+        one <- ending (refersTo "{ outputs = [ \"out\" ]; }")
+        pure $
+          assertEqual "whole" (Left ("path '" <> absent <> "' is not valid")) whole
+            `andThen` assertEqual "one output" (Left True) (first (("derivation: cannot compute the input-derivation modulo hash for " <> absent) `T.isPrefixOf`) one),
+      runTestM "and a source with a file no archive can hold" $
+        if currentHost == PosixHost
+          then inTestDirectory $ \dir -> do
+            callProcess "mkfifo" [dir </> "pipe"]
+            endedBefore (("file '" <> T.pack (dir </> "pipe") <> "' has an unsupported type") ==) <$> linesOf wholly (legacyOf ("builtins.filterSource (path: type: true) (/. + " <> nixQuotedPath dir <> ")"))
+          else Pass <$ putStrLn "  SKIP  a named pipe needs POSIX",
+      runTestM "and a store that refuses what evaluation adds to it" $ do
+        let fullStore storeDir = case testSessionStore storeDir of
+              ReadWriteSession ops -> ReadWriteSession ops {soEvalWrites = AddedAsMade (MadeOps (\_ -> pure (Left (StoreRefusal [] "the store refuses"))) (\_ -> pure (Right ())))}
+              readOnly -> readOnly
+        run <- runUnder unrestrictedPolicy [] defaultMaxCallDepth fullStore "/" (outputsJson (ShowOptions (Systems system LocalSystem) ShowLegacyPackages)) (legacyOf "builtins.toFile \"refused\" \"\"")
+        pure (assertEqual "failure" (Left "the store refuses") (bimap failureMessage jsonText (ended run))),
+      runTestM "a set that takes a file that is not there ends the command before its output is named, where a throw is named" $ do
+        absent <- linesOf plainly "{ lib = 1; packages.x86_64-linux = import ./nova-nix-absent.nix; }"
+        thrown <- linesOf plainly "{ lib = 1; packages.x86_64-linux = throw \"thrown\"; }"
+        pure (assertEqual "absent" [] (fst absent) `andThen` assertEqual "thrown" (drawn ["|---lib: unknown", "`---packages", "    `---x86_64-linux"], Left "thrown") thrown),
+      runTestM "a set of jobs that holds itself ends at the call depth's limit" $ do
+        run <- runUnder unrestrictedPolicy [] 20 testSessionStore "/" (outputsJson (ShowOptions (Systems system LocalSystem) OmitLegacyPackages)) "let a = { b = a; }; in { hydraJobs = a; }"
+        pure (assertEqual "failure" (Left "stack overflow; max-call-depth exceeded") (bimap failureMessage jsonText (ended run))),
+      -- What a type, a name and a description may be.
+      runTestM "a path stands for its text in a name and a description, and is no type of a derivation" $ do
+        name <- evalNixIO "/" "toString /name"
+        description <- evalNixIO "/" "toString /description"
+        told <- jsonOf plainly "{ formatter.x86_64-linux = { type = \"derivation\"; name = /name; meta.description = /description; }; defaultPackage.x86_64-linux.type = /derivation; }"
+        pure $ case (name, description) of
+          (Right (VStr named _), Right (VStr described _)) ->
+            assertEqual
+              "json"
+              ( Right ("{\"defaultPackage\":{\"x86_64-linux\":{}},\"formatter\":{\"x86_64-linux\":{\"description\":\"" <> TE.decodeUtf8Lenient described <> "\",\"name\":\"" <> TE.decodeUtf8Lenient named <> "\",\"type\":\"derivation\"}}}"),
+                ["defaultPackage.x86_64-linux.name is not a derivation"]
+              )
+              told
+          other -> Fail (T.pack (show other)),
+      failsJson "an app's description is read before its type" "{ apps.x86_64-linux.a = { type = \"other\"; meta.description = throw \"description\"; }; }" "description",
+      tells plainly "a name with a dot is not told from two" "{ packages.a-b.\"a.b\" = x; }" "{\"packages\":{\"a-b\":{\"a.b\":{}}}}" [otherSystem "packages.a-b.a.b"],
+      lists plainly "another tool's output is unknown, and not evaluated" ("{ " <> T.concat [name <> " = throw \"unread\"; " | name <- otherTools] <> "nova = 1; }") (["|---" <> name <> ": unknown" | name <- otherTools] <> ["`---nova: unknown"]),
+      -- Import from derivation.
+      lists
+        refusing
+        "a derivation, a job and a legacy package that need an import from derivation are named and left out"
+        importing
+        [ "|---checks",
+          "|   `---x86_64-linux",
+          "|       `---a omitted due to use of import from derivation",
+          "|---hydraJobs",
+          "|   |---b omitted due to use of import from derivation",
+          "|   `---c: derivation 'x'",
+          "`---legacyPackages",
+          "    `---x86_64-linux",
+          "        `---d omitted due to use of import from derivation"
+        ],
+      tells
+        refusing
+        "and warned of by the JSON"
+        importing
+        ("{\"checks\":{\"x86_64-linux\":{\"a\":{}}},\"hydraJobs\":{\"b\":{},\"c\":" <> jsonOfX <> "},\"legacyPackages\":{\"x86_64-linux\":{\"d\":{}}}}")
+        [path <> " omitted due to use of import from derivation" | path <- ["checks.x86_64-linux.a", "hydraJobs.b", "legacyPackages.x86_64-linux.d"]],
+      runTestM "a set that needs one ends the command, in legacy packages too" $ do
+        packages <- linesOf refusing "{ packages.x86_64-linux = import x; }"
+        legacy <- linesOf refusing "{ legacyPackages.x86_64-linux = import x; }"
+        pure (assertEqual "packages" ([], Left importRefusal) packages `andThen` assertEqual "legacy packages" ([], Left importRefusal) legacy),
+      runTestM "a value that needed one is refused again as an import from derivation" $ do
+        shown <- linesOf refusing "let y = import x; in { hydraJobs = { a = y; b = y; }; }"
+        pure (assertEqual "lines" (drawn ["`---hydraJobs", "    |---a omitted due to use of import from derivation", "    `---b omitted due to use of import from derivation"], Right ()) shown),
+      -- Lines.
+      runTest "a line is styled as upstream styles it" $
+        assertEqual "heading" "\ESC[1mpath:/x\ESC[0m" (renderHeading "path:/x")
+          `andThen` styledAs "a set" Continues Nothing ""
+          `andThen` styledAs "a derivation" Ends (Just (DerivationLeaf Package "x")) ": package 'x'"
+          `andThen` styledAs "a template" Ends (Just (TemplateLeaf "d")) ": template: \ESC[1md\ESC[0m"
+          `andThen` styledAs "unknown" Ends (Just (NamedLeaf UnknownThing)) ": \ESC[35;1munknown\ESC[0m"
+          `andThen` styledAs "omitted" Ends (Just (OmittedLeaf LegacyPackage)) " \ESC[35;1momitted\ESC[0m (use '--legacy' to show)",
+      runTest "a name is quoted where it must be, and what else a line shows is written as it is" $
+        assertEqual "name" ("\ESC[32;1m" <> joining Ends <> "\ESC[0m\ESC[1m\"a\\nb\ESC[2J\"\ESC[0m: package 'c\nd\ESC[2J'") (TE.decodeUtf8Lenient (renderLine (ShownLine [Ends] "a\nb\ESC[2J" (Just (DerivationLeaf Package "c\nd\ESC[2J")))))
+          `andThen` styledAs "a description" Ends (Just (AppLeaf (Just "e\nf\ESC[2J"))) ": app: \ESC[1me\nf\ESC[2J\ESC[0m",
+      runTestM "a line's rails are read back from it" . quickly $
+        QC.forAll (QC.listOf1 (QC.elements [Continues, Ends])) $
+          \rails -> railsOf (renderLine (ShownLine rails "name" Nothing)) QC.=== rails
+    ]
+  where
+    otherSystem path = path <> " omitted (use '--all-systems' to show)"
+    legacyPackage path = path <> " omitted (use '--legacy' to show)"
+    legacyOf value = "{ legacyPackages.x86_64-linux.a = " <> value <> "; }"
+    -- A value in legacy packages that ends the command once the sets it is
+    -- in are named.
+    endsLegacy label value expected = runTestM label (endedBefore expected <$> linesOf wholly (legacyOf value))
+    endedBefore expected (shown, end) =
+      assertEqual "lines" (drawn ["`---legacyPackages", "    `---x86_64-linux"]) shown `andThen` case end of
+        Left message | expected message -> Pass
+        other -> Fail ("ended in " <> T.pack (show other))
+    failingLegacy = "{ legacyPackages = { a-b = throw \"system\"; x86_64-linux = { a = throw \"a\"; b = x // { meta = throw \"meta\"; }; c = x; }; }; }"
+    importing = "{ checks.x86_64-linux.a = import x; hydraJobs = { b = import x; c = x; }; legacyPackages.x86_64-linux.d = import x; }"
+    -- A line of a name in the outputs themselves.
+    styledAs label rail leaf written =
+      assertEqual label ("\ESC[32;1m" <> joining rail <> "\ESC[0m\ESC[1mname\ESC[0m" <> written) (TE.decodeUtf8Lenient (renderLine (ShownLine [rail] "name" leaf)))
+    joining Continues = "\x251C\x2500\x2500\x2500"
+    joining Ends = "\x2514\x2500\x2500\x2500"
+
+-- | The rails before the name @name@, the innermost first, each drawn in four
+-- characters.
+railsOf :: ByteString -> [Rail]
+railsOf = reverse . map rail . T.chunksOf 4 . T.dropEnd (T.length "name") . TE.decodeUtf8Lenient . filterLogLine DropEscapes
+  where
+    rail drawing
+      | T.any (`elem` ("\x2502\x251C" :: String)) drawing = Continues
+      | otherwise = Ends
