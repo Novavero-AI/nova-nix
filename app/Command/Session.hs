@@ -9,12 +9,12 @@
 -- command line's options and the store.  A command that evaluates takes the
 -- session's store from 'withReadOnlySession' or 'withReadWriteSession', or
 -- makes a 'ReadWriteSession' of what 'withCommandStore' gives.  It runs the
--- session over that with 'withTarget', or with 'withCliSession' where it has
--- no target to read.
+-- session over that with 'withSource', or with 'withCliSession' where it has
+-- no source to read.
 module Command.Session
   ( -- * The session an evaluation runs in
     withCliSession,
-    withTarget,
+    withSource,
     evalOrExit,
     withReadWriteSession,
     withReadOnlySession,
@@ -99,7 +99,7 @@ import Nix.Cli.Args
     CliOpts (..),
     JsonLayout (..),
     PurityFlag (..),
-    Target (..),
+    Source (..),
     evaluatesPurelyByDefault,
     storeFlagOf,
   )
@@ -364,29 +364,29 @@ parseForEval opts config baseDir origin source = do
   mapM_ (logWarningBytes logger . renderParseWarning) warnings
   pure result
 
--- | Run an action on a target in the evaluation session of one command,
+-- | Run an action on a source in the evaluation session of one command,
 -- in the order upstream's commands take them (@main_nix_instantiate@ in
 -- nix-instantiate.cc and @main_nix_build@ in nix-build.cc): the session, then
--- the cells @--arg@ and @--argstr@ give ('sessionAutoArgs'), then the target,
--- found, read and parsed.  The action runs with the target's directory as the
--- session's base, and gets the cells and the parsed target.  A failure to
+-- the cells @--arg@ and @--argstr@ give ('sessionAutoArgs'), then the source,
+-- found, read and parsed.  The action runs with the source's directory as the
+-- session's base, and gets the cells and the parsed source.  A failure to
 -- find, read or parse is reported and exits.
-withTarget :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> Regions -> Target -> (EvalState -> AutoArgs -> ParsedSource -> IO a) -> IO a
-withTarget config opts storeDir store dataDir regions target action = do
+withSource :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> Regions -> Source -> (EvalState -> AutoArgs -> ParsedSource -> IO a) -> IO a
+withSource config opts storeDir store dataDir regions source action = do
   cwd <- getCurrentDirectory
   withCliSession opts config storeDir store dataDir cwd regions $ \st -> do
     autoArgs <- sessionAutoArgs opts config cwd st
-    (baseDir, origin, source) <- targetSource cwd st target
-    parseForEval opts config baseDir origin source >>= \case
+    (baseDir, origin, text) <- sourceText cwd st source
+    parseForEval opts config baseDir origin text >>= \case
       Left err -> failSource err
       Right parsed -> action (st {esBaseDir = baseDir}) autoArgs parsed
 
--- | The cells a target's function is called with, made in name order, one
+-- | The cells a source's function is called with, made in name order, one
 -- after another, each name interned after its expression, as upstream's
 -- @getAutoArgs@ makes them (common-eval-args.cc): an expression is parsed
 -- into the symbol table the arguments before it have filled.  An @--arg@
 -- expression is parsed from the argument's bytes, relative paths against the
--- working directory, before the target is read, and evaluated in the root
+-- working directory, before the source is read, and evaluated in the root
 -- environment only when the function uses it; an @--argstr@ value is a
 -- string of the argument's bytes.
 -- A name is an attribute name, which is text here, so one whose bytes have no
@@ -413,7 +413,7 @@ sessionAutoArgs opts config cwd st =
     autoArgFlag (AutoArgExpr _) = "--arg"
     autoArgFlag (AutoArgString _) = "--argstr"
 
--- | Where a target's expression is read from: the directory relative
+-- | What a source is read from: the directory relative
 -- paths in it resolve against, its origin and its bytes.  A @\<NAME\>@
 -- is found and read as @import \<NAME\>@ finds and reads its file
 -- ('findInSearchPath', 'resolveImportTarget'), failing as that does, so
@@ -422,20 +422,20 @@ sessionAutoArgs opts config cwd st =
 -- end, every byte as it arrives, as upstream's @parseStdin@ drains it
 -- (eval.cc at 2.36.0), and relative paths in it resolve against the
 -- working directory.
-targetSource :: FilePath -> EvalState -> Target -> IO (FilePath, SourceOrigin, BS.ByteString)
-targetSource _ _ (TargetFile path) = fileSource path
-targetSource cwd st (TargetSearchPath name) = do
+sourceText :: FilePath -> EvalState -> Source -> IO (FilePath, SourceOrigin, BS.ByteString)
+sourceText _ _ (TargetFile path) = fileSource path
+sourceText cwd st (TargetSearchPath name) = do
   nameBytes <- commandLineBytes "<NAME>" name
   (target, source) <- evalOrExit st $ do
     located <- findInSearchPath (evalSearchPath st) nameBytes >>= resolveImportTarget cwd
     (,) (importTargetName located) <$> readImportTarget located
   pure (takeDirectory target, SourceFile (T.pack target), source)
-targetSource cwd _ (TargetExpr source) = (,,) cwd exprOrigin <$> commandLineBytes "--expr" source
-targetSource cwd _ TargetStdin = do
+sourceText cwd _ (TargetExpr source) = (,,) cwd exprOrigin <$> commandLineBytes "--expr" source
+sourceText cwd _ TargetStdin = do
   hSetBinaryMode stdin True
   (,,) cwd SourceStdin <$> BS.hGetContents stdin
 
--- | A target file's directory, origin and bytes ('readSourceFile').
+-- | A source file's directory, origin and bytes ('readSourceFile').
 fileSource :: FilePath -> IO (FilePath, SourceOrigin, BS.ByteString)
 fileSource rawPath = do
   (filePath, source) <- readSourceFile rawPath

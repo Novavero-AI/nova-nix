@@ -561,10 +561,10 @@ testTrust = do
         assertEqual "script" Nothing (headerOf "#!/nix/store/hash-bash/bin/bash\necho hello\n")
           `andThen` assertEqual "empty" Nothing (headerOf ""),
       runTest "trust takes a target, -A, --json and its layout, and refuses the flags only build takes" $
-        assertEqual "target" (Right (Cli.CmdTrust (Cli.TargetExpr "1") (Just "a.b") Cli.TrustLines Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--expr", "1", "-A", "a.b"])
-          `andThen` assertEqual "json" (Right (Cli.CmdTrust (Cli.TargetExpr "1") Nothing Cli.TrustJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--json", "--expr", "1"])
-          `andThen` assertEqual "pretty" (Right (Cli.CmdTrust (Cli.TargetExpr "1") Nothing Cli.TrustJson Cli.Indented)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--no-pretty", "--expr", "1", "--json", "--pretty"])
-          `andThen` assertEqual "no-pretty" (Right (Cli.CmdTrust (Cli.TargetExpr "1") Nothing Cli.TrustJson Cli.Compact)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--pretty", "--json", "--no-pretty", "--expr", "1"])
+        assertEqual "target" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetExpr "1") (Just "a.b")) Cli.TrustLines Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--expr", "1", "-A", "a.b"])
+          `andThen` assertEqual "json" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.TrustJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--json", "--expr", "1"])
+          `andThen` assertEqual "pretty" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.TrustJson Cli.Indented)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--no-pretty", "--expr", "1", "--json", "--pretty"])
+          `andThen` assertEqual "no-pretty" (Right (Cli.CmdTrust (Cli.FromSource (Cli.TargetExpr "1") Nothing) Cli.TrustJson Cli.Compact)) (Cli.optCommand <$> Cli.parseArgs ["trust", "--pretty", "--json", "--no-pretty", "--expr", "1"])
           `andThen` assertEqual "check" (Left "unknown trust flag: --check") (Cli.optCommand <$> Cli.parseArgs ["trust", "--check", "--expr", "1"])
           `andThen` assertEqual "out-link" (Left "unknown trust flag: -o") (Cli.optCommand <$> Cli.parseArgs ["trust", "-o", "result", "--expr", "1"])
           `andThen` assertEqual "no-out-link" (Left "unknown trust flag: --no-out-link") (Cli.optCommand <$> Cli.parseArgs ["trust", "--no-out-link", "--expr", "1"])
