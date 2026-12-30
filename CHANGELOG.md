@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.27.0.0 - 2026-12-30
+
+On Linux and macOS nova-nix installs, upgrades and removes itself, as it does on Windows, with `nova-nix self install`, `self upgrade` and `self uninstall`, for one user or for every user of the machine.
+
+`nova-nix daemon install` and `daemon uninstall` work on Linux and macOS too. A private repository of GitHub or GitLab is fetched with its token from `access-tokens`, and a search path entry can name a Git, GitHub, GitLab or SourceHut flake. The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- `Nix.Store.Metadata` exports `removableAttributes` and `removeExtendedAttributes`, and `Nix.Builder.Settings` exports `bundledFolder`. `Nix.Daemon.Service.reportRunning` takes a logger and, on every system but Windows, reports to the service manager whose socket `NOTIFY_SOCKET` names.
+- The new `Nix.Profile.ElementName` reads a package's name off its flake's URL, and `Nix.Profile.Manifest` exports `elementName`, the name an element goes by where nothing gives it one. `UnnamedFlakeElement` is gone from `ManifestError`.
+- `Nix.Store.Access` exports `alsoFrom`, `administratorsKeeping` and `planTakenFrom`, and `hoFrom` of `Handover` is a list of accounts.
+- The new `Nix.Fetch.AccessToken` reads the `access-tokens` setting, and the new `Nix.Http.Credential` is a header that goes to one server alone. `Nix.Config`'s `NixConfig` has `ncAccessTokens`, and `Nix.Eval.IO`'s `EvalState` has `esAccessTokens`. `Nix.Fetch.Download`'s `DownloadSource` has `CredentialedUrl`. `Nix.Http` exports `deliveredBody`, and its `downloadUrlConditional` takes the credential to show, if any.
+- The new `Nix.Fetch.Forge` says which pages of a forge name a commit and serve its archive. `Nix.Eval` exports `fetchGitFlake` and `heldPinnedPath`.
+
+### CLI
+
+- **`nova-nix self install` installs for one user on Linux.** Run from an unpacked release, it makes `/nix` yours where that takes root, puts the release in `~/.nova-nix` and writes one line in your shells' startup files, after it shows its plan and asks, and it takes over what the installer's script installed. With `--store-only` it sets up `/nix` alone.
+- **A release for Linux or macOS has `etc/profile.d`**, the scripts that line reads.
+- **`nova-nix self install` and `self uninstall` work for one user on macOS.** The store is `/nix` on an APFS volume of its own, which `sudo` sets up and removes. A volume is taken or deleted only where it has the store's label, is in the container `/` is in, and is yours or root's and empty, which root's part checks again just before it acts. A volume that upstream Nix manages a store on too is not deleted. A volume of the installer's script is taken over with its store kept. The volume is encrypted where FileVault is on, or with `self install --encrypt`, under a password that root alone can read.
+- **`nova-nix self install --daemon` installs for every user on Linux and macOS.** Run from an unpacked release, it does what `daemon install` does, puts the release in `/nix/var/nova-nix`, writes one line in the system's startup files, and starts the daemon and waits for its answer, after it shows its plan and asks. It takes over what the installer's script installed, and over an install whose new daemon does not answer it goes back to the old release.
+- **`nova-nix self uninstall` removes an install for one user on Linux.** It takes out the lines the installer's script added to the startup files and the folder `~/.nova-nix`, and with `--remove-store` the store, what is kept for you, and `/nix` where nothing else is in it, after it shows its plan and asks. It changes nothing where the store is a link or another account's or has a volume mounted on it, upstream Nix manages it, or nova-nix is installed for every user.
+- **`nova-nix self uninstall --daemon` removes an install for every user on Linux and macOS.** It takes what `daemon uninstall` takes, and the `PATH` lines and the program that the installer's script added, and gives the store to the user or, with `--remove-store`, removes it. It shows its plan and asks, takes root through `sudo` for that part alone, and a run that stops is finished by running it again.
+- **`self upgrade` serves installs for every user on Linux and macOS, and has the new release install itself there as on Windows.** An install for every user was upgraded by the script alone, and an exchange of files by the running program left out what the new release's install does. A release up to 0.26.0.0 has no `self install` there, so it is refused.
+- **`nova-nix daemon install` sets up the daemon for every user on Linux.** It makes the build users, takes a store of the user `--owner` names for root, shares `/nix/store` with the build users, and writes and enables the systemd unit, without starting it. A start of the service ends once the daemon listens. It changes nothing where the machine cannot have the daemon or `/nix` holds what cannot be trusted, and it leaves an install the installer's script made as it is, but for the unit.
+- **`nova-nix daemon install` and `daemon uninstall` work on macOS.** The install sets up the volume of `/nix` where it is not set up, makes the build users `_nixbld1` to `_nixbld32`, takes a store for root with its access control lists removed, and writes and enables a launchd job without loading it. It takes over an install the installer's script made. The uninstall removes the daemon and gives the store back, and with the volume unmounted removes the rest and says what stays.
+- **`nova-nix daemon uninstall` removes the daemon of an install for every user on Linux.** It stops the service, gives the store to the user `--owner` names, removes the build users and what the daemon kept in `/nix/var/nix`, and works on an install the installer's script made. It changes nothing where the store is a link, upstream Nix manages it, or it holds what is not safe to give away. The daemon's program and `PATH` lines stay, and `/nix` stays root's while they do, since its owner could put another program where every user's `PATH` leads.
+- **The Linux and macOS archives name root as the owner of their files.** Unpacked by root, they gave the files to the user id of the machine that built them, and `daemon install` refuses a program that is not root's.
+- **A profile an older Nix made from flakes can be read and changed.** The manifests of Nix before 2.20 do not name their packages, and one with a package from a flake was refused. Such a package is now named after its flake as upstream names it: `hello` for `nixpkgs#hello`, the repository's name for a default package. One whose flake gives no short name goes by the whole flake reference and attribute, with the reference as the older Nix spelled it, where upstream may spell it anew.
+
+### Windows
+
+- **On Windows an install for every user takes over a store that another administrator kept.** An uninstall that keeps the store gives it to the administrator who ran it. An install by another administrator left that account's entries on the store, and refused it for them. They now become the service's, as the installing user's do, and `nova-nix daemon install --dry-run` names that account. A store that an account which is no administrator can change is still refused.
+
+### Fetching
+
+- **`access-tokens` is read, so a private repository of GitHub or GitLab is fetched.** Each token is for a host, an owner or one repository, and the longest that names a repository is used, as in upstream Nix. With one, GitHub also answers more requests an hour. SourceHut is sent its token too. A token goes to its forge and to no host a redirect leads to. A syntax error in a file that names `access-tokens` gives the line's number in place of the line, which may hold a token, and a line that sets `access-tokens` after another setting is refused.
+- **A search path entry can name a Git, GitHub, GitLab or SourceHut flake, as `home-manager=flake:home-manager` does.** Such an entry was refused unless its registry entry was a path, a tarball or a file, and most entries of upstream's registry are GitHub repositories. A GitHub, GitLab or SourceHut flake is fetched as the archive the forge makes of the commit, at the default branch where the reference names none, and held to its `narHash` where it has one. `builtins.fetchGit { lfs = false; }` is no longer refused, since it asks for nothing.
+
 ## 0.26.0.0 - 2026-12-28
 
 On Windows nova-nix installs, upgrades and removes itself, with `nova-nix self install`, `self upgrade` and `self uninstall`, for one user or for every user of the machine.
