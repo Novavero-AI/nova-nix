@@ -12533,6 +12533,27 @@ testFetchGitClones = do
           pure $
             assertEqual "fetched" (Right (tip, [("a.txt", "one\n")])) outcome
               `andThen` assertEqual "the monitor ran" False ran,
+        -- git's maintenance would go on in the clone as its git directory
+        -- is removed and its tree hashed.  git runs under a configuration
+        -- of the test's own, since the user's may turn maintenance off.
+        runTestM "fetchGit has git start no maintenance in the clone" $ do
+          (bare, tip, _) <- bareRemote "upkeep"
+          let global = scenarios </> "upkeep.gitconfig"
+              started name url = do
+                let trace = scenarios </> (name <> ".trace")
+                outcome <-
+                  withEnvVar "GIT_CONFIG_NOSYSTEM" "1"
+                    . withEnvVar "GIT_CONFIG_GLOBAL" global
+                    . withEnvVar "GIT_TRACE" trace
+                    $ fetchedAt (nixEscape url) ("rev = \"" <> tip <> "\"; name = \"" <> T.pack name <> "\"; ")
+                written <- BS.readFile trace
+                pure (revOf outcome, filter (`BS.isInfixOf` written) ["git fetch", "git maintenance run", "git gc --auto"])
+          BS.writeFile global ""
+          inPlace <- started "upkeep-in-place" (scenarios </> "upkeep")
+          byGit <- started "upkeep-by-git" bare
+          pure $
+            assertEqual "of a repository read in place" (Right tip, ["git fetch"]) inPlace
+              `andThen` assertEqual "of a bare repository" (Right tip, ["git fetch"]) byGit,
         -- A commit of a bare repository is fetched as upstream fetches
         -- one, by git run with its standard error this process's: what
         -- the remote reports of its objects, the URL git fetches from and

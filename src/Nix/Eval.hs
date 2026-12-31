@@ -5396,7 +5396,7 @@ checkOutCommit args ref remote cloneDir = do
   git ["init", "--quiet", "--bare", "--template=" <> templateDirectory cloneDir, ".git"]
   git ["remote", "add", "origin", "--", gitRemoteText remote]
   checkoutTarget <- case inPlace of
-    Just commit -> commit <$ git (["fetch", "--quiet"] ++ depthArgs ++ ["--", "origin", commit])
+    Just commit -> commit <$ git (fetchArguments ("--quiet" : depthArgs) ["origin", commit])
     Nothing -> fetchAsUpstream args ref remote (GitSite cloneDir gitTransportConfig InheritedEnvironment)
   git ["config", "core.bare", "false"]
   -- Forced, as a fetch may have given HEAD the commit the work tree,
@@ -5970,14 +5970,15 @@ shortRevision = T.take 7
 -- reach a derivation's environment, so that is a reproducibility problem
 -- rather than a stale-data one.
 --
--- The leading version tag invalidates every entry written before a change
--- in what the fields mean, and the one that says submodules were taken
--- those written before a change in which are.
+-- The leading version tag changes when a field comes to mean something
+-- else, or when an entry written before may hold a wrong one, so that those
+-- entries are not read.  The tag that says submodules were taken changes
+-- when which ones are taken does.
 fetchCacheKey :: Text -> Text -> Text -> Bool -> Bool -> Text
 fetchCacheKey url name rev submodules shallow =
   T.intercalate
     "\n"
-    [ "fetchGit-2",
+    [ "fetchGit-3",
       url,
       name,
       rev,
@@ -6094,9 +6095,11 @@ commitReach remote = case remote of
 -- progress on this process's standard error, from the URL upstream hands
 -- it ('gitFetchUrl'), for the refspec upstream asks for: every ref under
 -- @allRefs@, a pinned revision into a ref of upstream's own, and
--- otherwise the ref given.  A fetch git fails is refused with upstream's
--- words.  Answers what the clone then checks out: the
--- revision, or the ref the fetch wrote.
+-- otherwise the ref given.  Upstream keeps its cache and has git maintain
+-- it; the clone is removed once it is read, so git is told to start no
+-- maintenance ('fetchArguments').  A fetch git fails is refused with
+-- upstream's words.  Answers what the clone then checks out: the revision,
+-- or the ref the fetch wrote.
 fetchAsUpstream :: (MonadEval m) => FetchGitArgs -> Text -> GitRemote -> GitSite -> m Text
 fetchAsUpstream args ref remote site = do
   url <- gitFetchUrl hostPathRules remote
@@ -6107,7 +6110,7 @@ fetchAsUpstream args ref remote site = do
         | ref == "HEAD" = "HEAD:HEAD"
         | otherwise = "refs/heads/" <> ref <> ":refs/heads/" <> ref
       depthArgs = if fgaShallow args then ["--depth", "1"] else []
-  result <- runGit site (["fetch", "--progress", "--force"] ++ depthArgs ++ ["--", url, fetchRef]) ""
+  result <- runGit site (fetchArguments (["--progress", "--force"] ++ depthArgs) [url, fetchRef]) ""
   when (resultStatus result /= 0) $
     throwOutside ("Failed to fetch git repository '" <> url <> "'")
   pure $ case fgaRev args of
@@ -6185,6 +6188,15 @@ lsRemoteHead output = do
     space = 0x20
     tab = 0x09
     asciiSpace byte = byte `elem` [0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D]
+
+-- | The arguments of a @git fetch@ into a clone, given its options and what
+-- it fetches.  git is told to start no maintenance, which it would leave
+-- running, except on Windows, once the fetch is done: that could write into
+-- the clone's git directory as it is removed ('removeGitMetadata'), or make
+-- it again before the tree is hashed.  Older releases of git take this
+-- spelling of the option too.
+fetchArguments :: [Text] -> [Text] -> [Text]
+fetchArguments options wanted = ["fetch", "--no-auto-gc"] ++ options ++ ["--"] ++ wanted
 
 -- | Strip every @.git@ entry (clone's own, and each submodule's) before the
 -- tree is copied to the store.  Walked directly, not shelled out to
