@@ -646,7 +646,10 @@ main = do
 -- under the same PID is cleared first.  The caches are under it too, so
 -- a group that names no cache directory uses neither of the user's:
 -- @XDG_CACHE_HOME@ moves the notes of fetches, and @NIX_CACHE_HOME@ the
--- downloads, which Windows otherwise keeps in Local AppData.
+-- downloads, which Windows otherwise keeps in Local AppData.  So is git's
+-- global configuration, which stands in for the user's.  Under it git
+-- starts no maintenance: a commit or a fetch leaves that running, and it
+-- makes and removes files in a repository that a test may be deleting.
 withRunTempRoot :: IO a -> IO a
 withRunTempRoot action = do
   base <- getTemporaryDirectory
@@ -657,6 +660,8 @@ withRunTempRoot action = do
   mapM_ (`setEnv` root) ["TMPDIR", "TMP", "TEMP"]
   setEnv "XDG_CACHE_HOME" (root </> "cache")
   setEnv "NIX_CACHE_HOME" (root </> "cache" </> "nix")
+  BS.writeFile (root </> "gitconfig") "[maintenance]\n\tauto = false\n"
+  setEnv "GIT_CONFIG_GLOBAL" (root </> "gitconfig")
   action `finally` Dir.removePathForcibly root
 
 -- | Every group, under the one arena bracket.

@@ -1311,6 +1311,12 @@ testLockWritingIO = do
         outcome <- placeIn tree "" >>= \place -> write place (CommitsLock "")
         ran <- Dir.doesPathExist (tree </> "ran")
         pure (assertEqual "ran" (Right (), False) (outcome, ran)),
+      runTestM "a commit starts no maintenance under the suite's Git configuration" . within $ \root -> do
+        tree <- repository (root </> "tree") ["flake.nix"]
+        let trace = root </> "trace"
+        outcome <- withEnvVar "GIT_TRACE" trace (placeIn tree "" >>= \place -> write place (CommitsLock ""))
+        started <- BS.readFile trace
+        pure (assertEqual "started" (Right (), True, False) (outcome, "commit" `BS.isInfixOf` started, "git maintenance run" `BS.isInfixOf` started)),
       runTestM "a new lock file is as any new file is, one that is there stays as it was, and nothing is left beside either" . within $ \root -> do
         tree <- repository (root </> "tree") ["sub/flake.nix"]
         place <- placeIn tree "sub"
@@ -1361,9 +1367,9 @@ testLockWritingIO = do
     within use = do
       root <- (</> "nova-nix-test-lock-writing") <$> (Dir.getTemporaryDirectory >>= Dir.canonicalizePath)
       bracket_ (forceRemoveIfExists root *> Dir.createDirectory root) (forceRemoveIfExists root) $ do
-        -- The Git configuration of whoever runs the tests has no part in them.
-        BS.writeFile (root </> "gitconfig") ""
-        withEnvVar "GIT_CONFIG_GLOBAL" (root </> "gitconfig") . withEnvVar "XDG_CONFIG_HOME" (root </> "xdg") . withEnvVar "GIT_CONFIG_NOSYSTEM" "1" $ use root
+        -- The user's Git patterns and the system's configuration have no part
+        -- in these tests, as the user's configuration has none in the suite.
+        withEnvVar "XDG_CONFIG_HOME" (root </> "xdg") . withEnvVar "GIT_CONFIG_NOSYSTEM" "1" $ use root
     -- A repository with these files committed, each holding its own path.
     repository dir files = do
       _ <- makeGitFixture dir []
